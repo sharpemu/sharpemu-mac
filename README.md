@@ -50,8 +50,8 @@ SharpEmu-mac is the macOS edition of [SharpEmu](https://github.com/sharpemu/shar
 PlayStation 5 emulator written in C#. It runs on macOS with a native Metal
 renderer ("Metal V2", in `src/graphics/SharpEmu.Gpu.Metal/V2`) that translates
 the console's GPU work to Metal directly, with no MoltenVK and no Vulkan on the
-macOS path. Guest x86-64 code runs directly on the host CPU, which is why the
-shipped build is `osx-x64` and runs under Rosetta 2 on Apple Silicon.
+macOS path. It is a native Apple silicon program: the guest's x86-64 code is
+translated to ARM64 while the game runs, without Rosetta 2.
 
 SharpEmu is developed purely for research and educational purposes, with no
 commercial goals. It focuses exclusively on the PlayStation 5; for PS4 games,
@@ -63,32 +63,28 @@ contributors.
 
 ## Requirements
 
-- macOS 15 or later.
-- An Apple Silicon Mac with Rosetta 2, or an Intel Mac. The CPU backend runs the
-  guest's x86-64 code natively, so the host process must be x86-64; `osx-x64` is
-  the only macOS build, and `osx-arm64` is not supported.
+- macOS 26.5 or later.
+- An Apple silicon Mac. Intel Macs are not supported.
 - A GPU that supports Metal. Games that draw with primitive (NGG) shaders need a
   Metal 3 device, because the backend runs them as Metal mesh pipelines.
 - Game dumps from a console you own. Titles can use a lot of memory, so a Mac
   with little free memory may page heavily.
-
-On Apple Silicon, install Rosetta 2 once if you have not already:
-
-```sh
-softwareupdate --install-rosetta
-```
 
 See [Building on macOS](docs/macos/building.md#requirements) for the details behind these requirements.
 
 ## Download and install
 
 Download a build from the [Releases page](https://github.com/sharpemu/sharpemu-mac/releases).
-Each release publishes two assets, both for `osx-x64`:
+Each release publishes two assets, both for `osx-arm64`:
 
 | Asset | Contents |
 | --- | --- |
-| `sharpemu-<version>-osx-x64-app.zip` | `SharpEmu.app`, the macOS app bundle. This is the one to use for the GUI. |
-| `sharpemu-<version>-osx-x64.tar.gz` | The plain self-contained directory with the `SharpEmu` executable, for command-line use. |
+| `sharpemu-<version>-osx-arm64-app.zip` | `SharpEmu.app`, the macOS app bundle. This is the one to use for the GUI. |
+| `sharpemu-<version>-osx-arm64.tar.gz` | The plain self-contained directory with the `SharpEmu` executable, for command-line use. |
+
+Releases up to 0.0.10 were `osx-x64` builds for macOS 15 and Rosetta 2. Their updater
+does not offer the `osx-arm64` builds: install one once by hand, and it updates
+itself from then on.
 
 Unzip the app, move `SharpEmu.app` where you like (for example `/Applications`)
 and open it.
@@ -180,7 +176,7 @@ dotnet test SharpEmu.slnx -c Release
 scripts/macos/build-app.sh        # -> artifacts/macos/SharpEmu.app and a .zip
 ```
 
-`build-app.sh` publishes `osx-x64`, assembles and ad-hoc signs `SharpEmu.app`,
+`build-app.sh` publishes `osx-arm64`, assembles and ad-hoc signs `SharpEmu.app`,
 and verifies it. Signing with a Developer ID and notarization are optional. See
 [Building on macOS](docs/macos/building.md) for requirements, build options,
 signing and entitlements.

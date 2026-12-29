@@ -100,7 +100,7 @@ public sealed partial class DirectExecutionBackend
             ["r13"] = *(ulong*)(arguments + 72),
             ["r14"] = *(ulong*)(arguments + 80),
             ["r15"] = *(ulong*)(arguments + 88),
-            ["stack"] = (ulong)arguments + 96,
+            ["stack"] = ImportStackPointer(arguments),
         };
         _ownershipTrace!.Record(context, name, caller, returned, result, GetCurrentThreadId(), registers);
     }
@@ -114,7 +114,7 @@ public sealed partial class DirectExecutionBackend
             *(ulong*)(arguments + 72), *(ulong*)(arguments + 80), *(ulong*)(arguments + 88));
         if (_mutexMemoryCallers.Contains(caller) &&
             ActiveCpuContext is { } memoryContext)
-            RecordMutexMemory(memoryContext, entry, frame, (ulong)arguments + 96);
+            RecordMutexMemory(memoryContext, entry, frame, ImportStackPointer(arguments));
         lock (_mutexTraceGate)
         {
             if (ActiveCpuContext is { } context) _mutexTraceContexts.Add(context);

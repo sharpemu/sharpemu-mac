@@ -368,7 +368,7 @@ internal sealed partial class MetalRenderHost
             label = $"{label}-{described}";
         }
 
-        if (!_dumpSnapshots || _renderEncoder != 0 || _computeEncoder != 0)
+        if (!_dumpSnapshots || !_renderEncoder.IsNull || !_computeEncoder.IsNull)
         {
             return false;
         }
@@ -410,22 +410,21 @@ internal sealed partial class MetalRenderHost
         var readback = _guestMemory.CreateReportBuffer(total * depth, "SharpEmu TargetSnapshot", out var contents, out _);
         var blit = PassProfileEnabled
             ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, "target-snapshot")
-            : MetalNative.Send(EnsureCommandBuffer(), SelBlitEncoder);
+            : EnsureCommandBuffer().BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (blit == 0)
+        if (blit.IsNull)
         {
             MetalNative.SendVoid(readback, MetalNative.Selector("release"));
             return true;
         }
 
-        MetalNative.SendCopyTextureToBufferOptions(
-            blit, SelDumpCopyTextureToBuffer, texture, 0, 0, default,
+        blit.CopyTextureToBuffer(texture, 0, 0, default,
             new MtlSize { Width = width, Height = height, Depth = depth },
             readback, 0, (nuint)rowBytes, (nuint)total,
             (nuint)(pixelFormat == MtlFormat.Depth32FloatStencil8
                 ? MtlBlitOption.DepthFromDepthStencil
                 : MtlBlitOption.None));
-        MetalNative.SendVoid(blit, SelEndEncoding);
+        blit.EndEncoding();
         _snapshots.Add((readback, contents, width, height, pixelFormat, texture,
             $"s{_snapshotSerial++:D4}-{label}"));
         if (depth > 1)
@@ -567,7 +566,7 @@ internal sealed partial class MetalRenderHost
         // A compute encoder's inputs are copied when it ends, like its storage images:
         // nothing inside it writes them, so that copy is what its dispatches read.
         // A dispatch's bindings can land before its encoder opens; the encoder that opens for it copies them.
-        if (_dumpSnapshots && (_computeEncoder != 0 || compute))
+        if (_dumpSnapshots && (!_computeEncoder.IsNull || compute))
         {
             // The program is named once the dispatch is recorded (NoteDispatchState):
             // the bindings are applied before the pipeline is known here.
@@ -687,8 +686,6 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    private static readonly nint SelDumpCopyTextureToBuffer =
-        MetalNative.Selector("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
 
     private static readonly nint SelPixelFormat = MetalNative.Selector("pixelFormat");
     private static readonly nint SelWidth = MetalNative.Selector("width");
@@ -764,21 +761,20 @@ internal sealed partial class MetalRenderHost
                 MaterializePendingClears();
                 var blit = PassProfileEnabled
                     ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, "target-dump")
-                    : MetalNative.Send(EnsureCommandBuffer(), SelBlitEncoder);
+                    : EnsureCommandBuffer().BlitEncoder();
                 MetalMemoryTelemetry.BlitEncoders.Add();
-                if (blit == 0)
+                if (blit.IsNull)
                 {
                     return false;
                 }
 
-                MetalNative.SendCopyTextureToBufferOptions(
-                    blit, SelDumpCopyTextureToBuffer, texture, 0, 0, default,
+                blit.CopyTextureToBuffer(texture, 0, 0, default,
                     new MtlSize { Width = width, Height = height, Depth = 1 },
                     readback, 0, (nuint)rowBytes, (nuint)total,
                     (nuint)(pixelFormat == MtlFormat.Depth32FloatStencil8
                         ? MtlBlitOption.DepthFromDepthStencil
                         : MtlBlitOption.None));
-                MetalNative.SendVoid(blit, SelEndEncoding);
+                blit.EndEncoding();
                 FlushAndWaitForGpu();
 
                 source = DumpSpan(contents, (int)total).ToArray();

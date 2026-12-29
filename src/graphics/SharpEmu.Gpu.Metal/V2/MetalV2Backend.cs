@@ -79,8 +79,6 @@ internal sealed class MetalV2Backend : IGuestGpuBackend
         MetalV2Presenter.HideSplashScreen();
     }
 
-    public bool HoldsAtSplashScreen => MetalShaderPrewarm.Gate.Holds;
-
     public void Submit(byte[] bgraFrame, uint width, uint height) =>
         MetalV2Presenter.Submit(bgraFrame, width, height);
 

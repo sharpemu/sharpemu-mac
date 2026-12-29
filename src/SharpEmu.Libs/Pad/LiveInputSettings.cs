@@ -39,19 +39,7 @@ public static class LiveInputSettings
         {
             channel.SendToLauncher(settings);
         }
-        else
-        {
-            // No launcher to carry the change (a CLI launch): the split's GPU process, which reads the pad, is told
-            // directly. With a launcher the change reaches it through the launcher's channel instead.
-            PeerForwarder?.Invoke(settings);
-        }
     }
-
-    /// <summary>
-    /// Set by the split's guest process: a change made here (the in-game menu) for the GPU process when no launcher
-    /// channel carries it.
-    /// </summary>
-    public static Action<InputSettings>? PeerForwarder { get; set; }
 
     /// <summary>Whether the launcher handed this process a live settings channel (opened on first use).</summary>
     public static bool HasLauncherChannel
@@ -63,7 +51,7 @@ public static class LiveInputSettings
         }
     }
 
-    // The menu thread (Apply), the window or split input thread (Poll) and the split's session can all ask first: the
+    // The menu thread (Apply) and the window thread (Poll) can both ask first: the
     // channel is opened once, under the gate.
     private static void EnsureChannel()
     {

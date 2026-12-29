@@ -6,7 +6,6 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
-using SharpEmu.GpuRemote;
 using SharpEmu.HLE.Host.Sandbox;
 using SharpEmu.HLE.Host.Windows;
 using SharpEmu.HLE.Diagnostics;
@@ -147,8 +146,7 @@ internal sealed class EmulatorProcess : IDisposable
             {
                 foreach (var (name, value) in environment ?? new Dictionary<string, string?>())
                     Environment.SetEnvironmentVariable(name, value);
-                // macOS keeps the GC its app bundle configures (Info.plist), as the CLI does for its game processes.
-                foreach (var (name, value) in OperatingSystem.IsMacOS() ? Enumerable.Empty<KeyValuePair<string, string>>() : GcFootprint.ChildDefaults())
+                foreach (var (name, value) in GcFootprint.ChildDefaults())
                 {
                     if (environment?.ContainsKey(name) == true) continue;
                     gcDefaults.Add(name);
@@ -408,9 +406,8 @@ internal sealed class EmulatorProcess : IDisposable
     }
 
     /// <summary>
-    /// macOS: as the Process.Start path, through posix_spawn (<see cref="HostChildProcess"/>): this GUI may be the
-    /// x86-64 process, where a fork under Rosetta can freeze it against the GC. The emulator stays in this process's
-    /// group, shares its stdin, and makes itself a group leader when it starts (OwnerProcessWatch), as before.
+    /// macOS: as the Process.Start path, through posix_spawn (<see cref="HostChildProcess"/>), because a fork
+    /// can freeze this process against the GC. The emulator stays in this process's group, shares its stdin, and makes itself a group leader when it starts (OwnerProcessWatch), as before.
     /// </summary>
     private void StartSpawned(string exePath, IReadOnlyList<string> arguments, string directory,
         IReadOnlyDictionary<string, string?> childEnvironment, ILauncherInputSettingsChannel? inputChannel)

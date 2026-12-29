@@ -61,6 +61,17 @@ public sealed class GuestStackPlacementTests
     [Fact]
     public void TheStackAreaIsWhereNoTitleMapsAndTheHostAllowsIt()
     {
+        if (!GuestMemoryLayout.LowAddressesAreGuests)
+        {
+            // Below what the kernel gives a title, beside the moved programs, and at addresses the console could return.
+            Assert.True(GuestMemoryLayout.StackAreaStart >= GuestMemoryLayout.HostBlockedWindowEnd);
+            Assert.True(GuestMemoryLayout.StackAreaEnd <= GuestMemoryLayout.ImageBase ||
+                GuestMemoryLayout.StackAreaStart >= GuestMemoryLayout.ImageBase + GuestMemoryLayout.ImageAreaBytes);
+            Assert.True(GuestMemoryLayout.StackAreaEnd <= GuestMemoryLayout.SearchStartPastStacks);
+            Assert.True(GuestMemoryLayout.StackAreaEnd <= GuestMemoryLayout.UserAreaEnd);
+            return;
+        }
+
         Assert.True(GuestMemoryLayout.StackAreaEnd <= GuestMemoryLayout.UserAreaStart);
         Assert.True(GuestMemoryLayout.StackAreaEnd <= GuestAddressWindow.Start);
         // Modules are loaded below 0x9_0000_0000, and the code generated for one is within 2 GiB of it.
@@ -68,7 +79,7 @@ public sealed class GuestStackPlacementTests
     }
 
     // The console maps stacks for the CPU alone; a page watch on one would fault on the thread's own stack.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AStackIsNotRegisteredAsGpuMemoryAndATitlesOwnMappingThereIs()
     {
         if (!OperatingSystem.IsMacOS())
@@ -92,11 +103,16 @@ public sealed class GuestStackPlacementTests
     }
 
     // Kernel-chosen addresses come from 0x2_0000_0000 up, and a title with much address space gets that far.
+    public static TheoryData<ulong, ulong> HintsBetweenTheStacks => new()
+    {
+        { GuestMemoryLayout.StackAreaStart - Page, 2 * Page },
+        { GuestMemoryLayout.StackAreaStart, Page },
+        { GuestMemoryLayout.GuestThreadStackSlot - Page, Page },
+        { GuestMemoryLayout.StackAreaEnd - Page, Page },
+    };
+
     [Theory]
-    [InlineData(GuestMemoryLayout.StackAreaStart - Page, 2 * Page)]
-    [InlineData(GuestMemoryLayout.StackAreaStart, Page)]
-    [InlineData(GuestMemoryLayout.GuestThreadStackSlot - Page, Page)]
-    [InlineData(GuestMemoryLayout.StackAreaEnd - Page, Page)]
+    [MemberData(nameof(HintsBetweenTheStacks))]
     public void AMappingTheKernelPlacesIsNeverBetweenTheStacks(ulong hint, ulong size)
     {
         if (!OperatingSystem.IsMacOS())
@@ -114,13 +130,18 @@ public sealed class GuestStackPlacementTests
         Assert.True(address >= GuestMemoryLayout.SearchStartPastStacks, $"0x{address:X}");
     }
 
+    public static TheoryData<ulong, ulong, bool> RangesAtTheStackArea => new()
+    {
+        { GuestMemoryLayout.StackAreaStart - Page, Page, false },
+        { GuestMemoryLayout.StackAreaStart - Page, Page + 1, true },
+        { 0UL, ulong.MaxValue, true },
+        { GuestMemoryLayout.StackAreaStart, 1UL, true },
+        { GuestMemoryLayout.StackAreaEnd - 1, 1UL, true },
+        { GuestMemoryLayout.StackAreaEnd, Page, false },
+    };
+
     [Theory]
-    [InlineData(GuestMemoryLayout.StackAreaStart - Page, Page, false)]
-    [InlineData(GuestMemoryLayout.StackAreaStart - Page, Page + 1, true)]
-    [InlineData(0UL, ulong.MaxValue, true)]
-    [InlineData(GuestMemoryLayout.StackAreaStart, 1UL, true)]
-    [InlineData(GuestMemoryLayout.StackAreaEnd - 1, 1UL, true)]
-    [InlineData(GuestMemoryLayout.StackAreaEnd, Page, false)]
+    [MemberData(nameof(RangesAtTheStackArea))]
     public void ARangeOverlapsTheStackAreaWhenItTouchesOneByteOfIt(ulong address, ulong size, bool expected) =>
         Assert.Equal(expected && OperatingSystem.IsMacOS(), GuestMemoryLayout.OverlapsStackArea(address, size));
 
@@ -169,13 +190,17 @@ public sealed class GuestStackPlacementTests
         Assert.Equal(AccessDenied, QueryResult(test, table + (0x6FFF_BE00_0000UL >> 12)));
     }
 
-    // The real host has to let the emulator map the area. An arm64 process keeps the low range to itself.
-    [NativeX64Fact]
-    public void TheHostMapsAThreadsStackInTheStackArea()
+    // The real host has to let the emulator map the area. An arm64 process that runs no guest code leaves it to the system.
+    // A running title's memory holds the application area from the start, where the stacks may have been moved to.
+    [GuestExecutionTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheHostMapsAThreadsStackInTheStackArea(bool holdApplicationArea)
     {
         if (!OperatingSystem.IsMacOS())
             return;
-        using var memory = new SharpEmu.Core.Memory.PhysicalVirtualMemory(viewHost: HostViewMemory.Create());
+        using var memory = new SharpEmu.Core.Memory.PhysicalVirtualMemory(viewHost: HostViewMemory.Create(),
+            preReserveGuestAddressSpace: holdApplicationArea);
         Assert.True(DirectExecutionBackend.TryMapGuestThreadRegionForTest(memory,
             DirectExecutionPlatform.Current.GuestThreadStackBaseAddress, 0x20_0000, out var first));
         Assert.True(DirectExecutionBackend.TryMapGuestThreadRegionForTest(memory,

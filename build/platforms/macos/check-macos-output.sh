@@ -5,8 +5,7 @@
 # macOS output policy check. Given a directory (a publish output or an
 # assembled SharpEmu.app), report — and optionally delete — any file that must
 # never ship in a macOS SharpEmu artifact, and verify that every Mach-O binary
-# has an x86_64 slice (or, with --arch, the slice that artifact runs as: the
-# two-process split's GPU host is osx-arm64).
+# has an arm64 slice (with --thin: that arm64 is its only slice).
 #
 # Called from build/platforms/macos/macos.targets after an osx-* publish and
 # again from scripts/macos/build-app.sh on the finished bundle. The matching
@@ -16,13 +15,7 @@
 # policy into a no-op that still looks green.
 #
 # Usage:
-#   check-macos-output.sh <directory> [--strip] [--forbid-sdl] [--skip-arch] [--arch <slice>]
-#                         [--arch-exclude <path>]...
-#
-# --arch-exclude leaves a subdirectory or file (relative to <directory>) out of
-# the architecture check only, for a bundle that carries the native arm64 GUI
-# and GPU hosts beside its x86_64 payload; check those on their own with --arch.
-# It may be repeated.
+#   check-macos-output.sh <directory> [--strip] [--forbid-sdl] [--skip-arch] [--thin]
 
 set -euo pipefail
 
@@ -30,30 +23,14 @@ directory=""
 strip_forbidden=false
 forbid_sdl=false
 check_arch=true
-required_arch=x86_64
-arch_excludes=()
+thin=false
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --strip) strip_forbidden=true ;;
         --forbid-sdl) forbid_sdl=true ;;
         --skip-arch) check_arch=false ;;
-        --arch)
-            if [ "$#" -lt 2 ]; then
-                echo "check-macos-output.sh: --arch needs a slice name" >&2
-                exit 2
-            fi
-            required_arch="$2"
-            shift
-            ;;
-        --arch-exclude)
-            if [ "$#" -lt 2 ]; then
-                echo "check-macos-output.sh: --arch-exclude needs a subdirectory" >&2
-                exit 2
-            fi
-            arch_excludes+=("$2")
-            shift
-            ;;
+        --thin) thin=true ;;
         -*) echo "check-macos-output.sh: unknown option $1" >&2; exit 2 ;;
         *)
             if [ -n "${directory}" ]; then
@@ -134,7 +111,7 @@ EOF
     else
         echo "macOS output policy violation in ${directory}:" >&2
         printf '%s\n' "${forbidden}" >&2
-        echo "The macOS build is Metal-only and osx-x64-only, so it must not carry" >&2
+        echo "The macOS build is Metal-only and osx-arm64-only, so it must not carry" >&2
         echo "Vulkan/MoltenVK assets or sibling-OS natives. Scope the offending native" >&2
         echo "asset package to its RID; see build/platforms/macos/macos.targets." >&2
         exit 1
@@ -145,33 +122,18 @@ if [ "${check_arch}" != true ]; then
     exit 0
 fi
 
-# Every Mach-O in the artifact has to be able to run in the x86_64 process the
-# emulator requires. A universal binary with an x86_64 slice is fine; an
-# arm64-only one would fail to load at runtime with a confusing dyld error, so
-# catch it here instead. The GPU host is the mirror image: --arch arm64.
+# SharpEmu is a native arm64 process. A binary without an arm64 slice would fail
+# to load at runtime with a confusing dyld error, so catch it here instead.
 arch_failures=""
-# MSBuild may inherit Rosetta's execution architecture while Command Line
-# Tools ship ARM64-only. Inspect x64 payloads using the host's native lipo.
-lipo_command=(/usr/bin/lipo)
-if [ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" = "1" ]; then
-    lipo_command=(/usr/bin/arch -arm64 /usr/bin/lipo)
-fi
 while IFS= read -r candidate; do
     [ -n "${candidate}" ] || continue
-    excluded=false
-    for exclude in ${arch_excludes[@]+"${arch_excludes[@]}"}; do
-        case "${candidate}" in
-            "${directory}/${exclude}" | "${directory}/${exclude}"/*) excluded=true ;;
-        esac
-    done
-    [ "${excluded}" = false ] || continue
     case "$(file -b "${candidate}")" in
         *Mach-O*) ;;
         *) continue ;;
     esac
-    slices="$("${lipo_command[@]}" -archs "${candidate}" 2>/dev/null || true)"
-    case " ${slices} " in
-        *" ${required_arch} "*) ;;
+    slices="$(/usr/bin/lipo -archs "${candidate}" 2>/dev/null || true)"
+    case "${thin} ${slices} " in
+        "true arm64 " | "false "*"arm64 "*) ;;
         *) arch_failures="${arch_failures}${candidate} [${slices:-unreadable}]"$'\n' ;;
     esac
 done <<EOF
@@ -181,14 +143,12 @@ EOF
 if [ -n "${arch_failures}" ]; then
     echo "macOS architecture policy violation in ${directory}:" >&2
     printf '%s' "${arch_failures}" >&2
-    if [ "${required_arch}" = x86_64 ]; then
-        echo "Every Mach-O binary needs an x86_64 slice: SharpEmu executes guest x86-64" >&2
-        echo "code natively, so the host process is always x86-64 (Rosetta 2 on Apple" >&2
-        echo "Silicon)." >&2
+    if [ "${thin}" = true ]; then
+        echo "Every Mach-O binary of the bundle must be arm64 only." >&2
     else
-        echo "Every Mach-O binary of this artifact needs a ${required_arch} slice." >&2
+        echo "Every Mach-O binary needs an arm64 slice: SharpEmu runs as a native arm64 process." >&2
     fi
     exit 1
 fi
 
-echo "macOS output policy: ${directory} is clean (no forbidden assets, all Mach-O binaries have an ${required_arch} slice)."
+echo "macOS output policy: ${directory} is clean (no forbidden assets, all Mach-O binaries have an arm64 slice)."

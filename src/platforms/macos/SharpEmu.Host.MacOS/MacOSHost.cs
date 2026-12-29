@@ -16,10 +16,8 @@ public static class MacOSHost
     /// Creates the macOS host platform.
     /// </summary>
     /// <exception cref="PlatformNotSupportedException">
-    /// The current process cannot execute the guest. The backend executes
-    /// guest x86-64 natively and emits x86-64 stubs, so a native ARM64 process
-    /// must be rejected here rather than crash undefined later (x64 processes
-    /// under Rosetta 2 report <see cref="Architecture.X64"/>).
+    /// The current process cannot execute the guest: guest code is translated to
+    /// arm64 code, and <see cref="HostPage"/> is the page size of such a process.
     /// </exception>
     /// <param name="audio">
     /// The audio output to use. Null uses this package's native CoreAudio
@@ -28,49 +26,36 @@ public static class MacOSHost
     /// </param>
     public static IHostPlatform Create(IHostAudioOutput? audio = null)
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.Arm64)
         {
-            throw new PlatformNotSupportedException(
-                "SharpEmu native guest execution requires an x86-64 macOS process. " +
-                "On Apple Silicon, use the osx-x64 build under Rosetta 2.");
+            throw new PlatformNotSupportedException("SharpEmu for macOS runs only as a native arm64 process.");
         }
 
         return new MacOSHostPlatform(audio ?? new MacCoreAudioOutput());
     }
 
-    /// <summary>Creates plain host memory without requiring an x64 guest process.</summary>
-    public static IHostMemoryRaw CreateMemory() => new MacHostMemory();
+    /// <summary>Creates plain host memory without requiring a process that can run guest code.</summary>
+    public static IHostMemoryRaw CreateMemory()
+    {
+        PrepareGuestAddresses();
+        return new MacHostMemory();
+    }
 
     /// <summary>
     /// Creates a macOS placeholder/view memory backend. Not gated on the
     /// process architecture: this is plain host virtual memory, usable in
     /// processes that cannot run guest code.
     /// </summary>
-    public static IHostViewMemory CreateViewMemory() => new MacHostViews();
-
-    /// <summary>
-    /// Creates the view backend's guest-memory sharing side, for the two-process split: shared
-    /// regions and mirrors of a backing another process owns. Not gated on the process
-    /// architecture: the process mapping the mirror is native arm64.
-    /// </summary>
-    public static IHostGuestMirrorMemory CreateGuestMirrorMemory() => new MacHostViews();
-
-    /// <summary>
-    /// Serves a shareable backing's export and its view table to other processes, under a Mach
-    /// bootstrap name unique to this call (<paramref name="serviceName"/>), until the result is
-    /// disposed. Both must stay alive until then.
-    /// </summary>
-    public static IDisposable ServeGuestMemory(GuestBackingExport backing, HostSharedRegion viewTable, out string serviceName)
+    public static IHostViewMemory CreateViewMemory()
     {
-        var server = MacGuestMemoryRendezvous.Serve(backing, viewTable);
-        serviceName = server.ServiceName;
-        return server;
+        PrepareGuestAddresses();
+        return new MacHostViews();
     }
 
     /// <summary>
-    /// Receives the guest memory another process serves under <paramref name="serviceName"/>,
-    /// waiting up to <paramref name="timeout"/> for it to appear and answer.
+    /// Makes room at the guest's own addresses in a process that will run guest code. Best before anything
+    /// allocates much: until then such a process has 2 GiB below the range macOS blocks, and what does not fit there
+    /// lands right above that range, where a title may ask for memory.
     /// </summary>
-    public static GuestMemoryShare ConnectGuestMemory(string serviceName, TimeSpan timeout) =>
-        MacGuestMemoryRendezvous.Connect(serviceName, timeout);
+    public static void PrepareGuestAddresses() => MacSharedRegion.PrepareLowAddresses();
 }

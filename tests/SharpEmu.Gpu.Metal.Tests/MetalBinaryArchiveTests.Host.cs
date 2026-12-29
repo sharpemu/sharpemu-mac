@@ -92,7 +92,7 @@ public sealed unsafe class MetalBinaryArchiveHostTests(ITestOutputHelper output)
 
     private sealed class AddressSpace : IGuestAddressSpace
     {
-        public ulong ProtectionPageSize => 4096;
+        public ulong ProtectionPageSize => TrackerLayout.PageBytes;
         public bool TryProtect(ulong address, ulong size, GuestPageProtection protection) => true;
         public ulong AllocateAt(ulong desiredAddress, ulong size, bool executable = true, bool allowAlternative = true) => throw new NotSupportedException();
         public bool TryBackFixedRange(ulong address, ulong size, bool executable) => throw new NotSupportedException();
@@ -152,14 +152,14 @@ public sealed unsafe class MetalBinaryArchiveHostTests(ITestOutputHelper output)
 
     private sealed class Rig : IDisposable
     {
-        private readonly nint _queue;
+        private readonly MetalQueue _queue;
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
         private readonly Backing _backing = new();
 
         public Rig(nint device)
         {
-            _queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+            _queue = MetalQueue.Create(device);
             _pages = new PageGuard(_space);
             Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, new MetalGpuWorkerRelay(static () => { }));
         }
@@ -172,7 +172,7 @@ public sealed unsafe class MetalBinaryArchiveHostTests(ITestOutputHelper output)
             Host.Dispose();
             _pages.Dispose();
             _backing.Dispose();
-            MetalNative.SendVoid(_queue, MetalNative.Selector("release"));
+            _queue.Release();
         }
     }
 }

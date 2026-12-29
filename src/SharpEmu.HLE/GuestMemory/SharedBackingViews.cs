@@ -18,10 +18,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
 
     private readonly IHostViewMemory _host;
     private readonly HostBackingObject? _backing;
-    private long _executeRefusals;
-
-    /// <summary>Guest requests to make backed memory executable that this host refused.</summary>
-    public long ExecuteRefusals => Interlocked.Read(ref _executeRefusals);
     private readonly object _lock = new();
     private readonly SortedList<ulong, ViewRecord> _views = new();
     // Small copies stay under the metadata lock to avoid reservation overhead.
@@ -46,6 +42,9 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     // change rarely. Single-view accesses search this immutable copy of _views without
     // the lock; every change to _views republishes it under the lock.
     private ViewSnapshot _snapshot = ViewSnapshot.Empty;
+    // The views the guest may run code from, published with the snapshot (ReportChangedCode).
+    private ViewRecord[] _codeViews = [];
+    private bool _codeViewsChanged;
 
     // Chunked backing only: view records reaching into each chunk, so a release never empties
     // a chunk some guest address still maps. Changed under _lock (SetViewLocked/RemoveViewAtLocked).
@@ -53,10 +52,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
 
     // Chunked backing only: which chunks a texture holds instead of the alias (GuestSingleCopy).
     private readonly GuestSingleCopy? _singleCopy;
-
-    // Shareable backing only (SHARPEMU_GPU_PROCESS=1): every view record and a log of their changes,
-    // in shared memory, for a process that replicates the views. Changed under _lock (SetViewLocked/RemoveViewAtLocked).
-    private readonly GuestViewTable? _viewTable;
 
     // Single-view (alias) accesses in flight; Dispose waits for them before releasing the alias.
     // A copy reservation also waits for these: they touch the alias without checking it.
@@ -101,11 +96,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             }
             throw;
         }
-
-        // Last: nothing above can fail after it, so the table needs no cleanup here. Protection
-        // changes are only logged: tracking them in the entries costs every write fault a split.
-        if (_backing?.Export is not null && host is IHostGuestMirrorMemory mirrorHost)
-            _viewTable = GuestViewTable.TryCreate(mirrorHost, _backing.Size, trackProtection: false);
     }
 
     public bool IsAvailable => _backing != null && !Volatile.Read(ref _disposeRequested) && !Volatile.Read(ref _disposed) && !_backing.IsClosing && !_backing.IsDisposed;
@@ -113,12 +103,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     public bool CleanupComplete => Volatile.Read(ref _cleanupComplete);
 
     public ulong AliasBase => _backing?.AliasBase ?? 0;
-
-    /// <summary>What another process needs to map this backing; null unless the host made it shareable.</summary>
-    public GuestBackingExport? BackingExport => _backing?.Export;
-
-    /// <summary>The shared table of this backing's views; null unless the backing is shareable.</summary>
-    public GuestViewTable? ViewTable => _viewTable;
 
     public ulong Size => _backing?.Size ?? 0;
 
@@ -526,6 +510,8 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         if (!HostManagedWriteIntervals.AllowsBytes(interval)) throw new InvalidOperationException("Participating write lost admission.");
         try { NativeMemory.Clear((void*)(AliasBase + offset), (nuint)count); succeeded = true; }
         finally { HostBackingObject.EndManagedWrite(interval, succeeded); }
+
+        ReportChangedCode(offset, count);
     }
 
     // A chunked backing clears whole chunks by emptying them: the same zeros through every
@@ -568,7 +554,11 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             succeeded = true;
             return result;
         }
-        finally { HostBackingObject.EndManagedWrite(interval, succeeded); }
+        finally
+        {
+            HostBackingObject.EndManagedWrite(interval, succeeded);
+            ReportChangedCode(offset, count);
+        }
     }
 
     // dormantEnvelope: the caller holds a dormant operation token (HostManagedWriteIntervals.IsDormant),
@@ -586,6 +576,8 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             succeeded = true;
         }
         finally { HostBackingObject.EndManagedWrite(interval, succeeded); }
+
+        ReportChangedCode(destination - AliasBase, (ulong)source.Length);
     }
 
     private void CopyCanonicalAliasChunk(ulong source, ulong destination, int bytes, bool dormantEnvelope = false)
@@ -597,6 +589,8 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         if (!HostManagedWriteIntervals.AllowsBytes(interval)) throw new InvalidOperationException("Participating write lost admission.");
         try { Buffer.MemoryCopy((void*)source, (void*)destination, bytes, bytes); succeeded = true; }
         finally { HostBackingObject.EndManagedWrite(interval, succeeded); }
+
+        ReportChangedCode(destination - AliasBase, (ulong)bytes);
     }
 
     // Fault forensics (GuestBackingForensics): a copy of every view record. A fault dump may run
@@ -788,6 +782,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             {
                 var dormant = HostManagedWriteIntervals.IsDormant(interval);
                 CopyToCanonicalAlias(firstTarget, first, dormant);
+                Volatile.WriteBarrier(); // Two ordinary writes would land in this order for every thread.
                 CopyToCanonicalAlias(secondTarget, second, dormant);
                 succeeded = true;
                 return true;
@@ -870,7 +865,12 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             }
             finally { HostBackingObject.EndManagedWrite(interval, succeeded); }
         }
-        finally { _singleCopy?.AfterFill(overwrite, destination - AliasBase, (ulong)Math.Clamp(produced, 0, length)); }
+        finally
+        {
+            _singleCopy?.AfterFill(overwrite, destination - AliasBase, (ulong)Math.Clamp(produced, 0, length));
+            // The whole range: a fill that threw does not say how far it got.
+            ReportChangedCode(destination - AliasBase, (ulong)length);
+        }
     }
 
     public bool TryReadBacking(ulong address, Span<byte> data)
@@ -1435,21 +1435,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             return false;
         }
 
-        // A backing whose views the host cannot make executable refuses here, before a view is
-        // remapped: the host would map it without execute and the access restore would then fail.
-        if (_backing is { ViewsCanExecute: false })
-        {
-            var refused = Interlocked.Increment(ref _executeRefusals);
-            if (refused <= 4 || (refused & (refused - 1)) == 0)
-            {
-                Console.Error.WriteLine(
-                    $"[MEMORY][ERROR] Guest execute on backed memory 0x{address:X}+0x{size:X} refused: this host maps " +
-                    $"the guest backing without execute (refusal #{refused}; macOS: SHARPEMU_GUEST_BACKING=shm or an arm64 process).");
-            }
-
-            return false;
-        }
-
         lock (_lock)
         {
             WaitForCopies();
@@ -1578,26 +1563,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _snapshot);
-        var end = address + size;
-        var current = address;
-        while (current < end)
-        {
-            if (!snapshot.TryFind(current, out var chunk, out var index))
-            {
-                return false;
-            }
-
-            ref readonly var found = ref snapshot.At(chunk, index);
-            if (current >= found.Address + found.Size)
-            {
-                return false;
-            }
-
-            current = Math.Min(end, found.Address + found.Size);
-        }
-
-        return true;
+        return Volatile.Read(ref _snapshot).Covers(address, size);
     }
 
     public bool Contains(ulong address, ulong size)
@@ -1726,7 +1692,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
                 }
             }
             _backing?.Dispose();
-            _viewTable?.Dispose();
             lock (_lock) Volatile.Write(ref _cleanupComplete, true);
         }
         finally { Monitor.Exit(_disposeGate); }
@@ -1846,6 +1811,12 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
                 ? ViewSnapshot.Build(_views)
                 : current.Rebuilt(_views, _changedLow, _changedHigh);
         (_changedLow, _changedHigh) = (ulong.MaxValue, 0);
+        if (_codeViewsChanged)
+        {
+            _codeViewsChanged = false;
+            Volatile.Write(ref _codeViews, [.. _views.Values.Where(record => IsCode(record))]);
+        }
+
         Volatile.Write(ref _snapshot, snapshot);
     }
 
@@ -1973,50 +1944,9 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _snapshot);
-        if (TryFindAlias(snapshot, address, size, out target))
+        if (!Volatile.Read(ref _snapshot).TryResolveSpan(address, size, out var offset) || Volatile.Read(ref _disposed) ||
+            _backing is null || !IsWithinBacking(offset, size))
         {
-            return true;
-        }
-
-        if (!snapshot.TryFind(address, out var chunk, out var index) || Volatile.Read(ref _disposed) || _backing is null)
-        {
-            target = 0;
-            return false;
-        }
-
-        var record = snapshot.At(chunk, index);
-        if (address >= record.Address + record.Size)
-        {
-            target = 0;
-            return false;
-        }
-
-        var offset = record.Offset + address - record.Address;
-        var covered = record.Address + record.Size - address;
-        while (covered < size)
-        {
-            if (!snapshot.TryNext(ref chunk, ref index))
-            {
-                target = 0;
-                return false;
-            }
-
-            var next = snapshot.At(chunk, index);
-            // Adjacent in guest space and continuing at the next backing byte.
-            if (next.Address != record.Address + record.Size || next.Offset != record.Offset + record.Size)
-            {
-                target = 0;
-                return false;
-            }
-
-            record = next;
-            covered += record.Size;
-        }
-
-        if (!IsWithinBacking(offset, size))
-        {
-            target = 0;
             return false;
         }
 
@@ -2047,7 +1977,26 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
     private bool IsWithinBacking(ulong offset, ulong size) =>
         size != 0 && offset < Size && size <= Size - offset;
 
-    // Every change to _views goes through these two, so a chunked backing always knows how
+    // Says which code a write to the backing changed, under every address a guest may run it from: the write may have
+    // come through another view of the same bytes. Called after the bytes landed. A guest that maps no backed memory
+    // executable, as nearly all do, pays one load.
+    private void ReportChangedCode(ulong offset, ulong size)
+    {
+        foreach (var view in Volatile.Read(ref _codeViews))
+        {
+            var start = Math.Max(offset, view.Offset);
+            var end = Math.Min(offset + size, view.Offset + view.Size);
+            if (start < end)
+            {
+                HostMemory.OnCodeChanged(view.Address + (start - view.Offset), end - start);
+            }
+        }
+    }
+
+    private static bool IsCode(in ViewRecord record) => record.Protection is
+        HostPageProtection.Execute or HostPageProtection.ReadExecute or HostPageProtection.ReadWriteExecute or HostPageProtection.ExecuteWriteCopy;
+
+    // Every change to _views goes through these three, so a chunked backing always knows how
     // many view records reach into each chunk. Must be called under _lock.
     private void SetViewLocked(ViewRecord record)
     {
@@ -2061,9 +2010,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         _views[record.Address] = record;
         CountChunkViews(record, 1);
         NoteViewChangeLocked(record);
-        if (_viewTable is not { } table) return;
-        if (hadRecord) table.Remap(replaced.Address, replaced.Size, record.Address, record.Size, record.Offset, record.Protection);
-        else table.Map(record.Address, record.Size, record.Offset, record.Protection);
     }
 
     private void RemoveViewAtLocked(int index)
@@ -2072,11 +2018,9 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         CountChunkViews(removed, -1);
         NoteViewChangeLocked(removed);
         _views.RemoveAt(index);
-        _viewTable?.Unmap(removed.Address, removed.Size);
     }
 
     // Takes [address, address + size) out of a view that contains it; what is left on each side becomes a view of its own.
-    // The view table loses only the range, in one change.
     private void CutViewAtLocked(int index, ulong address, ulong size)
     {
         var old = _views.Values[index];
@@ -2097,8 +2041,6 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
             _views.Add(right.Address, right);
             CountChunkViews(right, 1);
         }
-
-        _viewTable?.Unmap(address, size);
     }
 
     // Before a cut view's record comes back whole: the part in front has the view's own address and is replaced by it.

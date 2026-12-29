@@ -26,7 +26,7 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
 {
     private const ulong MiB = 1024 * 1024;
     private const ulong GiB = 1024 * MiB;
-    private const ulong GuestBase = 0x2_0000_0000;
+    private const ulong GuestBase = 0x80_0000_0000; // in the PRT area, above the window macOS keeps
     private const uint Side = 64;
     private const ulong ImageSize = Side * Side * 4;
 
@@ -509,7 +509,7 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
 
     private sealed class AddressSpace : IGuestAddressSpace
     {
-        public ulong ProtectionPageSize => 4096;
+        public ulong ProtectionPageSize => TrackerLayout.PageBytes;
         public bool TryProtect(ulong address, ulong size, GuestPageProtection protection) => true;
         public ulong AllocateAt(ulong desiredAddress, ulong size, bool executable = true, bool allowAlternative = true) => throw new NotSupportedException();
         public bool TryBackFixedRange(ulong address, ulong size, bool executable) => throw new NotSupportedException();
@@ -666,6 +666,8 @@ public sealed unsafe partial class MetalImageBudgetTests(ITestOutputHelper outpu
     private sealed class Owner(MetalTransferHarness harness) : IMetalImageCacheOwner
     {
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => CompletedOverride ?? harness.CompletedSerial;
 

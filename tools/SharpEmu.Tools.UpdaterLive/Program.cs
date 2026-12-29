@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Application;
-using SharpEmu.GpuRemote;
+using SharpEmu.Logging;
 
 namespace SharpEmu.Tools.UpdaterLive;
 
@@ -55,7 +55,7 @@ internal static class Program
     {
         var nightlies = await Updater.GetNightliesAsync();
         var inBundle = MacAppBundleUpdater.FindBundleRoot(AppContext.BaseDirectory) is not null;
-        var platform = Updater.SelectPlatform(true, false, false, System.Runtime.InteropServices.Architecture.X64, inBundle)!;
+        var platform = Updater.SelectPlatform(true, false, false, System.Runtime.InteropServices.Architecture.Arm64, inBundle)!;
         Console.WriteLine($"stream {platform.Rid}{platform.Extension} (in bundle: {inBundle})");
         foreach (var entry in nightlies)
         {

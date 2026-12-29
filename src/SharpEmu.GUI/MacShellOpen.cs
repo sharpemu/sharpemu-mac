@@ -2,15 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.Versioning;
-using SharpEmu.GpuRemote;
 using SharpEmu.Logging;
 
 namespace SharpEmu.GUI;
 
 /// <summary>
 /// macOS: opens a URL or a folder with its default application through <c>/usr/bin/open</c>, started with
-/// posix_spawn (<see cref="HostChildProcess"/>). Process.Start forks, and this GUI may be the x86-64 process, where a
-/// fork under Rosetta can freeze it against the GC; a shell-execute Process.Start ran the same <c>open</c>.
+/// posix_spawn (<see cref="HostChildProcess"/>). Process.Start forks, which can freeze this process against
+/// the GC; a shell-execute Process.Start ran the same <c>open</c>.
 /// </summary>
 internal static class MacShellOpen
 {

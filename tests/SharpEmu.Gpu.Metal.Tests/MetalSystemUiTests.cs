@@ -38,7 +38,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         MetalV2Presenter.ConfigurePresentForTests(device, Width, Height, layerHdr: hdr);
         var source = Pattern();
         var texture = Upload(device, source);
-        var queue = Native.Send(device, Native.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         try
         {
             // The frame as the drawable's pass draws it on an SDR layer: the reference for the SDR capture.
@@ -51,10 +51,10 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
                 calls++;
             });
             Assert.True(MetalV2Presenter.CaptureWantedForTests);
-            var command = Native.Send(queue, Native.Selector("commandBuffer"));
+            var command = queue.NewCommandBuffer();
             MetalV2Presenter.StartFrameReadbackForTests(command, texture, Width, Height, pqSource: hdr);
             Assert.False(MetalV2Presenter.CaptureWantedForTests);
-            Native.SendVoid(command, Native.Selector("commit"));
+            command.Commit();
             Assert.True(MetalV2Presenter.DeliverFrameReadbackForTests(TimeSpan.FromSeconds(10)));
             Assert.Equal(1, calls);
             Assert.NotNull(captured);
@@ -66,7 +66,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         finally
         {
             Native.SendVoid(texture, Native.Selector("release"));
-            Native.SendVoid(queue, Native.Selector("release"));
+            queue.Release();
         }
     }
 
@@ -78,27 +78,27 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         MetalV2Presenter.ConfigurePresentForTests(device, Width, Height, layerHdr: false);
         var old = Upload(device, Pattern(seed: 1));
         var current = Upload(device, Pattern(seed: 2));
-        var queue = Native.Send(device, Native.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         try
         {
             Action<CapturedFrame?> first = _ => { };
             MetalV2Presenter.RequestFrameCapture(first);
-            var command = Native.Send(queue, Native.Selector("commandBuffer"));
+            var command = queue.NewCommandBuffer();
             MetalV2Presenter.StartFrameReadbackForTests(command, old, Width, Height, pqSource: false);
             MetalV2Presenter.CancelFrameCapture(first);
             var answers = new List<CapturedFrame?>();
             MetalV2Presenter.RequestFrameCapture(answers.Add);
             var stale = MetalV2Presenter.CapturesStale;
-            Native.SendVoid(command, Native.Selector("commit"));
+            command.Commit();
             Assert.True(MetalV2Presenter.DeliverFrameReadbackForTests(TimeSpan.FromSeconds(10)));
             // Before the fix the frame read back for the cancelled request answered the new one.
             Assert.Empty(answers);
             Assert.Equal(stale + 1, MetalV2Presenter.CapturesStale);
 
             Assert.True(MetalV2Presenter.CaptureWantedForTests);
-            var next = Native.Send(queue, Native.Selector("commandBuffer"));
+            var next = queue.NewCommandBuffer();
             MetalV2Presenter.StartFrameReadbackForTests(next, current, Width, Height, pqSource: false);
-            Native.SendVoid(next, Native.Selector("commit"));
+            next.Commit();
             Assert.True(MetalV2Presenter.DeliverFrameReadbackForTests(TimeSpan.FromSeconds(10)));
             var frame = Assert.Single(answers);
             Assert.NotNull(frame);
@@ -108,7 +108,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         {
             Native.SendVoid(old, Native.Selector("release"));
             Native.SendVoid(current, Native.Selector("release"));
-            Native.SendVoid(queue, Native.Selector("release"));
+            queue.Release();
         }
     }
 
@@ -118,7 +118,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         if (!RequireDevice()) return;
         var device = Device.Value;
         MetalV2Presenter.ConfigurePresentForTests(device, Width, Height, layerHdr: false);
-        var queue = Native.Send(device, Native.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var texture = Upload(device, Pattern());
         try
         {
@@ -129,9 +129,9 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
                 answer = frame;
                 calls++;
             });
-            var command = Native.Send(queue, Native.Selector("commandBuffer"));
+            var command = queue.NewCommandBuffer();
             MetalV2Presenter.StartFrameReadbackForTests(command, 0, 0, 0, pqSource: false);
-            Native.SendVoid(command, Native.Selector("commit"));
+            command.Commit();
             Assert.True(MetalV2Presenter.DeliverFrameReadbackForTests(TimeSpan.FromSeconds(10)));
             // Before the fix: an opaque black frame, delivered as a screenshot.
             Assert.Equal(1, calls);
@@ -141,9 +141,9 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
             CapturedFrame? second = null;
             MetalV2Presenter.RequestFrameCapture(_ => throw new InvalidOperationException("the menu failed"));
             MetalV2Presenter.RequestFrameCapture(frame => second = frame);
-            var next = Native.Send(queue, Native.Selector("commandBuffer"));
+            var next = queue.NewCommandBuffer();
             MetalV2Presenter.StartFrameReadbackForTests(next, texture, Width, Height, pqSource: false);
-            Native.SendVoid(next, Native.Selector("commit"));
+            next.Commit();
             Assert.True(MetalV2Presenter.DeliverFrameReadbackForTests(TimeSpan.FromSeconds(10)));
             Assert.NotNull(second);
             Assert.Equal(failed + 1, PresenterFrameCapture.CallbacksFailed);
@@ -151,7 +151,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         finally
         {
             Native.SendVoid(texture, Native.Selector("release"));
-            Native.SendVoid(queue, Native.Selector("release"));
+            queue.Release();
         }
     }
 
@@ -162,16 +162,16 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         var device = Device.Value;
         MetalV2Presenter.ConfigurePresentForTests(device, Width, Height, layerHdr: false);
         var texture = Upload(device, Pattern());
-        var queue = Native.Send(device, Native.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         try
         {
             var cancelledCalls = 0;
             Action<CapturedFrame?> cancelled = _ => cancelledCalls++;
             MetalV2Presenter.RequestFrameCapture(cancelled);
-            var command = Native.Send(queue, Native.Selector("commandBuffer"));
+            var command = queue.NewCommandBuffer();
             MetalV2Presenter.StartFrameReadbackForTests(command, texture, Width, Height, pqSource: false);
             MetalV2Presenter.CancelFrameCapture(cancelled);
-            Native.SendVoid(command, Native.Selector("commit"));
+            command.Commit();
             Assert.True(MetalV2Presenter.DeliverFrameReadbackForTests(TimeSpan.FromSeconds(10)));
             Assert.Equal(0, cancelledCalls);
             Assert.Equal(0, MetalFrameReadback.Live);
@@ -184,7 +184,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
                 answer = frame;
                 calls++;
             });
-            var pending = Native.Send(queue, Native.Selector("commandBuffer"));
+            var pending = queue.NewCommandBuffer();
             MetalV2Presenter.StartFrameReadbackForTests(pending, texture, Width, Height, pqSource: false);
             Assert.True(MetalV2Presenter.ReadbackInFlight);
             MetalV2Presenter.ReleaseSystemUiResourcesForTests();
@@ -192,13 +192,13 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
             Assert.Null(answer);
             Assert.False(MetalV2Presenter.ReadbackInFlight);
             Assert.Equal(0, MetalFrameReadback.Live);
-            Native.SendVoid(pending, Native.Selector("commit"));
-            Native.SendVoid(pending, Native.Selector("waitUntilCompleted"));
+            pending.Commit();
+            pending.WaitUntilCompleted();
         }
         finally
         {
             Native.SendVoid(texture, Native.Selector("release"));
-            Native.SendVoid(queue, Native.Selector("release"));
+            queue.Release();
         }
     }
 
@@ -222,7 +222,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(1, MetalV2Presenter.PendingFrameCountForTests);
 
         // What the window shows meanwhile: the paused frame, stretched over the drawable.
-        var queue = Native.Send(device, Native.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         try
         {
             var shown = RenderPaused(device, queue, new PausedFrame(pausedPixels, Width, Height, false));
@@ -230,7 +230,7 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         }
         finally
         {
-            Native.SendVoid(queue, Native.Selector("release"));
+            queue.Release();
         }
 
         MetalV2Presenter.ShowPausedFrame(null);
@@ -287,34 +287,34 @@ public sealed class MetalSystemUiTests(ITestOutputHelper output) : IDisposable
         return texture;
     }
 
-    private static byte[] RenderReference(nint device, nint queue, nint texture, bool hdr) =>
+    private static byte[] RenderReference(nint device, MetalQueue queue, nint texture, bool hdr) =>
         Render(device, queue, encoder => MetalV2Presenter.EncodeFrameForTests(encoder, texture, Width, Height, hdr), hdr);
 
-    private static byte[] RenderPaused(nint device, nint queue, PausedFrame paused) =>
+    private static byte[] RenderPaused(nint device, MetalQueue queue, PausedFrame paused) =>
         Render(device, queue, encoder => MetalV2Presenter.EncodePausedForTests(encoder, paused), false);
 
     // Into a BGRA8 target as a drawable of an SDR layer (with the layer in EDR the drawable is float: the reference is then
     // only used for the SDR case).
-    private static byte[] Render(nint device, nint queue, Action<nint> draw, bool hdrLayer)
+    private static byte[] Render(nint device, MetalQueue queue, Action<MetalEncoder> draw, bool hdrLayer)
     {
         var target = MetalV2Presenter.CreateBgraTexture(device, Width, Height,
             Mtl.TextureUsageRenderTarget | Mtl.TextureUsageShaderRead, shared: true);
-        var command = Native.Send(queue, Native.Selector("commandBuffer"));
+        var command = queue.NewCommandBuffer();
         var pass = Native.Send(Native.Class("MTLRenderPassDescriptor"), Native.Selector("renderPassDescriptor"));
         var attachment = Native.SendAtIndex(
             Native.Send(pass, Native.Selector("colorAttachments")), Native.Selector("objectAtIndexedSubscript:"), 0);
         Native.SendVoid(attachment, Native.Selector("setTexture:"), target);
         Native.SendVoidNUInt(attachment, Native.Selector("setLoadAction:"), (nuint)Mtl.LoadActionClear);
         Native.SendVoidNUInt(attachment, Native.Selector("setStoreAction:"), (nuint)Mtl.StoreActionStore);
-        var encoder = Native.Send(command, Native.Selector("renderCommandEncoderWithDescriptor:"), pass);
+        var encoder = command.RenderEncoder(pass);
         if (!hdrLayer)
         {
             draw(encoder);
         }
 
-        Native.SendVoid(encoder, Native.Selector("endEncoding"));
-        Native.SendVoid(command, Native.Selector("commit"));
-        Native.SendVoid(command, Native.Selector("waitUntilCompleted"));
+        encoder.EndEncoding();
+        command.Commit();
+        command.WaitUntilCompleted();
         var pixels = new byte[Width * Height * 4];
         var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
         try

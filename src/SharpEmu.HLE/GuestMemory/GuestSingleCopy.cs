@@ -135,7 +135,14 @@ public sealed class GuestSingleCopy
 
         var first = offset / ChunkBytes;
         var last = (Math.Min(offset + size, Size) - 1) / ChunkBytes;
-        return _released.AsSpan((int)first, (int)(last - first + 1)).IndexOfAnyExcept((byte)0) >= 0;
+        if (_released.AsSpan((int)first, (int)(last - first + 1)).IndexOfAnyExcept((byte)0) >= 0)
+        {
+            return true;
+        }
+
+        // A chunk's mark goes after its bytes are back, and the caller reads the bytes next.
+        Volatile.ReadBarrier();
+        return false;
     }
 
     /// <summary>

@@ -5,14 +5,13 @@ namespace SharpEmu.HLE.Host;
 
 /// <summary>
 /// A helper thread a frame-deadline thread or the guest waits on (the GPU worker's program resolver, the
-/// completion thread, the split's ring, call and inbound threads, the guest's vblank, timer and file threads): started natively at a QoS class
+/// completion thread, the guest's vblank, timer and file threads): started natively at a QoS class
 /// through <see cref="HostQosThread"/>, since a thread CoreCLR creates cannot take one later, and
 /// as a managed background thread where that fails or is switched off.
 /// </summary>
 /// <remarks>
-/// Left at the default class these threads queue behind a title's spinning job threads in the
-/// other process while the worker waits on them. SHARPEMU_SPLIT_THREAD_QOS=0 starts them all as
-/// managed threads, as before.
+/// Left at the default class these threads queue behind a title's spinning job threads while the
+/// worker waits on them. SHARPEMU_SPLIT_THREAD_QOS=0 starts them all as managed threads, as before.
 /// </remarks>
 public sealed class HostHelperThread
 {

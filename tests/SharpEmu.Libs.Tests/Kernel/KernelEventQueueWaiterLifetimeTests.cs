@@ -164,7 +164,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(Generation.Gen4, true)]
     [InlineData(Generation.Gen5, false)]
     public void SchedulerTimedWaitUsesGuestElapsedTime(Generation generation, bool sendEvent)
@@ -247,7 +247,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void FrozenDeadlineChecksAreBoundedUntilClockRelease()
     {
         var (_, ctx, handle) = CreateEqueue();
@@ -279,7 +279,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(true, false, false)]
     [InlineData(false, false, false)]
     [InlineData(false, true, false)]
@@ -364,7 +364,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ClockReleaseLetsRenderWorkerServiceEventFlagResultWrite()
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -631,7 +631,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -697,7 +697,7 @@ public sealed class KernelEventQueueWaiterLifetimeTests
         }
     }
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(Generation.Gen5, false)]
     [InlineData(Generation.Gen4, false)]
     [InlineData(Generation.Gen5, true)]

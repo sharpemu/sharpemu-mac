@@ -12,9 +12,7 @@ namespace SharpEmu.Cpu.DirectExecution.Linux.X64;
 /// general-register order.
 /// </summary>
 /// <remarks>
-/// The macOS package has a file of the same name in the same namespace with
-/// its own values, which is how the shared bridge compiles against constants
-/// instead of OS branches. macOS and Linux share no fault context layout.
+/// The shared bridge compiles against these constants instead of OS branches.
 /// </remarks>
 internal static unsafe class PosixSignalLayout
 {

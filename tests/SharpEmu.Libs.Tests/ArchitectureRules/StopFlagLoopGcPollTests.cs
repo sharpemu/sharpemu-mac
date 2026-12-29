@@ -28,7 +28,6 @@ public sealed class StopFlagLoopGcPollTests
     private static readonly Dictionary<string, string> AllowedFiles = new(StringComparer.Ordinal)
     {
         ["tests/SharpEmu.Libs.Tests/Threading/GcSafePointTests.cs"] = "Its control loop must not poll; it ends at an iteration limit.",
-        ["tests/SharpEmu.RosettaFlushStress/Program.cs"] = "A GC-suspension stress program, run as its own process under a watchdog.",
     };
 
     [Fact]

@@ -106,9 +106,7 @@ public sealed unsafe class SdlGamepadInputTests : IDisposable
         }
     }
 
-    // Reads through HostPlatform.Current, which the macOS host creates only in an x64 process (MacOSHost.Create);
-    // CI runs it in the Rosetta 2 x64 step.
-    [NativeX64Fact]
+    [Fact]
     public void ATouchPadHalfBindingPressesTheTouchPadOnThatHalf()
     {
         var id = Attach("SharpEmu touch test pad", SDL_JoystickType.SDL_JOYSTICK_TYPE_GAMEPAD, 0x1209, 0x0002);

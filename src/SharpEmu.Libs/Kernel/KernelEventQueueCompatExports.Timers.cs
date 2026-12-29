@@ -354,8 +354,7 @@ public static partial class KernelEventQueueCompatExports
         }
     }
 
-    // GuestClockHold.Resumed, on the releasing thread (in the two-process split, the guest process's reader of the GPU
-    // process's notices): it must not block, so a busy gate hands the re-arm to the timer service thread, once.
+    // GuestClockHold.Resumed, on the releasing thread: it must not block, so a busy gate hands the re-arm to the timer service thread, once.
     private static void ResumeHrTimers()
     {
         if (Monitor.TryEnter(_eventQueueGate))

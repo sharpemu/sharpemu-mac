@@ -253,8 +253,8 @@ public sealed class OverlayLayerPainter : IOverlayLayerSource
 
 /// <summary>
 /// The presenter's side of the overlay layers: where it takes them from, and the size of the surface
-/// it presents to, which the painting side needs. By default the layers of this process are painted
-/// on the presenting thread; the split's GPU process takes them from the guest process instead.
+/// it presents to, which the painting side needs. The layers are painted
+/// on the presenting thread.
 /// </summary>
 public static class OverlayLayerOutput
 {
@@ -277,16 +277,9 @@ public static class OverlayLayerOutput
         }
     }
 
-    /// <summary>Raised when <see cref="ReportSurface"/> changed the size.</summary>
-    public static event Action<int, int>? SurfaceChanged;
-
     /// <summary>Called by the presenter when its drawable takes a new size.</summary>
     public static void ReportSurface(int width, int height)
     {
-        var packed = (long)(uint)width << 32 | (uint)height;
-        if (Interlocked.Exchange(ref _surface, packed) != packed)
-        {
-            SurfaceChanged?.Invoke(width, height);
-        }
+        Interlocked.Exchange(ref _surface, (long)(uint)width << 32 | (uint)height);
     }
 }

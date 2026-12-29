@@ -64,7 +64,7 @@ public sealed class GcFootprintTests
         selected = GcFootprint.MissingDefaults(compact, env.GetValueOrDefault).ToDictionary();
         Assert.DoesNotContain("DOTNET_GCgen0size", selected.Keys);
         Assert.DoesNotContain("DOTNET_GCConserveMemory", selected.Keys);
-        Assert.Equal("8000000", selected["DOTNET_GCGen1MaxBudget"]);
+        Assert.Equal("4000000", selected["DOTNET_GCGen1MaxBudget"]);
         env["COMPlus_GCGen1MaxBudget"] = "100000";
         Assert.DoesNotContain(GcFootprint.MissingDefaults(compact, env.GetValueOrDefault),
             pair => pair.Key == "DOTNET_GCGen1MaxBudget");

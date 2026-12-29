@@ -208,6 +208,15 @@ internal sealed class MetalDeviceAddressTable
     /// <summary>Bytes the entries cover.</summary>
     public ulong SpanBytes { get; private set; }
 
+    /// <summary>The backing bytes of every mapped run (an offset and a size): the same bytes twice where they are mapped twice.</summary>
+    public void AddBackingRuns(List<(ulong Offset, ulong Size)> runs)
+    {
+        foreach (var run in CollectionsMarshal.AsSpan(_runs))
+        {
+            runs.Add((run.Offset, run.PageCount << DeviceAddressPaging.PageBits));
+        }
+    }
+
     public int Count => _cut.Count;
 
     /// <summary>Bytes <see cref="Write"/> needs: the entries, then the granule index.</summary>
@@ -608,8 +617,7 @@ internal sealed class MetalDeviceAddressTable
         _index = MetalDeviceAddressIndex.Build(CollectionsMarshal.AsSpan(_cut.Entries), MetalDeviceAddressIndex.ConfiguredGranules, _index);
     }
 
-    // Builds the table whole and compares what both translate. The guest may change a mapping between the two (the GPU
-    // process of the split reads the live view table), so a difference counts only while no change was noted since.
+    // Builds the table whole and compares what both translate. The guest may change a mapping between the two, so a difference counts only while no change was noted since.
     private void VerifyUpdate(IMetalGranuleRuns memory, long version)
     {
         var fresh = _verifier ??= new MetalDeviceAddressTable();

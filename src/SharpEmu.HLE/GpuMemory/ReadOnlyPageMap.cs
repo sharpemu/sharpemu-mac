@@ -1,13 +1,15 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Host;
+
 namespace SharpEmu.HLE.GpuMemory;
 
-// One bit per guest page. This is only a hint to the native memory stubs. A missed
+// One bit per host page. This is only a hint to the native memory stubs. A missed
 // page still faults normally, and a hit must pass the guest access checks again.
 internal static class ReadOnlyPageMap
 {
-    private const int PageShift = 12;
+    internal const int PageShift = HostPage.Shift;
     private static long[]? _bits;
 
     internal static unsafe nint Address

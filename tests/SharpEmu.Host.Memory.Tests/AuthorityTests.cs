@@ -58,8 +58,6 @@ public static class UninitializedProbe
             return OperatingSystem.IsMacOS() ? MacOwnedNativeWorker.Run(args[0]["--mac-owned-native=".Length..]) : 81;
         if (args.Length == 1 && args[0].StartsWith("--mac-alias-release-placement=", StringComparison.Ordinal))
             return OperatingSystem.IsMacOS() ? MacAliasReleasePlacementWorker.Run(args[0]["--mac-alias-release-placement=".Length..]) : 81;
-        if (args.Length == 1 && args[0].StartsWith("--guest-mirror-child=", StringComparison.Ordinal))
-            return OperatingSystem.IsMacOS() ? GuestMirrorProcessWorker.Run(args[0]["--guest-mirror-child=".Length..]) : 81;
 #endif
         if (args.Length != 1) return 2;
         if (args[0] == "--mismatched-platform-factory")
@@ -110,9 +108,8 @@ public sealed class AuthorityTests
         var called = false;
         Assert.Throws<InvalidOperationException>(() => HostMemoryAuthority.Initialize(() => { called = true; return provider; }));
         Assert.False(called); Assert.Same(provider, HostMemoryAuthority.Current);
-        if (RuntimeInformation.ProcessArchitecture == Architecture.X64) Assert.Same(provider, HostPlatform.Current.Memory);
-        else Assert.Throws<PlatformNotSupportedException>(() => HostPlatform.Current);
-        Assert.Same(provider, HostMemoryAuthority.Current); // ARM plain memory works despite guest rejection
+        Assert.Same(provider, HostPlatform.Current.Memory);
+        Assert.Same(provider, HostMemoryAuthority.Current);
     }
 
     [Theory]
@@ -224,7 +221,7 @@ public sealed class AuthorityTests
         var previous = HostMemoryAuthority.Current;
         Assert.Throws<InvalidOperationException>(() => HostPlatform.Initialize(new DifferentPlatform(new MemoryProxy(previous))));
         Assert.Same(previous, HostMemoryAuthority.Current);
-        if (RuntimeInformation.ProcessArchitecture == Architecture.X64) Assert.Same(previous, HostPlatform.Current.Memory);
+        Assert.Same(previous, HostPlatform.Current.Memory);
     }
 
     internal static int RunWarmupFailureProbe(bool queryFailure, int cleanupFailure)

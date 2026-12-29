@@ -126,7 +126,7 @@ public sealed partial class CompletionLandedWriteSceneTests
         }
     }
 
-    // Every CPU write told to the cache before and after it, as the GPU process's address space does.
+    // Every CPU write told to the cache before and after it.
     private static void AnnounceWrites(SceneRig rig)
     {
         IGuestImageStore images = rig.Host.ImageCache;

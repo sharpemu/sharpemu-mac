@@ -1943,6 +1943,12 @@ public static class SaveDataExports
         return read;
     }
 
+    /// <summary>
+    /// Finishes what the saves of every title still need (interrupted undos, the old folder layout) before the first
+    /// save call would: a sandboxed game reaches its own saves only.
+    /// </summary>
+    public static void FinishSaveUpkeep() => _ = ResolveSaveDataRoot();
+
     private static string ResolveSaveDataRoot()
     {
         var root = SaveDataStorage.Root();

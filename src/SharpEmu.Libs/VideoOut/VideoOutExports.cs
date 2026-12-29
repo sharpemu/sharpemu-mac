@@ -291,21 +291,6 @@ public static partial class VideoOutExports
         RequestHostShutdown("host-interrupt");
     }
 
-    /// <summary>The GPU process ended on its own: the guest cannot go on, and the run ends as a failed one.</summary>
-    public static void NotifyGpuProcessLost(string reason)
-    {
-        if (Interlocked.Exchange(ref _presentationWindowCloseNotified, 1) != 0)
-        {
-            // The launcher's Stop signals both processes, and this one takes longer to end.
-            Console.Error.WriteLine("[GPU-SPLIT][INFO] The GPU process ended while the game was stopping.");
-            return;
-        }
-
-        Console.Error.WriteLine($"[GPU-SPLIT][ERROR] {reason} The guest is stopped.");
-        HostSessionControl.ReportFailure(reason);
-        RequestHostShutdown("gpu-process-lost");
-    }
-
     internal static void RequestQuitFromSystemMenu()
     {
         if (Interlocked.Exchange(ref _presentationWindowCloseNotified, 1) != 0)
@@ -545,7 +530,6 @@ public static partial class VideoOutExports
     public static int VideoOutClose(CpuContext ctx)
     {
         var handle = unchecked((int)ctx[CpuRegister.Rdi]);
-        SplitCrossingStats.Count(SplitCrossing.RunAfterPending);
         GuestGpu.Current.RunAfterPendingCommandStreams(() =>
         {
             lock (_stateGate)
@@ -556,7 +540,6 @@ public static partial class VideoOutExports
                 }
                 if (_ports.Remove(handle, out var port) && port.Labels != 0)
                     port.LabelAllocator!.TryFreeGuestMemory(port.Labels);
-                _agcBufferState?.ClosePort(handle);
                 Monitor.PulseAll(_stateGate);
             }
         });
@@ -1639,7 +1622,6 @@ public static partial class VideoOutExports
         }
 
         var result = (int)OrbisGen2Result.ORBIS_GEN2_OK;
-        SplitCrossingStats.Count(SplitCrossing.RunAfterPending);
         GuestGpu.Current.RunAfterPendingCommandStreams(() =>
         {
             lock (_stateGate)
@@ -1948,7 +1930,6 @@ public static partial class VideoOutExports
             TryGetDisplayBufferInfo(handle, bufferIndex, out var displayBuffer))
         {
             guestImageAddress = displayBuffer.Address;
-            SplitCrossingStats.Count(SplitCrossing.FlipSubmit);
             guestImageSubmitted = GuestGpu.Current.TrySubmitGuestImage(
                 handle,
                 bufferIndex,

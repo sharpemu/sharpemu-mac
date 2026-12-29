@@ -80,6 +80,9 @@ internal sealed class MetalWindowPartition
         // comes back. Written under the owner's window lock, read without it by the read-binding memo on the worker,
         // where every placement runs.
         public bool Retired;
+
+        // A stretch of the backing the title has given back, cut out of the window it lay in (Relay).
+        public bool Dead;
     }
 
     internal enum Placement
@@ -101,6 +104,7 @@ internal sealed class MetalWindowPartition
     private readonly Stack<int> _freeIds = new();
     private readonly List<Window> _pieces = new();
     private readonly List<ulong> _cuts = new();
+    private readonly SortedList<ulong, bool> _edges = new();
     private Window?[] _byId = new Window?[64];
     private int _nextId;
     private readonly ulong _total;
@@ -293,6 +297,163 @@ internal sealed class MetalWindowPartition
     }
 
     /// <summary>
+    /// Cuts the windows over [<paramref name="start"/>, <paramref name="end"/>) again so that each of the stretches of
+    /// <paramref name="dead"/> in them (in order, disjoint, on pages) is a window of its own, and joins what an earlier cut
+    /// left apart: a cut that no dead stretch ends at goes when the two sides fit in one granule, so no window gets larger than
+    /// that or the one it was. Windows that stay as they
+    /// are keep their buffers. False, with nothing changed, when they all do or one that would change is pinned.
+    /// <paramref name="replaced"/> counts the windows that went.
+    /// </summary>
+    public bool Relay(ulong start, ulong end, IReadOnlyList<(ulong Start, ulong End)> dead, MetalWindowSet pinned,
+        List<Window> retired, out int replaced)
+    {
+        replaced = 0;
+        if (end <= start || end > _total)
+        {
+            throw new ArgumentOutOfRangeException(nameof(end), $"0x{start:X}..0x{end:X} of 0x{_total:X}");
+        }
+
+        var first = IndexOf(start);
+        var last = IndexOf(end - 1);
+        var outerStart = _windows[first].Start;
+        var outerEnd = _windows[last].End;
+        CollectRelayCuts(first, last, dead);
+        _pieces.Clear();
+        var at = first;
+        var next = 0;
+        var pieceStart = outerStart;
+        for (var index = 0; index <= _cuts.Count; index++)
+        {
+            var pieceEnd = index < _cuts.Count ? _cuts[index] : outerEnd;
+            while (next < dead.Count && dead[next].End <= pieceStart)
+            {
+                next++;
+            }
+
+            var isDead = next < dead.Count && dead[next].Start <= pieceStart && dead[next].End >= pieceEnd;
+            while (_windows[at].End <= pieceStart)
+            {
+                at++;
+            }
+
+            // The new windows get their ids once it is known that they are wanted.
+            _pieces.Add(_windows[at].Start == pieceStart && _windows[at].End == pieceEnd
+                ? _windows[at] : new Window(-1, pieceStart, pieceEnd));
+            _pieces[^1].Dead = isDead;
+            pieceStart = pieceEnd;
+        }
+
+        var kept = 0;
+        foreach (var piece in _pieces)
+        {
+            kept += piece.Id >= 0 ? 1 : 0;
+        }
+
+        if (kept == last - first + 1)
+        {
+            return false;
+        }
+
+        for (int index = first, piece = 0; index <= last; index++)
+        {
+            while (_pieces[piece].End <= _windows[index].Start)
+            {
+                piece++;
+            }
+
+            if (!ReferenceEquals(_pieces[piece], _windows[index]) && pinned.Contains(_windows[index].Id))
+            {
+                return false;
+            }
+        }
+
+        for (var piece = 0; piece < _pieces.Count; piece++)
+        {
+            if (_pieces[piece].Id < 0)
+            {
+                var window = NewWindow(_pieces[piece].Start, _pieces[piece].End);
+                window.Dead = _pieces[piece].Dead;
+                _pieces[piece] = window;
+            }
+        }
+
+        for (int index = first, piece = 0; index <= last; index++)
+        {
+            var old = _windows[index];
+            while (_pieces[piece].End <= old.Start)
+            {
+                piece++;
+            }
+
+            if (ReferenceEquals(_pieces[piece], old))
+            {
+                continue;
+            }
+
+            // Idle as long as what it is made of: the cut back to granules must not take it for unused.
+            for (var over = piece; over < _pieces.Count && _pieces[over].Start < old.End; over++)
+            {
+                if (!_pieces[over].Dead)
+                {
+                    _pieces[over].LastUsedSerial = Math.Max(_pieces[over].LastUsedSerial, old.LastUsedSerial);
+                }
+            }
+
+            Retire(old, retired);
+            replaced++;
+        }
+
+        _windows.RemoveRange(first, last - first + 1);
+        _windows.InsertRange(first, _pieces);
+        Version++;
+        return true;
+    }
+
+    // _cuts: where the windows first..last are cut by Relay, in order.
+    private void CollectRelayCuts(int first, int last, IReadOnlyList<(ulong Start, ulong End)> dead)
+    {
+        var outerStart = _windows[first].Start;
+        var outerEnd = _windows[last].End;
+        _cuts.Clear();
+        var edges = _edges;
+        edges.Clear();
+        foreach (var (deadStart, deadEnd) in dead)
+        {
+            if (deadEnd <= deadStart || deadStart % _page != 0 || (deadEnd % _page != 0 && deadEnd != _total))
+            {
+                throw new ArgumentException($"A dead stretch is not whole pages: 0x{deadStart:X}..0x{deadEnd:X}.", nameof(dead));
+            }
+
+            if (deadStart > outerStart && deadStart < outerEnd)
+            {
+                edges[deadStart] = true;
+            }
+
+            if (deadEnd > outerStart && deadEnd < outerEnd)
+            {
+                edges[deadEnd] = true;
+            }
+        }
+
+        for (var index = first; index < last; index++)
+        {
+            edges.TryAdd(_windows[index].End, false);
+        }
+
+        var previous = outerStart;
+        for (var index = 0; index < edges.Count; index++)
+        {
+            var cut = edges.GetKeyAtIndex(index);
+            var following = index + 1 < edges.Count ? edges.GetKeyAtIndex(index + 1) : outerEnd;
+            if (edges.GetValueAtIndex(index) || following - previous > _granule)
+            {
+                _cuts.Add(cut);
+                previous = cut;
+            }
+        }
+    }
+
+    /// <summary>
     /// The newest submission that used one of the windows a range crosses, 0 when the range lies in one window: the windows
     /// <see cref="Place"/> would replace for it.
     /// </summary>
@@ -368,16 +529,20 @@ internal sealed class MetalWindowPartition
     {
         for (var index = first; index <= last; index++)
         {
-            var old = _windows[index];
-            Volatile.Write(ref old.Retired, true);
-            retired.Add(old);
-            _byId[old.Id] = null;
-            _freeIds.Push(old.Id);
+            Retire(_windows[index], retired);
         }
 
         _windows.RemoveRange(first, last - first + 1);
         _windows.InsertRange(first, _pieces);
         Version++;
+    }
+
+    private void Retire(Window old, List<Window> retired)
+    {
+        Volatile.Write(ref old.Retired, true);
+        retired.Add(old);
+        _byId[old.Id] = null;
+        _freeIds.Push(old.Id);
     }
 
     private Window NewWindow(ulong start, ulong end)

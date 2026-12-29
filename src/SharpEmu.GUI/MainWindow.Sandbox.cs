@@ -126,11 +126,10 @@ public partial class MainWindow
 
         try
         {
-            // macOS only (Windows cleans up in this process). posix_spawn (HostChildProcess), not Process.Start: this
-            // GUI may be the x86-64 process, where a fork under Rosetta can freeze it against the GC. Same group and
-            // working directory as Process.Start gave it.
-            using var child = SharpEmu.GpuRemote.HostChildProcess.Start(
-                new SharpEmu.GpuRemote.HostChildProcessStartInfo(_emulatorExePath, [SandboxCleanupArgument])
+            // macOS only (Windows cleans up in this process). posix_spawn (HostChildProcess), not Process.Start,
+            // whose fork can freeze this process against the GC. Same group and working directory as Process.Start gave it.
+            using var child = SharpEmu.Logging.HostChildProcess.Start(
+                new SharpEmu.Logging.HostChildProcessStartInfo(_emulatorExePath, [SandboxCleanupArgument])
                 {
                     CaptureOutput = true,
                     SeparateStandardError = true,
@@ -170,7 +169,7 @@ public partial class MainWindow
         }
     }
 
-    // Called once the sandboxed emulator process exists: streams the kernel's refusals for it and its GPU host.
+    // Called once the sandboxed emulator process exists: streams the kernel's refusals for it.
     private void StartSandboxDenyMonitor(int emulatorProcessId)
     {
         if (!OperatingSystem.IsMacOS() || emulatorProcessId == 0)

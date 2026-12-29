@@ -16,7 +16,7 @@ public sealed unsafe partial class MappedCopyProtectionTests(ITestOutputHelper o
     {
         // Below 4 GiB, where a macOS process maps nothing: a pinned test buffer can land on any address above, and
         // on this one the ledger rightly refused the view as an overlap with its own backing.
-        internal const ulong Page = 16384, Address = 0x50000000, Size = Page * 4;
+        internal const ulong Page = HostPage.Bytes, Address = 0x50000000, Size = Page * 4;
         internal readonly object Gate = new();
         internal readonly HostMappedCopyLedger Ledger;
         internal readonly HostBackingObject Backing;

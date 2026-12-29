@@ -11,9 +11,13 @@ namespace SharpEmu.ShaderCompiler.Resources;
 /// </summary>
 public static class RuntimeSamplerBias
 {
-    /// <summary>LOD_BIAS (word 2 bits 13:0), signed 6.8 fixed point; zero for a descriptor too short to hold one.</summary>
+    /// <summary>
+    /// The whole bias in signed fixed point with 8 fraction bits: LOD_BIAS (word 2 bits 13:0, signed 6.8) and LOD_BIAS_SEC
+    /// (bits 19:14, signed 2.4), which is added to it. A texture can scale the second down; it counts in full here, as
+    /// upstream does (5f2787d6b). Zero for a descriptor too short to hold one.
+    /// </summary>
     public static int FixedPoint(ReadOnlySpan<uint> samplerWords) =>
-        samplerWords.Length < 4 ? 0 : (int)(samplerWords[2] << 18) >> 18;
+        samplerWords.Length < 4 ? 0 : ((int)(samplerWords[2] << 18) >> 18) + ((int)(samplerWords[2] << 12) >> 26) * 16;
 
     internal static uint DwordCount(uint slots) => (slots + 1) / 2;
 

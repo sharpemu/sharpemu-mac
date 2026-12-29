@@ -20,7 +20,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// Per-layer change tracking of big texture arrays (MetalImageCache.Layers.cs), upstream's LayerTrackingTests on Metal: a
 /// guest store costs the upload of its layer, an array in partially resident memory outlives the unmap of some layers, and
 /// after every change the texture holds what a full upload of the same guest bytes would. The partially resident range is
-/// mirrored (PartiallyResidentRanges), as the split's GPU process sees it. Device work is behind the exclusive device gate.
+/// a kernel PRT aperture (PartlyResidentRange). Device work is behind the exclusive device gate.
 /// </summary>
 public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
 {
@@ -32,7 +32,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         DepthTarget,
     }
 
-    private const ulong GuestBase = 0x2_0000_0000;
+    private const ulong GuestBase = 0x80_0000_0000; // in the PRT area, above the window macOS keeps
     private const ulong ArrayAddress = GuestBase + 0x100000;
     private const float Quarter = 0.25f;
     private const float Half = 0.5f;
@@ -484,6 +484,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         private readonly MetalGuestMemory _memory;
         private readonly Backing _backing;
         private readonly ulong _arrayBytes;
+        private readonly PartlyResidentRange? _partlyResident;
         private readonly bool _linearViews = MetalLinearWindowView.Enabled;
 
         public Rig(nint device, ulong arrayBytes, bool sparseTexture = false, bool partlyResident = false)
@@ -501,10 +502,9 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
                 SparseMinimumBytes = 4 * 1024 * 1024,
                 LayerTrackingEnabled = true,
             };
-            PartiallyResidentRanges.ResetMirror();
             if (partlyResident)
             {
-                _ = PartiallyResidentRanges.Mirror(new PartiallyResidentRanges.Range(1, ArrayAddress, arrayBytes, LazilyBacked: false));
+                _partlyResident = new PartlyResidentRange(_backing, ArrayAddress, arrayBytes);
                 _backing.SetMapped(ArrayAddress, arrayBytes, mapped: false);
             }
         }
@@ -518,7 +518,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
         public bool AllowsWrite(ulong address) => _pages.Allows(address, FaultKind.Write);
 
         // A store the guest makes: the page watch reports the page it hit.
-        public void Fault(ulong address) => _ = ((IGuestImageStore)Cache).MarkCpuWrite(address & ~0xFFFUL, 0x1000);
+        public void Fault(ulong address) => _ = ((IGuestImageStore)Cache).MarkCpuWrite(address & ~(TrackerLayout.PageBytes - 1), TrackerLayout.PageBytes);
 
         public void Submit()
         {
@@ -612,9 +612,9 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
                     new MtlClearColor { Red = Rendered, Green = 0, Blue = 0, Alpha = 1 });
             }
 
-            var encoder = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), descriptor);
-            Assert.NotEqual(0, encoder);
-            MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+            var encoder = Harness.CommandBuffer.RenderEncoder(descriptor);
+            Assert.False(encoder.IsNull);
+            encoder.EndEncoding();
         }
 
         public byte[] ReadLevel(MetalCachedImage image, uint level, uint layer)
@@ -626,22 +626,18 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
             var rowBytes = (ulong)((width + block - 1) / block) * description.BytesPerBlock;
             var rows = (height + block - 1) / block;
             var buffer = Harness.Buffer(rowBytes * rows);
-            var blit = MetalNative.Send(Harness.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit,
-                MetalNative.Selector(
-                    "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                    "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+            var blit = Harness.CommandBuffer.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 image.Texture, layer, level, default, new MtlSize { Width = width, Height = height, Depth = 1 },
                 buffer, 0, (nuint)rowBytes, (nuint)(rowBytes * rows), 0);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+            blit.EndEncoding();
             Submit();
             return Harness.Read(buffer, 0, rowBytes * rows);
         }
 
         public void Dispose()
         {
-            PartiallyResidentRanges.ResetMirror();
+            _partlyResident?.Dispose();
             Cache.StopWatching();
             Assert.Equal(0, _pages.LiveWriteWatches);
             Cache.Dispose();
@@ -655,6 +651,8 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
     private sealed class Owner(MetalTransferHarness harness) : IMetalImageCacheOwner
     {
         public nint Device => harness.Device;
+
+        public bool UsesMetal4 => harness.UsesMetal4;
         public ulong CurrentSerial => harness.SubmissionSerial;
         public ulong CompletedSerial => harness.CompletedSerial;
         public bool IsCompletionThread => false;
@@ -684,7 +682,7 @@ public sealed unsafe class MetalLayerTrackingTests(ITestOutputHelper output)
 
     private sealed class AddressSpace : IGuestAddressSpace
     {
-        public ulong ProtectionPageSize => 4096;
+        public ulong ProtectionPageSize => TrackerLayout.PageBytes;
         public bool TryProtect(ulong address, ulong size, GuestPageProtection protection) => true;
         public ulong AllocateAt(ulong desiredAddress, ulong size, bool executable = true, bool allowAlternative = true) => throw new NotSupportedException();
         public bool TryBackFixedRange(ulong address, ulong size, bool executable) => throw new NotSupportedException();

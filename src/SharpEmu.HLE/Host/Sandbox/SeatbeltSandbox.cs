@@ -4,34 +4,27 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using SharpEmu.GpuRemote;
 using SharpEmu.Logging;
 
 namespace SharpEmu.HLE.Host.Sandbox;
 
 /// <summary>
-/// The game sandbox on macOS. With <c>SHARPEMU_SANDBOX=1</c> (the launcher's "Run games in a sandbox" setting, or
-/// the variable on the command line) each process of the split confines itself with a Seatbelt profile built from the
-/// launch's <see cref="SandboxPlan"/>, after the setup it legitimately does outside it:
-/// <list type="bullet">
-/// <item>Process A (<see cref="PrepareGuest"/> at startup, <see cref="ConfineGuest"/> before the first guest
-/// instruction): guest memory reserved and served, the GPU host started (<see cref="BeforeGuestConfine"/>), the log
-/// open. Then it reads the game and the emulator, writes its own save, cache, log and temp folders, and cannot read
-/// the rest of the user's files, start a program or use the network.</item>
-/// <item>Process B (<see cref="ConfineGpuHost"/> once its Metal backend and window exist): its executable, the shader
-/// caches, the logs and Metal; no game files, no saves, no program start, no network.</item>
-/// </list>
+/// The game sandbox on macOS: the process confines itself with a Seatbelt profile built from the launch's
+/// <see cref="SandboxPlan"/>, after the setup it legitimately does outside it (<see cref="PrepareGuest"/> at startup,
+/// <see cref="ConfineGuest"/> before the first guest instruction). Then it reads the game and the emulator, writes its
+/// own save, cache, log and temp folders, and cannot read the rest of the user's files, start a program or use the
+/// network.
+/// The GPU, the window and the pads are in this process too, so the profile also lets it use them.
 /// A profile that cannot be applied fails the launch; nothing falls back to an unconfined run.
 /// </summary>
 public static class SeatbeltSandbox
 {
-    /// <summary><c>spawn</c>: right after confining itself, process A tries one program start, which must be refused.</summary>
+    /// <summary><c>spawn</c>: right after confining itself, the process tries one program start, which must be refused.</summary>
     public const string SelfTestVariable = "SHARPEMU_SANDBOX_SELFTEST";
 
     private static SandboxPlan? _guestPlan;
     private static string? _startupTempDirectory;
     private static int _guestConfined;
-    private static int _gpuHostConfined;
 
     /// <summary>True when the environment asks for the sandbox (<c>SHARPEMU_SANDBOX=1</c>).</summary>
     public static bool IsRequested =>
@@ -41,15 +34,15 @@ public static class SeatbeltSandbox
     public static SandboxPlan? GuestPlan => Volatile.Read(ref _guestPlan);
 
     /// <summary>True once this process applied its profile.</summary>
-    public static bool IsConfined => Volatile.Read(ref _guestConfined) != 0 || Volatile.Read(ref _gpuHostConfined) != 0;
+    public static bool IsConfined => Volatile.Read(ref _guestConfined) != 0;
 
     /// <summary>
-    /// Runs right before process A applies its profile: what must exist before the sandbox closes (the GPU host
-    /// process, which A cannot start afterwards). Registered by the CLI; an exception fails the launch.
+    /// Runs right before the profile goes on: what is set up outside it (the GPU backend). Registered by the CLI; an
+    /// exception fails the launch.
     /// </summary>
     public static Action? BeforeGuestConfine { get; set; }
 
-    /// <summary>The inputs of process A's plan: this process, its data root and the runtime it loads from.</summary>
+    /// <summary>The inputs of the plan: this process, its data root and the runtime it loads from.</summary>
     public static SandboxInputs GuestInputs(string ebootPath, string? logFilePath) => new(
         AppContext.BaseDirectory,
         SharpEmuPaths.DataRoot,
@@ -58,11 +51,13 @@ public static class SeatbeltSandbox
         Environment.GetCommandLineArgs(),
         Environment.GetEnvironmentVariable,
         SandboxConfinement.Seatbelt,
-        RuntimeDirectories());
+        RuntimeDirectories())
+    {
+        MetalCacheDirectories = MetalCacheDirectories(),
+    };
 
     /// <summary>
-    /// Process A, before the runtime exists: builds the plan, points the process (and the GPU host it will start) at
-    /// the planned folders and creates the writable ones. Throws when the game is missing.
+    /// Before the runtime exists: builds the plan, points the process at the planned folders and creates the writable ones. Throws when the game is missing.
     /// </summary>
     public static SandboxPlan PrepareGuest(SandboxInputs inputs)
     {
@@ -80,8 +75,7 @@ public static class SeatbeltSandbox
     }
 
     /// <summary>
-    /// Process A, before the first guest instruction (SharpEmuRuntime.Run): starts what must exist first, then applies
-    /// the guest profile. Does nothing when <see cref="PrepareGuest"/> did not run or the profile is already applied.
+    /// Before the first guest instruction (SharpEmuRuntime.Run): runs <see cref="BeforeGuestConfine"/>, then applies the profile. Does nothing when <see cref="PrepareGuest"/> did not run or the profile is already applied.
     /// </summary>
     public static void ConfineGuest()
     {
@@ -92,51 +86,15 @@ public static class SeatbeltSandbox
         }
 
         BeforeGuestConfine?.Invoke();
-        var profile = SeatbeltProfile.Build(plan, SeatbeltRole.Guest, _startupTempDirectory);
-        SeatbeltNative.Apply(profile.Source, profile.Parameters);
+        var profile = SeatbeltProfile.Build(plan, _startupTempDirectory);
+        // The window is up already and AppKit holds connections the profile refuses.
+        var closed = SeatbeltNative.ApplyAndCloseDeniedServices(profile.Source, profile.Parameters);
         Volatile.Write(ref _guestConfined, 1);
         Console.Error.WriteLine(
             $"[SANDBOX][INFO] guest process sandboxed={SeatbeltNative.IsCurrentProcessSandboxed()}; " +
-            $"{plan.Folders.Count} planned paths; network and process start refused");
+            $"{plan.Folders.Count} planned paths; network and process start refused; connections closed: " +
+            (closed.Length == 0 ? "none" : string.Join(' ', closed)));
         RunSelfTestIfRequested();
-    }
-
-    /// <summary>
-    /// Process B, once its backend and window exist: applies the GPU host profile when the sandbox was asked for
-    /// (the variable is inherited from A). Throws when the profile is refused.
-    /// </summary>
-    public static void ConfineGpuHost(string? titleId)
-    {
-        if (!IsRequested || Interlocked.Exchange(ref _gpuHostConfined, 1) != 0)
-        {
-            return;
-        }
-
-        var inputs = new SandboxInputs(
-            AppContext.BaseDirectory,
-            SharpEmuPaths.DataRoot,
-            null,
-            Environment.GetEnvironmentVariable("SHARPEMU_GPU_HOST_LOG"),
-            [],
-            Environment.GetEnvironmentVariable,
-            SandboxConfinement.Seatbelt,
-            RuntimeDirectories());
-        var plan = SandboxPlan.BuildGpuHost(inputs, titleId, MetalCacheDirectories(), Environment.ProcessPath);
-        var startupTemp = StartupTempDirectory();
-        ApplyEnvironment(plan);
-        var profile = SeatbeltProfile.Build(plan, SeatbeltRole.GpuHost, startupTemp);
-        try
-        {
-            SeatbeltNative.Apply(profile.Source, profile.Parameters);
-        }
-        catch
-        {
-            Volatile.Write(ref _gpuHostConfined, 0);
-            throw;
-        }
-
-        Console.Error.WriteLine(
-            $"[SANDBOX][INFO] GPU host sandboxed={SeatbeltNative.IsCurrentProcessSandboxed()}; plan: {plan.Describe()}");
     }
 
     /// <summary>
@@ -146,12 +104,35 @@ public static class SeatbeltSandbox
     public static string[] RuntimeDirectories() =>
         RuntimeEnvironment.GetRuntimeDirectory() is { Length: > 0 } runtime ? [runtime] : [];
 
-    // Metal's per-user caches (DARWIN_USER_CACHE_DIR): the front end's and the archiver's, which the compiler service
-    // is handed a sandbox extension for, and the shader cache.
+    // Metal's per-user caches: the front end's and the archiver's, which the compiler service is handed a sandbox
+    // extension for, and the shader cache.
     private static string[] MetalCacheDirectories() =>
-        DarwinUserCacheDirectory() is { } cache
-            ? [Path.Combine(cache, "com.apple.metalfe"), Path.Combine(cache, "com.apple.gpuarchiver"), Path.Combine(cache, "com.apple.metal")]
-            : [];
+        DarwinUserCacheDirectory() is { } cache ? MetalCacheDirectories(cache, MainBundleIdentifier()) : [];
+
+    /// <summary>
+    /// Where Metal keeps its caches below DARWIN_USER_CACHE_DIR: in a folder named after the app for a process of an app
+    /// bundle, else beside those of every other program without one.
+    /// </summary>
+    internal static string[] MetalCacheDirectories(string userCache, string? bundleIdentifier)
+    {
+        var root = string.IsNullOrEmpty(bundleIdentifier) ? userCache : Path.Combine(userCache, bundleIdentifier);
+        return [Path.Combine(root, "com.apple.metalfe"), Path.Combine(root, "com.apple.gpuarchiver"), Path.Combine(root, "com.apple.metal")];
+    }
+
+    private static unsafe string? MainBundleIdentifier()
+    {
+        const uint Utf8 = 0x0800_0100; // kCFStringEncodingUTF8
+        if (!OperatingSystem.IsMacOS())
+        {
+            return null;
+        }
+
+        // Neither is owned by the caller.
+        var bundle = CFBundleGetMainBundle();
+        var identifier = bundle == 0 ? 0 : CFBundleGetIdentifier(bundle);
+        var buffer = stackalloc byte[1024];
+        return identifier != 0 && CFStringGetCString(identifier, buffer, 1024, Utf8) != 0 ? Marshal.PtrToStringUTF8((nint)buffer) : null;
+    }
 
     private static unsafe string? DarwinUserCacheDirectory()
     {
@@ -208,7 +189,7 @@ public static class SeatbeltSandbox
         HostChildProcess process;
         try
         {
-            // posix_spawn, as every start in the x86-64 emulator: a fork under Rosetta makes a GC stall likelier.
+            // posix_spawn, as every start in the emulator.
             process = HostChildProcess.Start(new HostChildProcessStartInfo("/usr/bin/true"));
         }
         catch (Win32Exception exception)
@@ -234,4 +215,15 @@ public static class SeatbeltSandbox
 
     [DllImport("libc")]
     private static extern unsafe nuint confstr(int name, byte* buffer, nuint length);
+
+    private const string CoreFoundation = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+
+    [DllImport(CoreFoundation)]
+    private static extern nint CFBundleGetMainBundle();
+
+    [DllImport(CoreFoundation)]
+    private static extern nint CFBundleGetIdentifier(nint bundle);
+
+    [DllImport(CoreFoundation)]
+    private static extern unsafe byte CFStringGetCString(nint text, byte* buffer, nint size, uint encoding);
 }

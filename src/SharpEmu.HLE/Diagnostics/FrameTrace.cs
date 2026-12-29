@@ -28,15 +28,6 @@ public enum FrameTraceKind : byte
     GuestReady,
     /// <summary>A guest thread's submission call. A: submission, C: queue.</summary>
     GuestSubmit,
-    /// <summary>A record written to the other process. A: its number in this direction, Sub: message type (0: not noted). It can be taken
-    /// any time after Start.</summary>
-    Send,
-    /// <summary>The same record taken by the other process, until it was dealt with.</summary>
-    Receive,
-    /// <summary>A synchronous call to the other process. A: opcode.</summary>
-    Call,
-    /// <summary>Its answer in the other process. A: opcode.</summary>
-    Serve,
     /// <summary>The command stream interpreted a piece of a submission. A: submission, B: address waited for, C: queue, Sub: SliceResult.</summary>
     Slice,
     /// <summary>The command stream queued items for the worker. A: first position, B: last, C: resolver jobs submitted by then, D: items.</summary>
@@ -125,7 +116,7 @@ public struct FrameTraceRecord
 
 /// <summary>
 /// The frame trace (docs/macos/configuration.md, "Frame trace"): the live switch SHARPEMU_FRAME_TRACE=&lt;frames&gt; records which
-/// thread did or waited for what over that many frames, in both processes of the split, and writes it to the logs folder
+/// thread did or waited for what over that many frames, and writes it to the logs folder
 /// afterwards. scripts/macos/frametrace.py reads the critical path of each frame out of it. A site that is off costs the load in
 /// <see cref="On"/>. Records go into chunks of one block of native memory, one chunk to a thread at a time, without a lock; what
 /// does not fit is counted.
@@ -137,9 +128,8 @@ public static unsafe class FrameTrace
     /// <summary>The first bytes of a file; then a 32-bit length, that much JSON, and the records.</summary>
     public const string Magic = "SEFRTRC1";
 
-    /// <summary>Most a capture may record: 256 MB for both processes, of which the GPU process records nearly all.</summary>
-    public const long GpuHostBytes = 192L << 20;
-    public const long GuestBytes = 64L << 20;
+    /// <summary>Most a capture may record.</summary>
+    public const long CaptureBytes = 256L << 20;
 
     /// <summary>A capture with no flips ends by itself.</summary>
     internal const int TimeoutSeconds = 60;
@@ -322,7 +312,7 @@ public static unsafe class FrameTrace
         if (On)
         {
             NoteFlip(FrameTraceKind.GuestFlip, ref _guestFlips);
-            // Where no worker counts (the guest process of the split): past the GPU process's last frame, which starts later.
+            // Where no worker counts its flips: past the last frame a worker would have published, which starts later.
             if (Interlocked.Read(ref _guestFlips) > _framesWanted + 3)
             {
                 Stop();
@@ -371,7 +361,7 @@ public static unsafe class FrameTrace
         }
         else if (frames > previous)
         {
-            _ = Start(frames, _process, _process == "gpuhost" ? GpuHostBytes : GuestBytes, Folder, Console.Error);
+            _ = Start(frames, _process, CaptureBytes, Folder, Console.Error);
         }
         else
         {
@@ -473,8 +463,7 @@ public static unsafe class FrameTrace
         try
         {
             Directory.CreateDirectory(directory);
-            var epoch = Environment.GetEnvironmentVariable(LiveAb.EpochVariable);
-            var path = Path.Combine(directory, $"frametrace-{(string.IsNullOrWhiteSpace(epoch) ? "0" : epoch)}-{capture}-{process}.bin");
+            var path = Path.Combine(directory, $"frametrace-{LiveAb.EpochUnixMs}-{capture}-{process}.bin");
             var records = Write(path, capture, process, frames);
             log.WriteLine($"[FRAME-TRACE] wrote proc={process} capture={capture} records={records} dropped={Dropped} " +
                 $"ms={((_stopped - _started) * 1000.0 / Stopwatch.Frequency).ToString("F0", CultureInfo.InvariantCulture)} path={path}");

@@ -14,11 +14,8 @@ public sealed unsafe partial class GuestSpaceOwnerTests
     // The backing under test: the host default, and on macOS each of its two backings explicitly.
     public static TheoryData<bool?> ExecuteBackings => new() { null, true, false };
 
-    // A writable view becomes executable (upstream 936a7a6f3) where the host's backing allows it,
-    // and is refused, with the view, its bytes and its page access untouched, where it does not:
-    // on macOS the chunked backing in the x64 emulator process can, POSIX shm and any arm64
-    // process cannot. Before, macOS mapped the view without execute and then failed the access
-    // restore fatally ("Could not restore the page access ... after a partial unmap").
+    // A writable view becomes executable (upstream 936a7a6f3) and keeps its bytes and the access of its pages. Where
+    // guest code is translated, "executable" is only the guest's own protection, which any view can have.
     [Theory]
     [MemberData(nameof(ExecuteBackings))]
     public void TryAllowExecute_LetsAWritableViewBecomeExecutableAndKeepsBytesAndPageAccess(bool? chunked)
@@ -33,19 +30,6 @@ public sealed unsafe partial class GuestSpaceOwnerTests
             Assert.True(owner.MapShared(address, 2 * Page, 0, HostPageProtection.ReadWrite, out var failure), failure.ToString());
             *(ulong*)(address + Page) = Marker;
             Assert.True(owner.SetAccess(address, Page, HostPageProtection.ReadOnly));
-
-            if (!ExpectExecutableViews(chunked))
-            {
-                Assert.False(owner.TryAllowExecute(address, 2 * Page));
-                Assert.Equal(HostPageProtection.ReadOnly, Assert.Single(host.QueryAccess(address, Page)).Protection);
-                Assert.Equal(HostPageProtection.ReadWrite, Assert.Single(host.QueryAccess(address + Page, Page)).Protection);
-                Assert.Equal(Marker, *(ulong*)(address + Page));
-                *(ulong*)(address + Page + 8) = Marker;
-                Assert.Equal(Marker, *(ulong*)(owner.AliasBase + Page + 8));
-                Assert.True(owner.SetAccess(address, 2 * Page, HostPageProtection.ReadWrite));
-                Assert.True(owner.UnmapShared(address, 2 * Page));
-                return;
-            }
 
             Assert.True(owner.TryAllowExecute(address, 2 * Page));
 
@@ -73,13 +57,5 @@ public sealed unsafe partial class GuestSpaceOwnerTests
         {
             if (chunked is not null) HostBackendUnderTest.SetChunkedBacking(null);
         }
-    }
-
-    private static bool ExpectExecutableViews(bool? chunked)
-    {
-        if (!OperatingSystem.IsMacOS()) return true;
-        var usesChunked = chunked ?? !string.Equals(
-            Environment.GetEnvironmentVariable("SHARPEMU_GUEST_BACKING"), "shm", StringComparison.OrdinalIgnoreCase);
-        return usesChunked && RuntimeInformation.ProcessArchitecture == Architecture.X64;
     }
 }

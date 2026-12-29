@@ -253,9 +253,11 @@ public sealed partial class GuestWriteReservations
         if (fast.InRecord)
         {
             ref var record = ref s_records[fast.Record];
-            record.Owner = this;
-            record.Start = fast.Start;
-            record.End = fast.End;
+            // Each in order behind the previous write's bytes and its cleared token: a claim that still reads that token
+            // with this write's range takes the previous write as released (RecordOverlaps).
+            Volatile.Write(ref record.Owner, this);
+            Volatile.Write(ref record.Start, fast.Start);
+            Volatile.Write(ref record.End, fast.End);
             Volatile.Write(ref record.Token, token);
             // No fence: the claim that marks a chunk first makes this store visible before it reads the records.
             if (ChunksUnmarked(fast.Start, fast.End))
@@ -518,7 +520,7 @@ public sealed partial class GuestWriteReservations
         {
             ref var record = ref s_records[index];
             var token = Volatile.Read(ref record.Token);
-            if (token == 0 || record.Owner != this ||
+            if (token == 0 || Volatile.Read(ref record.Owner) != this ||
                 !Overlaps(start, end, Volatile.Read(ref record.Start), Volatile.Read(ref record.End))) continue;
             if (Volatile.Read(ref record.Token) == token) return true;
         }

@@ -28,6 +28,7 @@ internal static class HostPlatformFixture
         HostMemoryAuthority.Initialize(SharpEmu.Host.MacOS.MacOSHost.CreateMemory);
         HostPlatform.Initialize(static () => SharpEmu.Host.MacOS.MacOSHost.Create());
         HostViewMemory.Initialize(SharpEmu.Host.MacOS.MacOSHost.CreateViewMemory);
+        SharpEmu.Host.MacOS.MacOSHost.PrepareGuestAddresses();
 #elif SHARPEMU_HOST_LINUX
         HostMemoryAuthority.Initialize(SharpEmu.Host.Linux.LinuxHost.CreateMemory);
         HostPlatform.Initialize(static () =>

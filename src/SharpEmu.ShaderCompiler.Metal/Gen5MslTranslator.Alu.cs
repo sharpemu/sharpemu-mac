@@ -337,6 +337,8 @@ public static partial class Gen5MslTranslator
                 // on the guest; the IEEE-flag reciprocal keeps the unflushed input.
                 "VRcpF32" => FloatResult(instruction, _request.Hash == DiagRcpZeroHash
                     ? $"(sharpemu_flush_f32_denorm({F(instruction, 0)}) == 0.0f ? 0.0f : 1.0f / sharpemu_flush_f32_denorm({F(instruction, 0)}))"
+                    : FeedsRounding(instruction)
+                        ? EmitIntegerReciprocal($"sharpemu_flush_f32_denorm({F(instruction, 0)})")
                     : _options.FastReciprocals
                         ? $"fast::divide(1.0f, sharpemu_flush_f32_denorm({F(instruction, 0)}))"
                         : $"(1.0f / sharpemu_flush_f32_denorm({F(instruction, 0)}))"),
@@ -389,7 +391,7 @@ public static partial class Gen5MslTranslator
                     NormalizeHalfBits(ReadMinimumHalfBits(instruction, 0), signed: false)),
                 "VSatPkU8I16" => EmitSaturatePackU8(instruction),
                 // RPI is floor(x + 0.5) (round to nearest, ties up); FLR is floor(x).
-                "VCvtRpiI32F32" => SaturatedFloatToInt(Temp("float", $"floor({F(instruction, 0)} + 0.5f)")),
+                "VCvtRpiI32F32" => SaturatedFloatToInt(RoundHalfUp(F(instruction, 0))),
                 "VCvtFlrI32F32" => SaturatedFloatToInt(Temp("float", $"floor({F(instruction, 0)})")),
                 "VCvtF32Ubyte0" => FloatResult(instruction, $"(float)(({RawSource(instruction, 0)}) & 0xFFu)"),
                 "VCvtF32Ubyte1" => FloatResult(instruction, $"(float)((({RawSource(instruction, 0)}) >> 8) & 0xFFu)"),
@@ -819,6 +821,15 @@ public static partial class Gen5MslTranslator
             Pick($"{x} >= 4294967296.0f", "0xFFFFFFFFu", $"(uint)clamp({Number(x)}, 0.0f, 4294967040.0f)");
 
         // V_CVT_I32_F32 and the rounding variants: saturate to INT_MIN..INT_MAX, NaN is 0.
+        // floor(x + 0.5) of the exact sum. The sum in f32 rounds up to the next integer just below a half
+        // (0.49999997 + 0.5 = 1) and for odd integers past 2^23; what floor leaves over is exact.
+        private string RoundHalfUp(string source)
+        {
+            var x = Temp("float", source);
+            var floor = Temp("float", $"floor({x})");
+            return Temp("float", $"{floor} + ({x} - {floor} >= 0.5f ? 1.0f : 0.0f)");
+        }
+
         private string SaturatedFloatToInt(string x) =>
             AsUInt(Pick($"{x} >= 2147483648.0f", "2147483647", $"(int)clamp({Number(x)}, -2147483648.0f, 2147483520.0f)"));
 
@@ -1138,10 +1149,17 @@ public static partial class Gen5MslTranslator
             return $"(({baseValue} & ~(0xFFu << {offset})) | (({converted} & 0xFFu) << {offset}))";
         }
 
+        private HashSet<uint>? _reciprocalsFeedingRounding;
+
+        private bool FeedsRounding(Gen5ShaderInstruction instruction) =>
+            (_reciprocalsFeedingRounding ??= Ir.Gen5VectorObservationAnalysis.ReciprocalsFeedingRounding(_request.Program))
+                .Contains(instruction.Pc);
+
         // V_RCP_IFLAG_F32, the reciprocal estimate of AMD's integer division, whose corrections can return a wrong quotient
         // from a reciprocal one ulp above the correctly rounded one. Metal's 1.0f / x is one ulp high for 708 of 8012
         // inputs (Gen5MslDivisionTests), so one fma Newton step refines it to the correctly rounded value (upstream
         // 5036e2761); an infinite, NaN or zero quotient keeps the division's result.
+        // Also V_RCP_F32 where its result is rounded to a whole number (upstream 4f0a8f32d).
         private string EmitIntegerReciprocal(string source)
         {
             var value = Temp("float", source);

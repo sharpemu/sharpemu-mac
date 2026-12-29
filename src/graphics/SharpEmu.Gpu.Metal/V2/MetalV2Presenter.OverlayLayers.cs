@@ -7,8 +7,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 // The in-game overlay layers (system dialogs drawn by the emulator: the IME keyboard, the save
 // data list), drawn over every presented frame before the performance overlay, as the Vulkan
-// presenter records them. OverlayLayerOutput.Source says where they come from: painted here in a
-// single process, or painted in the guest process and shipped over the split.
+// presenter records them. OverlayLayerOutput.Source paints them.
 internal static partial class MetalV2Presenter
 {
     private static readonly List<OverlayLayerFrame> _overlayLayerFrames = [];
@@ -22,7 +21,7 @@ internal static partial class MetalV2Presenter
 
     // Runs on the window thread, inside the present encoder, after the frame is drawn.
     // systemOnly: the paused presentation draws the system layers (the menu, its notices) only.
-    private static void EncodeOverlayLayers(nint encoder, bool systemOnly = false)
+    private static void EncodeOverlayLayers(MetalEncoder encoder, bool systemOnly = false)
     {
         var source = OverlayLayerOutput.Source;
         // Read before collecting: a change made while the layers are collected presents again.

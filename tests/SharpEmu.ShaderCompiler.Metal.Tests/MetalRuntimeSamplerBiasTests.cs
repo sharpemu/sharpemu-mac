@@ -75,6 +75,16 @@ public sealed class MetalRuntimeSamplerBiasTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>LOD_BIAS_SEC (word 2 bits 19:14, signed 2.4) is added to LOD_BIAS (upstream 5f2787d6b).</summary>
+    [Theory]
+    [InlineData(0x1FFFu, 0x1FFF)]
+    [InlineData(0x2000u, -0x2000)]
+    [InlineData(0x28u << 14, -384)] // -1.5
+    [InlineData((0x1Fu << 14) | 0x3F00u, 240)] // 1.9375 - 1
+    [InlineData(0xFFF0_0000u, 0)] // the filters above it
+    public void TheBiasIsTheSumOfBothFields(uint word, int expected) =>
+        Assert.Equal(expected, RuntimeSamplerBias.FixedPoint([0, 0, word, 0]));
+
     private static int Reads(string source) => source.Split(Read).Length - 1;
 
     private static uint F(float value) => BitConverter.SingleToUInt32Bits(value);

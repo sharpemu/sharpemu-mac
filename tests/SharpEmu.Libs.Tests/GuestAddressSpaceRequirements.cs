@@ -24,13 +24,12 @@ namespace SharpEmu.Libs.Tests;
 internal static class GuestAddressSpaceRequirements
 {
     public const string SkipReason =
-        "This test reserves nearly the whole guest address range, which needs the " +
-        "contiguous space only an x64 host process has.";
+        "This test reserves nearly the whole guest address range, and the .NET runtime and " +
+        "malloc of a macOS test host lie inside it.";
 
     // macOS is the only host that withholds the low guest range; Linux and
     // Windows honour a fixed placement request there on either architecture.
-    public static bool HasRoomForLargeReservations =>
-        !OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    public static bool HasRoomForLargeReservations => !OperatingSystem.IsMacOS();
 }
 
 public sealed class RoomyGuestAddressSpaceFactAttribute : FactAttribute

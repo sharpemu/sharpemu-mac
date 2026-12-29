@@ -9,12 +9,18 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
 /// Gives garbage and holes of the managed heap back to a Mac that is short of memory. The collector sees no shortage: its
-/// full collections come once a minute or so, run in the background and move nothing. In a large game the GPU process held
+/// full collections come once a minute or so, run in the background and move nothing. In a large game the process that rendered held
 /// 5 to 7 GB of heap for 2.4 GB in use, on a 24 GB Mac that compressed and swapped 1.6 GB a second for it. A compacting
 /// collection stops every managed thread for as long as it takes (0.1 to 0.5 s), so one runs only while macOS reports
 /// pressure and the heap has grown enough since the last one, and it waits for a moment when the frame stands still for a
 /// compile anyway; after <see cref="Patience"/> without one it runs all the same.
 /// SHARPEMU_HEAP_RELIEF=0 turns it off.
+/// <para>
+/// A frame that has stood still for <see cref="LongStall"/> mostly stands for another second, so a compaction in it needs
+/// less of a reason: a heap <see cref="Slack"/> above what is live. What the background collections free stays committed as
+/// holes, 0.6 to 1.2 GB in an open-world title, and growth alone asked for a compaction once or twice in ten minutes.
+/// SHARPEMU_HEAP_RELIEF_STALLS=0 turns this part off.
+/// </para>
 /// <para>
 /// So that it is seldom needed, a full collection in the background comes earlier than the runtime's own under pressure
 /// (<see cref="WantsSweep"/>): that one waits until the heap is 1.8 times what the last one left, 10 GB for 5.5 GB. It stops
@@ -33,6 +39,21 @@ internal sealed class ManagedHeapRelief
     /// <summary>A compile wait shorter than this is likely over before the collection is.</summary>
     internal static readonly TimeSpan StallBefore = TimeSpan.FromMilliseconds(100);
 
+    /// <summary>
+    /// A frame that has waited this long is likely to wait for longer than the collection takes: 20 such frames in five
+    /// recorded runs of an open-world title took 1.7 s in the median (0.8 to 5.4 s), a compaction 0.4 s, seldom over 1.2 s.
+    /// </summary>
+    internal static readonly TimeSpan LongStall = TimeSpan.FromMilliseconds(700);
+
+    /// <summary>
+    /// How far above the live heap the committed one has to be for a compaction in a long stall. Not all of it comes back: each
+    /// heap keeps its gen0 and gen1 budgets committed. In 69 recorded compactions 0.6 GB stayed above the live heap in the median.
+    /// </summary>
+    internal const long Slack = 1L << 30;
+
+    /// <summary>And how far above what the last compaction left, so that slack a compaction cannot take does not ask again.</summary>
+    internal const long SlackGrowth = 256L << 20;
+
     /// <summary>How much the heap in use has to have grown since the last full collection before a background one starts, at least.</summary>
     internal const long MinimumSweepGrowth = 512L << 20;
 
@@ -46,6 +67,10 @@ internal sealed class ManagedHeapRelief
     private readonly object _gate = new();
     private bool _started;
     private long _floor;
+    // The least committed since the last compaction, within Between of it: the collector hands the end of each heap back in
+    // steps, 160 MB a second at most, after the collection has reported its figure (2,025 MB right after one, 1,599 MB some
+    // seconds later). _floor stays at the first figure on purpose: a lower one would stop a game that draws more often.
+    private long _settled;
     private TimeSpan _last = TimeSpan.MinValue;
     private TimeSpan? _wantedSince;
     private TimeSpan _lastSweep = TimeSpan.MinValue;
@@ -65,19 +90,49 @@ internal sealed class ManagedHeapRelief
         Compact,
     }
 
-    /// <summary>What to do at <paramref name="now"/> with this much committed heap and the frame waiting this long.</summary>
-    internal Step Decide(TimeSpan now, long committedBytes, MetalMemoryPressure pressure, TimeSpan compileWait)
+    /// <summary>
+    /// What to do at <paramref name="now"/> with this much committed heap, this much of it live after the last full collection
+    /// (0: not known) and the frame waiting this long. A wait alone is no long stall: waits a few milliseconds apart count as
+    /// one, so a game whose frames wait for the worker all the time has one that spans many frames. The last frame must be as
+    /// long ago (<paramref name="sinceFrame"/>; null: none yet).
+    /// </summary>
+    internal Step Decide(TimeSpan now, long committedBytes, long liveBytes, MetalMemoryPressure pressure, TimeSpan compileWait,
+        TimeSpan? sinceFrame = null, bool longStalls = true)
     {
-        if (pressure < MetalMemoryPressure.Warn || committedBytes < _floor + Math.Max(MinimumGrowth, _floor / 2) ||
-            (_last != TimeSpan.MinValue && now - _last < Between))
+        var recent = _last != TimeSpan.MinValue && now - _last < Between;
+        if (recent)
+        {
+            _settled = Math.Min(_settled, committedBytes);
+        }
+
+        if (recent || pressure < MetalMemoryPressure.Warn)
         {
             _wantedSince = null;
             return Step.Rest;
         }
 
-        _wantedSince ??= now;
-        return compileWait >= StallBefore || now - _wantedSince >= Patience ? Step.Compact : Step.Wait;
+        if (committedBytes >= _floor + Math.Max(MinimumGrowth, _floor / 2))
+        {
+            _wantedSince ??= now;
+            return compileWait >= StallBefore || now - _wantedSince >= Patience ? Step.Compact : Step.Wait;
+        }
+
+        _wantedSince = null;
+        if (!longStalls || liveBytes <= 0 || committedBytes < liveBytes + Slack || committedBytes < _settled + SlackGrowth)
+        {
+            return Step.Rest;
+        }
+
+        return compileWait >= LongStall && (sinceFrame is not { } since || since >= LongStall) ? Step.Compact : Step.Wait;
     }
+
+    private static long _lastFrame;
+
+    /// <summary>The worker captured a frame the guest shows.</summary>
+    internal static void FrameCaptured() => Volatile.Write(ref _lastFrame, Stopwatch.GetTimestamp());
+
+    /// <summary>How long ago the last frame was captured; null before the first.</summary>
+    internal static TimeSpan? SinceFrame => Volatile.Read(ref _lastFrame) is not 0 and var at ? Stopwatch.GetElapsedTime(at) : null;
 
     /// <summary>
     /// Whether to start a full collection in the background: under pressure, once the heap in use has grown by a quarter over
@@ -115,6 +170,7 @@ internal sealed class ManagedHeapRelief
     internal void Compacted(TimeSpan now, long committedBytes)
     {
         _floor = committedBytes;
+        _settled = committedBytes;
         _last = now;
         _wantedSince = null;
     }
@@ -158,7 +214,8 @@ internal sealed class ManagedHeapRelief
             var pressure = MetalHostMemory.ReadPressureLevel();
             lock (_gate)
             {
-                step = Decide(Now, GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes, pressure, wait);
+                step = Decide(Now, GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes, InUseAfterFull, pressure, wait,
+                    SinceFrame, LiveSwitches.HeapReliefStalls.Value != 0);
                 if (step != Step.Compact && LiveSwitches.HeapSweep.Value != 0 && RunsInBackground)
                 {
                     sweep = WantsSweep(Now, InUseNow, InUseAfterFull, pressure);
@@ -167,7 +224,7 @@ internal sealed class ManagedHeapRelief
 
             if (step == Step.Compact)
             {
-                Compact(wait >= StallBefore ? "during a compile" : "during play");
+                Compact(wait >= LongStall && !(SinceFrame < LongStall) ? "during a long stall" : wait >= StallBefore ? "during a compile" : "during play");
             }
             else if (sweep)
             {

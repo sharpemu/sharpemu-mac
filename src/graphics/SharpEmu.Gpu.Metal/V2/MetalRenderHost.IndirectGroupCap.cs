@@ -69,8 +69,8 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private void BindRefusedGroups(nint encoder, nuint slot) =>
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, RefusedGroupsBuffer(), 0, slot);
+    private void BindRefusedGroups(MetalEncoder encoder, nuint slot) =>
+        encoder.SetBuffer(MetalStage.Compute, RefusedGroupsBuffer(), 0, slot);
 
     private unsafe nint RefusedGroupsBuffer()
     {

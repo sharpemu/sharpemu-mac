@@ -18,7 +18,6 @@ public sealed class HostKernelCopySceneTests(ITestOutputHelper output) : SceneTe
 {
     private static readonly nint SelNewSharedEvent = MetalNative.Selector("newSharedEvent");
     private static readonly nint SelSetSignaledValue = MetalNative.Selector("setSignaledValue:");
-    private static readonly nint SelEncodeWaitForEvent = MetalNative.Selector("encodeWaitForEvent:value:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     private const int WatchdogMilliseconds = 30_000;
@@ -68,7 +67,7 @@ public sealed class HostKernelCopySceneTests(ITestOutputHelper output) : SceneTe
         using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
         try
         {
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             var waitsBefore = host.HostGpuWaits;
             rig.Enqueue(stream);
             rig.RecordPending();
@@ -122,7 +121,7 @@ public sealed class HostKernelCopySceneTests(ITestOutputHelper output) : SceneTe
         using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
         try
         {
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             var waitsBefore = host.HostGpuWaits;
             rig.Enqueue(stream);
             rig.RecordPending();

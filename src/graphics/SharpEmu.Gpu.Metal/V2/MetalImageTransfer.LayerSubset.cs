@@ -11,9 +11,6 @@ namespace SharpEmu.Gpu.Metal.V2;
 // one and an upload of the other through guest memory would leave in the target.
 internal sealed partial class MetalImageTransfer
 {
-    private static readonly nint SelCopyTextureSlice = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toTexture:destinationSlice:destinationLevel:destinationOrigin:");
 
     /// <summary>
     /// Whether target layers [<paramref name="targetFirstLayer"/>, + <paramref name="layers"/>) lie on exactly the
@@ -227,7 +224,7 @@ internal sealed partial class MetalImageTransfer
         IMetalSubmissionContext context, nint sourceTexture, uint sourceFirstLayer,
         nint targetTexture, uint targetFirstLayer, uint layers, uint width, uint height)
     {
-        if (_disposed || context.CommandBuffer == 0 || sourceTexture == 0 || targetTexture == 0 ||
+        if (_disposed || context.CommandBuffer.IsNull || sourceTexture == 0 || targetTexture == 0 ||
             sourceTexture == targetTexture || layers == 0 || width == 0 || height == 0)
         {
             return false;
@@ -237,8 +234,7 @@ internal sealed partial class MetalImageTransfer
         var size = new MtlSize { Width = width, Height = height, Depth = 1 };
         for (var layer = 0u; layer < layers; layer++)
         {
-            MetalNative.SendCopyTextureSlice(
-                blit, SelCopyTextureSlice, sourceTexture, sourceFirstLayer + layer, 0, default, size,
+            blit.CopyTexture(sourceTexture, sourceFirstLayer + layer, 0, default, size,
                 targetTexture, targetFirstLayer + layer, 0, default);
         }
 
@@ -249,7 +245,7 @@ internal sealed partial class MetalImageTransfer
         IMetalSubmissionContext context, nint sourceTexture, in MetalTextureShape source,
         nint targetTexture, in MetalTextureShape target)
     {
-        if (_disposed || context.CommandBuffer == 0 || sourceTexture == 0 || targetTexture == 0 ||
+        if (_disposed || context.CommandBuffer.IsNull || sourceTexture == 0 || targetTexture == 0 ||
             sourceTexture == targetTexture || source.PixelFormat != target.PixelFormat)
         {
             return false;
@@ -264,8 +260,7 @@ internal sealed partial class MetalImageTransfer
                 Height = Math.Max(Math.Min(source.Height, target.Height) >> level, 1),
                 Depth = 1,
             };
-            MetalNative.SendCopyTextureSlice(
-                blit, SelCopyTextureSlice, sourceTexture, 0, (nuint)level, default, size, targetTexture, 0, (nuint)level, default);
+            blit.CopyTexture(sourceTexture, 0, (nuint)level, default, size, targetTexture, 0, (nuint)level, default);
         }
 
         MetalTiler.EndEncoding(context, blit);

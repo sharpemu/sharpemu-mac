@@ -79,28 +79,23 @@ internal static partial class MacAliasReleasePlacementWorker
             Assert.True((bool)factory.Invoke(HostMemoryAuthority.Current, args)!, "owned allocation failed");
             return (ulong)args[3]!.GetType().GetProperty("Address", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!.GetValue(args[3])!;
         });
-        var shared = StartWaiter("shared-region", () =>
-        {
-            Assert.True(((IHostGuestMirrorMemory)views).TryCreateSharedRegion(page, out var region), "shared region failed");
-            return region!.Address;
-        });
         var gpuAlias = StartWaiter("gpu-alias", () =>
         {
             var alias = gpuSource.CreateGpuAlias!(gpuSource);
             Assert.True(alias is not null, "GPU alias failed");
             return alias!.Base;
         });
-        Waiter[] all = [alloc, reserve, create, owned, shared, gpuAlias];
+        Waiter[] all = [alloc, reserve, create, owned, gpuAlias];
 
         // Handshake: every placement observed inside the ledger's wait (or returned early).
         // Alloc, reserve and owned all wait holding Darwin.Gate, so one of them is in the ledger's
-        // wait and the other two are blocked on Darwin.Gate behind it: 4 ledger waiters.
-        AwaitWaitersOrReturns(ledger, all, inLedger: 4);
+        // wait and the other two are blocked on Darwin.Gate behind it: 3 ledger waiters.
+        AwaitWaitersOrReturns(ledger, all, inLedger: 3);
         var early = all.Where(static waiter => waiter.Done).Select(waiter =>
             $"{waiter.Name} returned 0x{waiter.Address:X} ({waiter.Error?.Message})" +
             (waiter.Address - backing.AliasBase < backing.NativeAliasSize ? " inside the alias still recorded" : "")).ToArray();
         Assert.True(early.Length == 0, "while the alias release was in flight: " + string.Join("; ", early));
-        lock (HostViewRegions.Gate) Assert.Equal(4, ledger.AnonymousPlacementWaiters);
+        lock (HostViewRegions.Gate) Assert.Equal(3, ledger.AnonymousPlacementWaiters);
         lock (HostViewRegions.Gate)
         {
             Assert.True(ledger.IsInternalAliasAddress(backing.AliasBase));
@@ -117,7 +112,7 @@ internal static partial class MacAliasReleasePlacementWorker
         lock (HostViewRegions.Gate) Assert.Equal(0, ledger.AnonymousPlacementRefusals);
         Assert.True(HostMemory.Free((void*)alloc.Address, 0, HostMemory.MEM_RELEASE));
         Assert.True(HostMemory.Free((void*)reserve.Address, 0, HostMemory.MEM_RELEASE));
-        Console.WriteLine($"held-release alloc=0x{alloc.Address:X} reserve=0x{reserve.Address:X} backing=0x{create.Address:X} owned=0x{owned.Address:X} shared=0x{shared.Address:X} gpu_alias=0x{gpuAlias.Address:X} old_alias=0x{backing.AliasBase:X}");
+        Console.WriteLine($"held-release alloc=0x{alloc.Address:X} reserve=0x{reserve.Address:X} backing=0x{create.Address:X} owned=0x{owned.Address:X} gpu_alias=0x{gpuAlias.Address:X} old_alias=0x{backing.AliasBase:X}");
     }
 
     // A caller already holding the provider gate cannot wait (Monitor.Wait would open its
@@ -152,6 +147,7 @@ internal static partial class MacAliasReleasePlacementWorker
     // makes small placements. Every placement succeeds and none lands in a recorded alias.
     private static unsafe void Churn(IHostViewMemory views, HostMappedCopyLedger ledger)
     {
+        var page = (nuint)Environment.SystemPageSize;
         var stop = 0; var releases = 0; Exception? churnError = null;
         var churn = new Thread(() =>
         {
@@ -180,7 +176,7 @@ internal static partial class MacAliasReleasePlacementWorker
                 Assert.Fail($"churn: only {waits} placement(s) waited for an in-flight release in {rounds} rounds");
             lock (HostViewRegions.Gate) waits = ledger.AnonymousPlacementWaits;
             lock (HostViewRegions.Gate) if (!ledger.CanMakeAnonymousPlacement()) sawInFlight++;
-            foreach (var size in (ReadOnlySpan<nuint>)[4096, 16384])
+            foreach (var size in (ReadOnlySpan<nuint>)[page, 4 * page])
             {
                 var address = HostMemory.Alloc(null, size, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
                 if (address == null) { failures++; continue; }

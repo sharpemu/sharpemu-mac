@@ -55,44 +55,7 @@ public static partial class Gen5ShaderTranslator
                 return true;
             }
         }
-
-        public IReadOnlyCollection<KeyValuePair<ulong, FusedShaderParts>> Snapshot() => Volatile.Read(ref _programs);
     }
-
-    /// <summary>
-    /// Told of every fused program registered (entry, entry header, continuation, continuation
-    /// header, and the descriptor values captured during the registering call) or unregistered
-    /// (entry, zeros, null). The two-process split's guest process mirrors the registry into the
-    /// GPU process, whose command streams look programs up there; the guest keeps its descriptors
-    /// only for the registering call, so the captured values must travel with the addresses.
-    /// </summary>
-    public static Action<ulong, ulong, ulong, ulong, FusedProgramDescriptor?>? FusedProgramObserver { get; set; }
-
-    /// <summary>
-    /// The GPU process's side of <see cref="FusedProgramObserver"/>: registers (all four set, with
-    /// the captured <paramref name="descriptor"/>) or unregisters (only the entry) one program over
-    /// <paramref name="memory"/>, telling no observer.
-    /// </summary>
-    public static void MirrorFusedProgram(ICpuMemory memory, ulong entryAddress, ulong entryHeaderAddress, ulong continuationAddress,
-        ulong continuationHeaderAddress, FusedProgramDescriptor? descriptor)
-    {
-        var registry = GetFusedPrograms(memory);
-        if (entryHeaderAddress == 0 || continuationAddress == 0 || continuationHeaderAddress == 0)
-        {
-            _ = registry.Remove(entryAddress);
-            return;
-        }
-
-        // A mirrored program without the values its registering call captured would read as unreadable descriptors.
-        ArgumentNullException.ThrowIfNull(descriptor);
-        registry.Set(entryAddress, new FusedShaderParts(entryHeaderAddress, continuationAddress, continuationHeaderAddress, descriptor));
-    }
-
-    /// <summary>Every fused program registered over <paramref name="memory"/>: entry, entry header, continuation, continuation header.</summary>
-    public static (ulong Entry, ulong EntryHeader, ulong Continuation, ulong ContinuationHeader)[] SnapshotFusedPrograms(ICpuMemory memory) =>
-        GetFusedPrograms(memory).Snapshot()
-            .Select(static pair => (pair.Key, pair.Value.EntryHeaderAddress, pair.Value.ContinuationAddress, pair.Value.ContinuationHeaderAddress))
-            .ToArray();
 
     /// <summary>The descriptor values captured when the fused program at <paramref name="entryAddress"/> was registered over <paramref name="memory"/>.</summary>
     public static bool TryGetFusedProgramDescriptor(ICpuMemory memory, ulong entryAddress, out FusedProgramDescriptor descriptor)
@@ -186,7 +149,6 @@ public static partial class Gen5ShaderTranslator
             continuationAddress,
             continuationHeaderAddress,
             descriptor));
-        FusedProgramObserver?.Invoke(entryAddress, entryHeaderAddress, continuationAddress, continuationHeaderAddress, descriptor);
         Interlocked.Increment(ref _fusedProgramRegistrations);
     }
 
@@ -200,13 +162,7 @@ public static partial class Gen5ShaderTranslator
 
     public static bool UnregisterFusedProgram(CpuContext ctx, ulong entryAddress)
     {
-        var removed = GetFusedPrograms(ctx.Memory).Remove(entryAddress);
-        if (removed)
-        {
-            FusedProgramObserver?.Invoke(entryAddress, 0, 0, 0, null);
-        }
-
-        return removed;
+        return GetFusedPrograms(ctx.Memory).Remove(entryAddress);
     }
 
     // The continuation registered for an entry address, when the guest joined two code objects.

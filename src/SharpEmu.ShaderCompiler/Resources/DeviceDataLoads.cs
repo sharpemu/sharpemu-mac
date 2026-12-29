@@ -133,8 +133,7 @@ public static class DeviceDataLoads
 }
 
 /// <summary>
-/// The shader whose resources the current thread is materializing, for wait reports and failed-read reports (kept in
-/// GuestReadContext, which the split GPU process's address space reads).
+/// The shader whose resources the current thread is materializing, for wait reports (kept in GuestReadContext).
 /// </summary>
 public static class MaterializingShader
 {

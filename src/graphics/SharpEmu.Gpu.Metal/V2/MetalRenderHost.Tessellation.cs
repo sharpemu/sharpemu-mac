@@ -48,7 +48,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // Right before the dispatch: the encoder may be a new one by then.
-    private unsafe void ApplyHullLaunch(nint encoder)
+    private unsafe void ApplyHullLaunch(MetalEncoder encoder)
     {
         if (!_hullLaunchPending)
         {
@@ -57,9 +57,8 @@ internal sealed partial class MetalRenderHost
 
         _hullLaunchPending = false;
         var launch = stackalloc uint[4] { _hullPatchCount, _hullFirstInstance, _hullInstancePatches, 0 };
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)launch, 4 * sizeof(uint), Gen5TessellationLaunch.HullLaunchBufferIndex);
-        MetalNative.SendSetBuffer(
-            encoder, SelSetComputeBuffer, _hullVertexBuffer, (nuint)_hullVertexOffset, Gen5TessellationLaunch.HullVertexBufferIndex);
+        encoder.SetBytes(MetalStage.Compute, (nint)launch, 4 * sizeof(uint), Gen5TessellationLaunch.HullLaunchBufferIndex);
+        encoder.SetBuffer(MetalStage.Compute, _hullVertexBuffer, (nuint)_hullVertexOffset, Gen5TessellationLaunch.HullVertexBufferIndex);
     }
 
     // SHARPEMU_TRACE_TESS_FACTORS=1 (diagnostic): once each patch draw's submission completes, how many of the
@@ -115,13 +114,12 @@ internal sealed partial class MetalRenderHost
         _tessellationFactors = _guestMemory.Allocate((ulong)patchCount * factorsPerPatch * sizeof(ushort), 256, out _);
         _tessellationFactorBytes = factorsPerPatch * sizeof(ushort);
         var encoder = EnsureComputeEncoder();
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
-        MetalNative.SendVoid(encoder, SelSetComputePipelineState, TessellationFactorPipeline());
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers);
+        encoder.SetComputePipelineState(TessellationFactorPipeline());
         // The hull's own dispatch, or the next one, binds its pipeline again.
         _boundComputePipeline = 0;
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, (nint)ring.Handle, (nuint)ring.Offset, 0);
-        MetalNative.SendSetBuffer(
-            encoder, SelSetComputeBuffer, _tessellationFactors.Buffer, (nuint)_tessellationFactors.Offset, 1);
+        encoder.SetBuffer(MetalStage.Compute, (nint)ring.Handle, (nuint)ring.Offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, _tessellationFactors.Buffer, (nuint)_tessellationFactors.Offset, 1);
         var limits = stackalloc uint[4]
         {
             patchCount,
@@ -129,13 +127,11 @@ internal sealed partial class MetalRenderHost
             BitConverter.SingleToUInt32Bits(float.IsFinite(maxFactor) ? Math.Clamp(maxFactor, 1f, 64f) : 64f),
             quad ? 1u : 0u,
         };
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)limits, 4 * sizeof(uint), 2);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatchThreadgroups,
+        encoder.SetBytes(MetalStage.Compute, (nint)limits, 4 * sizeof(uint), 2);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (patchCount + 63) / 64, Height = 1, Depth = 1 },
             new MtlSize { Width = 64, Height = 1, Depth = 1 });
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers);
     }
 
     public unsafe void DrawPatches(uint controlPoints, uint patchCount, uint instanceCount, uint firstInstance)
@@ -149,8 +145,7 @@ internal sealed partial class MetalRenderHost
         ApplyGraphicsState();
         var entry = _boundGraphicsPipeline!;
         // Each instance's patches have their own factors, and their own place in the off-chip buffer.
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetTessellationFactorBuffer, _tessellationFactors.Buffer, (nuint)_tessellationFactors.Offset,
+        _renderEncoder.SetTessellationFactorBuffer(_tessellationFactors.Buffer, (nuint)_tessellationFactors.Offset,
             (nuint)(patchCount * _tessellationFactorBytes));
         var factors = _tessellationFactors;
         _tessellationFactors = default;
@@ -161,8 +156,7 @@ internal sealed partial class MetalRenderHost
         // zero, so its patches were culled in most frames and its wind flashed in and out. The domain needs only its
         // patch's place among the batch's (the hull, which reads the guest's instances, has the first instance itself).
         var launch = stackalloc uint[2] { patchCount, 0 };
-        MetalV2Native.SendSetBytes(
-            _renderEncoder, SelSetVertexBytes, (nint)launch, 2 * sizeof(uint), Gen5TessellationLaunch.DomainLaunchBufferIndex);
+        _renderEncoder.SetBytes(MetalStage.Vertex, (nint)launch, 2 * sizeof(uint), Gen5TessellationLaunch.DomainLaunchBufferIndex);
         // A vertex-buffer slot another pipeline may use; forget it.
         _boundVertexBuffers[Gen5TessellationLaunch.DomainLaunchBufferIndex - VertexBufferSlotBase] = -1;
         var passes = FacePassCount(entry);
@@ -173,9 +167,7 @@ internal sealed partial class MetalRenderHost
                 SelectFacePass(pass);
             }
 
-            MetalV2Native.SendDrawPatches(
-                _renderEncoder,
-                SelDrawPatches,
+            _renderEncoder.DrawPatches(
                 controlPoints,
                 0,
                 patchCount,
@@ -326,5 +318,4 @@ internal sealed partial class MetalRenderHost
         }
         """;
 
-    private static readonly nint SelHullSetBytes = MetalNative.Selector("setBytes:length:atIndex:");
 }

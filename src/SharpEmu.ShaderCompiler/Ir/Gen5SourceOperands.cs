@@ -70,6 +70,9 @@ public static class Gen5SourceOperands
             opcode.StartsWith("VDivScale", StringComparison.Ordinal);
     }
 
+    /// <summary>V_MAC, V_FMAC and their kin: the destination is also the third operand, which the instruction does not list.</summary>
+    public static bool IsMultiplyAccumulate(string opcode) => opcode.Contains("mac", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsCarryOut(string opcode) => IsCarryIn(opcode) || opcode is "VAddCoU32" or "VSubCoU32" or "VSubrevCoU32";
 
     private static bool IsCarryIn(string opcode) => opcode is "VAddCoCiU32" or "VSubCoCiU32" or "VSubrevCoCiU32" or

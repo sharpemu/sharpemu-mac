@@ -820,10 +820,14 @@ internal sealed class RecordingRenderHost : IRenderHost
             (!MetadataSizes.TryGetValue(address, out var surface) || size >= surface);
     }
 
-    public bool ClearMetadata(ulong address)
+    // The words of the fills that metadata clears came with.
+    public List<uint?> MetadataClearWords { get; } = [];
+
+    public bool ClearMetadata(ulong address, uint? word)
     {
         Calls.Add($"clear_metadata {address:X}");
-        return MetadataHost?.ClearMetadata(address) ?? ClearableMetadata.Contains(address);
+        MetadataClearWords.Add(word);
+        return MetadataHost?.ClearMetadata(address, word) ?? ClearableMetadata.Contains(address);
     }
 
     public void NoteConsumedWrites(ulong address, ulong size) => Calls.Add($"consumed_writes {address:X} {size:X}");

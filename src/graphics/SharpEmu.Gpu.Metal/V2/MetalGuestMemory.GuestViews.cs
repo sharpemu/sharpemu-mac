@@ -206,9 +206,8 @@ internal sealed partial class MetalGuestMemory
     public void OnGuestUnmap(ulong address, ulong size) => DropViews(address, size);
 
     /// <summary>
-    /// The guest mapped a range (again). Pages a title streams are forgotten first and unmapped while the GPU worker runs on
-    /// (AmprExports.ReleaseBesideTheWorker), so a bind in between made its view over the pages that were about to go, and no
-    /// other unmap follows. This comes behind the mapping and ahead of the work the guest submits next.
+    /// The guest mapped a range (again): a view made over what was there before goes. This comes behind the mapping and
+    /// ahead of the work the guest submits next.
     /// </summary>
     public void OnGuestMapped(ulong address, ulong size) => DropViews(address, size);
 

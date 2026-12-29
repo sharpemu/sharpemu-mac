@@ -23,18 +23,14 @@ namespace SharpEmu.HLE;
 /// in a guest object (one title: a function pointer whose upper word went from 8 to 12) is
 /// what a late or misplaced one of those leaves.
 ///
-/// The ring lives in whichever process encodes GPU work. In one process the fault dump queries it
-/// directly. In the split, the guest process's fault dump writes the ranges it dumped to
-/// <see cref="FaultRangesPath"/> (keyed by its pid) and the GPU host, once it sees that process
-/// gone, prints the entries that intersect them (<see cref="ReportFaultRangesOf"/>) into the same
-/// log.
+/// The fault dump prints the entries that intersect the ranges it dumped (<see cref="ReportFaultRanges"/>).
 ///
-/// <c>SHARPEMU_HLE_WRITE_RING=1</c> records the guest process's own bulk HLE writes into the same
+/// <c>SHARPEMU_HLE_WRITE_RING=1</c> records the bulk HLE writes into the same
 /// ring (<see cref="RecordHle"/>): file reads into guest memory (AMPR, read, pread) with the file
 /// and its offset, and the libc memcpy/memmove import with its source. Those are the host writes a
-/// fault over foreign bytes has to tell apart from GPU work, and the guest process's fault dump
-/// prints them directly. <c>SHARPEMU_HLE_WRITE_RING_ALL=1</c> adds every other store the host makes into
-/// guest memory in that process, of any size, with its first eight bytes and its thread: the status word of
+/// fault over foreign bytes has to tell apart from GPU work, and the fault dump prints
+/// them too. <c>SHARPEMU_HLE_WRITE_RING_ALL=1</c> adds every other store the host makes into
+/// guest memory, of any size, with its first eight bytes and its thread: the status word of
 /// a request that completes later is one, and it can land after the guest has given the memory away.
 /// </summary>
 public static class GpuWriteRing
@@ -114,7 +110,7 @@ public static class GpuWriteRing
     public static bool Enabled { get; set; } = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_GPU_WRITE_RING"), "1", StringComparison.Ordinal);
 
-    /// <summary>True while the guest process's bulk HLE writes are recorded (<see cref="RecordHle"/>).</summary>
+    /// <summary>True while bulk HLE writes are recorded (<see cref="RecordHle"/>).</summary>
     public static bool HleEnabled { get; set; } = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_HLE_WRITE_RING"), "1", StringComparison.Ordinal);
 
@@ -152,8 +148,8 @@ public static class GpuWriteRing
     public static bool KeepsSmallWrites => MinimumSize < DefaultMinimumSize;
 
     /// <summary>
-    /// Every store the host itself makes into guest memory is kept: in the guest process with SHARPEMU_HLE_WRITE_RING=1 and
-    /// SHARPEMU_HLE_WRITE_RING_ALL=1, in the GPU process with a GPU ring that keeps small writes.
+    /// Every store the host itself makes into guest memory is kept: with SHARPEMU_HLE_WRITE_RING=1 and
+    /// SHARPEMU_HLE_WRITE_RING_ALL=1, or with a GPU ring that keeps small writes.
     /// </summary>
     public static readonly bool KeepsHostStores = KeepsSmallWrites && Enabled ||
         (HleEnabled && string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_HLE_WRITE_RING_ALL"), "1", StringComparison.Ordinal));
@@ -190,7 +186,7 @@ public static class GpuWriteRing
     }
 
     /// <summary>
-    /// Notes an HLE write of [address, address + size) made by the guest process itself:
+    /// Notes an HLE write of [address, address + size) made by the host:
     /// <paramref name="source"/> is the guest source address of a copy or the file offset of a
     /// read, and <paramref name="producer"/> the file read (null for a copy).
     /// </summary>
@@ -227,7 +223,7 @@ public static class GpuWriteRing
             "sample=" + Convert.ToHexString(destination.Slice(SampleOffset, SampleLength)), producerB: null);
     }
 
-    /// <summary>The GPU process's sample of the same bytes, with what it knows of the wait.</summary>
+    /// <summary>The GPU side's sample of the same bytes, with what it knows of the wait.</summary>
     public static void RecordSample(ulong address, ulong size, ulong serial, string kind, ReadOnlySpan<byte> sample, string detail)
     {
         if (!Enabled)
@@ -278,6 +274,7 @@ public static class GpuWriteRing
         ref var entry = ref Entries[(int)(sequence & (Capacity - 1))];
         // Sequence last: a reader that sees it sees the rest (or skips an entry being rewritten).
         Volatile.Write(ref entry.Sequence, 0);
+        Volatile.WriteBarrier();
         entry.Ticks = Stopwatch.GetTimestamp();
         entry.Address = address;
         entry.Size = size;
@@ -337,8 +334,8 @@ public static class GpuWriteRing
         return lines;
     }
 
-    // t is the raw monotonic timestamp (ns on macOS and Linux), comparable between the guest
-    // process and the GPU host, whose ages are taken at different moments.
+    // t is the raw monotonic timestamp (ns on macOS and Linux), comparable between dumps,
+    // whose ages are taken at different moments.
     private static string Format(long sequence, in Entry entry, long now)
     {
         var entryEnd = entry.Address + entry.Size;
@@ -406,13 +403,8 @@ public static class GpuWriteRing
         return found;
     }
 
-    /// <summary>The file a guest process with this pid hands its fault ranges over in.</summary>
-    public static string FaultRangesPath(int processId) =>
-        Path.Combine(Path.GetTempPath(), $"sharpemu-fault-ranges-{processId}.txt");
-
     /// <summary>
-    /// Prints the entries intersecting each range here, and (with the GPU ring on) leaves the
-    /// ranges for a GPU host process to answer: one "start size label" line per range.
+    /// Prints the entries intersecting each range.
     /// </summary>
     public static void ReportFaultRanges(
         IReadOnlyList<(ulong Start, ulong Size, string Label)> ranges,
@@ -430,7 +422,7 @@ public static class GpuWriteRing
         }
 
         // Bytes a recorded copy brought into a range were written at the copy's source: its
-        // address and the backing it mapped then join the ranges, here and for the GPU host.
+        // address and the backing it mapped then join the ranges.
         var followed = new List<(ulong Start, ulong Size, string Label)>();
         var followedBacking = new List<(ulong Start, ulong Size, string Label)>();
         foreach (var (start, size, label) in ranges)
@@ -459,7 +451,7 @@ public static class GpuWriteRing
             }
         }
 
-        // SHARPEMU_WRITE_RING_TAIL=<n>: the newest n records of this process, whatever they wrote.
+        // SHARPEMU_WRITE_RING_TAIL=<n>: the newest n records, whatever they wrote.
         if (int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_WRITE_RING_TAIL"), out var tail) && tail > 0)
         {
             foreach (var line in Tail(tail))
@@ -472,72 +464,7 @@ public static class GpuWriteRing
         {
             Print("local", followed, byBacking: false);
             Print("local by backing", followedBacking, byBacking: true);
-            ranges = [.. ranges, .. followed];
-            backingRanges = [.. backingRanges ?? [], .. followedBacking];
         }
-
-        if (!Enabled)
-        {
-            return;
-        }
-
-        try
-        {
-            var text = new StringBuilder();
-            foreach (var (start, size, label) in ranges)
-            {
-                text.Append(CultureInfo.InvariantCulture, $"{start:X} {size:X} {label}\n");
-            }
-
-            // '@' lines are backing offsets: the bytes the ranges above map at the fault.
-            foreach (var (start, size, label) in backingRanges ?? [])
-            {
-                text.Append(CultureInfo.InvariantCulture, $"@{start:X} {size:X} {label}\n");
-            }
-
-            File.WriteAllText(FaultRangesPath(Environment.ProcessId), text.ToString());
-        }
-        catch (Exception exception)
-        {
-            Console.Error.WriteLine($"[GPU-WRITE-RING][WARN] could not hand the fault ranges to the GPU host: {exception.Message}");
-        }
-    }
-
-    /// <summary>
-    /// In the GPU host, after its guest process <paramref name="processId"/> exited: prints the
-    /// entries intersecting the ranges that process's fault dump left, then removes the file.
-    /// </summary>
-    public static void ReportFaultRangesOf(int processId)
-    {
-        if (!Enabled)
-        {
-            return;
-        }
-
-        var path = FaultRangesPath(processId);
-        if (!File.Exists(path))
-        {
-            Console.Error.WriteLine($"[GPU-WRITE-RING][INFO] guest process {processId} left no fault ranges; recorded={Recorded}.");
-            return;
-        }
-
-        var ranges = new List<(ulong Start, ulong Size, string Label)>();
-        var backingRanges = new List<(ulong Start, ulong Size, string Label)>();
-        foreach (var line in File.ReadAllLines(path))
-        {
-            var byBacking = line.StartsWith('@');
-            var parts = (byBacking ? line[1..] : line).Split(' ', 3);
-            if (parts.Length >= 2 &&
-                ulong.TryParse(parts[0], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var start) &&
-                ulong.TryParse(parts[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var size))
-            {
-                (byBacking ? backingRanges : ranges).Add((start, size, parts.Length > 2 ? parts[2] : string.Empty));
-            }
-        }
-
-        Print($"gpu-host for pid {processId}", ranges, byBacking: false);
-        Print($"gpu-host for pid {processId} by backing", backingRanges, byBacking: true);
-        try { File.Delete(path); } catch (IOException) { }
     }
 
     private static void Print(string side, IReadOnlyList<(ulong Start, ulong Size, string Label)> ranges, bool byBacking)

@@ -38,8 +38,10 @@ public enum SandboxConfinement
 
 /// <summary>One path the sandboxed emulator may touch and how. A file entry covers that file alone.</summary>
 /// <param name="IsData">A data file read in place (never mapped executable), such as the live input-settings channel.</param>
+/// <param name="IsMetalCache">Metal keeps caches or pipeline archives in it and hands those on to its compiler service.</param>
 public sealed record SandboxFolder(
-    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false, bool IsData = false)
+    string Path, SandboxAccess Access, string Purpose, bool IsFile = false, bool IsGame = false, bool IsData = false,
+    bool IsMetalCache = false)
 {
     public string Describe() =>
         $"{Label(Access)} {Path} ({Purpose})";
@@ -76,6 +78,9 @@ public sealed record SandboxInputs(
     IReadOnlyList<string>? RuntimeDirectories = null)
 {
     public string? HomebrewModulePath { get; init; }
+
+    /// <summary>Folders Metal and its compiler service keep their caches in (Seatbelt only).</summary>
+    public IReadOnlyList<string> MetalCacheDirectories { get; init; } = [];
 }
 
 /// <summary>
@@ -107,6 +112,13 @@ public sealed record SandboxPlan(
         ("__GL_SHADER_DISK_CACHE_PATH", "driver shader cache"),
         ("SHARPEMU_SHADER_MSL_DUMP_DIR", "MSL dumps"),
         ("SHARPEMU_METAL_V2_FLIP_THUMB_DIR", "flip thumbnails"),
+    ];
+
+    // Variables of the test harness naming one file: the keys held right now, and the time of every frame.
+    private static readonly (string Name, SandboxAccess Access, string Purpose)[] HarnessFileVariables =
+    [
+        ("SHARPEMU_INPUT_FILE", SandboxAccess.ReadExecute, "scripted keys"),
+        ("SHARPEMU_FRAME_TIMES", SandboxAccess.ReadWrite, "frame times"),
     ];
 
     /// <summary>The folder named by <c>TMPDIR</c> (Seatbelt) or <c>TEMP</c>/<c>TMP</c> (AppContainer).</summary>
@@ -162,6 +174,11 @@ public sealed record SandboxPlan(
                     builder.Add(normalize(runtime), SandboxAccess.ReadExecute, ".NET runtime");
                 }
             }
+
+            foreach (var metalCache in inputs.MetalCacheDirectories)
+            {
+                builder.Add(normalize(metalCache), SandboxAccess.ReadWrite, "Metal compiler cache", isMetalCache: true);
+            }
         }
 
         var game = AddGame(builder, inputs, normalize, inheritedFiles, environment);
@@ -195,6 +212,14 @@ public sealed record SandboxPlan(
             }
         }
 
+        foreach (var (name, access, purpose) in seatbelt ? HarnessFileVariables : [])
+        {
+            if (inputs.GetVariable(name)?.Trim() is { Length: > 1 } file)
+            {
+                builder.Add(normalize(file), access, $"{name}: {purpose}", isFile: true, isData: true);
+            }
+        }
+
         // The pipeline cache variable names a file; its linked, binaries, analysis, translations and driver
         // siblings sit beside it.
         if (inputs.GetVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH") is { } cachePath && !string.IsNullOrWhiteSpace(cachePath))
@@ -202,7 +227,7 @@ public sealed record SandboxPlan(
             var directory = System.IO.Path.GetDirectoryName(normalize(System.Environment.ExpandEnvironmentVariables(cachePath)));
             if (!string.IsNullOrEmpty(directory))
             {
-                builder.Add(directory, SandboxAccess.ReadWrite, "SHARPEMU_VK_PIPELINE_CACHE_PATH: pipeline cache");
+                builder.Add(directory, SandboxAccess.ReadWrite, "SHARPEMU_VK_PIPELINE_CACHE_PATH: pipeline cache", isMetalCache: true);
             }
         }
 
@@ -258,84 +283,6 @@ public sealed record SandboxPlan(
         return new SandboxPlan(builder.Folders, environment, tempDirectory, warnings, inheritedFiles);
     }
 
-    /// <summary>
-    /// The plan of the GPU host (process B of the split, Seatbelt only). It renders guest-controlled command streams
-    /// and shaders, so it gets its own, smaller set: no game files and no save data, its executable and runtime, the
-    /// title's shader caches, the logs, the sandbox temp folder and the Metal compiler's cache.
-    /// </summary>
-    public static SandboxPlan BuildGpuHost(
-        SandboxInputs inputs, string? titleId, IReadOnlyList<string> metalCacheDirectories, string? executablePath = null)
-    {
-        var executableDirectory = NormalizeRealPath(inputs.ExecutableDirectory);
-        var userDirectory = System.IO.Path.Combine(NormalizeRealPath(inputs.DataRoot), "user");
-        var tempDirectory = System.IO.Path.Combine(userDirectory, "sandbox-temp");
-        var builder = new Builder();
-        builder.Add(executableDirectory, SandboxAccess.ReadExecute, "GPU host folder");
-        // The host may run through a copy of its apphost named after the game (user/launchers/<title>), whose app
-        // path points back at the folder above.
-        if (!string.IsNullOrWhiteSpace(executablePath) &&
-            System.IO.Path.GetDirectoryName(NormalizeRealPath(executablePath)) is { Length: > 0 } launcherDirectory)
-        {
-            builder.Add(launcherDirectory, SandboxAccess.ReadExecute, "GPU host launcher");
-        }
-
-        if (FindBundleRoot(executableDirectory) is { } bundle)
-        {
-            builder.Add(bundle, SandboxAccess.ReadExecute, "app bundle");
-        }
-
-        foreach (var runtime in inputs.RuntimeDirectories ?? [])
-        {
-            if (!string.IsNullOrWhiteSpace(runtime))
-            {
-                builder.Add(NormalizeRealPath(runtime), SandboxAccess.ReadExecute, ".NET runtime");
-            }
-        }
-
-        var cacheSegment = titleId is { Length: > 0 } ? SandboxTitleId.CacheSegment(titleId) : null;
-        builder.Add(
-            cacheSegment is null ? System.IO.Path.Combine(userDirectory, "pipeline_cache")
-                : System.IO.Path.Combine(userDirectory, "pipeline_cache", cacheSegment),
-            SandboxAccess.ReadWrite,
-            cacheSegment is null ? "pipeline caches" : $"pipeline cache of {titleId}");
-        builder.Add(System.IO.Path.Combine(userDirectory, "shader_seeds"), SandboxAccess.ReadWrite, "shader seeds");
-        var logsRoot = inputs.GetVariable("SHARPEMU_LOG_DIR") is { } logDirectory && !string.IsNullOrWhiteSpace(logDirectory)
-            ? NormalizeRealPath(logDirectory)
-            : System.IO.Path.Combine(userDirectory, "logs");
-        builder.Add(System.IO.Path.Combine(logsRoot, "game_logs"), SandboxAccess.Hidden, "game logs (guest process only)");
-        builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
-        builder.Add(tempDirectory, SandboxAccess.ReadWrite, "sandbox temp");
-        foreach (var metalCache in metalCacheDirectories)
-        {
-            builder.Add(NormalizeRealPath(metalCache), SandboxAccess.ReadWrite, "Metal compiler cache");
-        }
-
-        if (!string.IsNullOrWhiteSpace(inputs.LogFilePath) &&
-            System.IO.Path.GetDirectoryName(NormalizeRealPath(inputs.LogFilePath)) is { Length: > 0 } logFileDirectory)
-        {
-            builder.Add(logFileDirectory, SandboxAccess.ReadWrite, "log file");
-        }
-
-        foreach (var (name, purpose) in WritableDirectoryVariables)
-        {
-            if (name is "SHARPEMU_SHADER_ANALYSIS_CACHE_PATH" or "SHARPEMU_SHADER_MSL_DUMP_DIR" or "SHARPEMU_METAL_V2_FLIP_THUMB_DIR" &&
-                inputs.GetVariable(name)?.Trim() is { Length: > 1 } value &&
-                !value.Equals("true", StringComparison.OrdinalIgnoreCase) && !value.Equals("on", StringComparison.OrdinalIgnoreCase) &&
-                !value.Equals("off", StringComparison.OrdinalIgnoreCase) && !value.Equals("false", StringComparison.OrdinalIgnoreCase))
-            {
-                builder.Add(NormalizeRealPath(value), SandboxAccess.ReadWrite, $"{name}: {purpose}");
-            }
-        }
-
-        var environment = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            [SeatbeltTempVariable] = tempDirectory,
-        };
-        var hostWarnings = new List<string>();
-        AddInputChannel(builder, inputs, userDirectory, NormalizeRealPath, hostWarnings);
-        return new SandboxPlan(builder.Folders, environment, tempDirectory, [.. builder.Warnings, .. hostWarnings], []);
-    }
-
     public string Describe()
     {
         var text = new StringBuilder();
@@ -370,7 +317,7 @@ public sealed record SandboxPlan(
             : System.IO.Path.Combine(userDirectory, "logs");
         if (game.TitleId is not { } titleId)
         {
-            builder.Add(userDirectory, SandboxAccess.ReadWrite, "user data: saves, caches, logs, mods, temp");
+            builder.Add(userDirectory, SandboxAccess.ReadWrite, "user data: saves, caches, logs, mods, temp", isMetalCache: true);
             if (!IsUnder(userDirectory, logsRoot))
             {
                 builder.Add(logsRoot, SandboxAccess.ReadWrite, "logs");
@@ -397,7 +344,7 @@ public sealed record SandboxPlan(
 
         if (string.IsNullOrWhiteSpace(inputs.GetVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH")))
         {
-            builder.Add(User("pipeline_cache", cacheSegment), SandboxAccess.ReadWrite, $"pipeline cache of {titleId}");
+            builder.Add(User("pipeline_cache", cacheSegment), SandboxAccess.ReadWrite, $"pipeline cache of {titleId}", isMetalCache: true);
         }
 
         var gameLogs = System.IO.Path.Combine(logsRoot, "game_logs");
@@ -417,7 +364,7 @@ public sealed record SandboxPlan(
         builder.Add(User("package_cache"), SandboxAccess.ReadWrite, "package block cache");
         if (seatbelt)
         {
-            // The GPU process's static shader plan, and the overlay layouts the in-game editor saves.
+            // The static shader plan, and the overlay layouts the in-game editor saves.
             builder.Add(User("shader_seeds"), SandboxAccess.ReadWrite, "shader seeds");
             builder.Add(User("overlay"), SandboxAccess.ReadWrite, "overlay layouts");
             // Per-game settings the runtime reads (custom_configs/<title>.json, game_defaults.json).
@@ -609,7 +556,7 @@ public sealed record SandboxPlan(
     /// <summary>
     /// Grants the live input-settings channel (<see cref="InputChannelVariable"/>): read-only, never mapped executable,
     /// that one file, and only a file directly in the data root's <c>user/input-channel</c> folder, so the variable
-    /// cannot open anything else. The game and, under the GPU split, the GPU host (which reads the pad) both poll it.
+    /// cannot open anything else.
     /// </summary>
     private static void AddInputChannel(
         Builder builder, SandboxInputs inputs, string userDirectory, Func<string, string> normalize, List<string> warnings)
@@ -692,7 +639,8 @@ public sealed record SandboxPlan(
 
         public IReadOnlyList<string> Warnings => _warnings;
 
-        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false, bool isData = false)
+        public void Add(string path, SandboxAccess access, string purpose, bool isFile = false, bool isGame = false, bool isData = false,
+            bool isMetalCache = false)
         {
             foreach (var existing in _folders)
             {
@@ -701,12 +649,14 @@ public sealed record SandboxPlan(
                 {
                     if (access == SandboxAccess.ReadWrite && existing.Access == SandboxAccess.ReadExecute)
                     {
-                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(path, access, purpose, isFile, existing.IsGame || isGame);
+                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(
+                            path, access, purpose, isFile, existing.IsGame || isGame, IsMetalCache: existing.IsMetalCache || isMetalCache);
                         _warnings.Add($"{path} is both read-only and writable: it is writable");
                     }
                     else if (access > existing.Access)
                     {
-                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(path, access, purpose, isFile, existing.IsGame || isGame);
+                        _folders[_folders.IndexOf(existing)] = new SandboxFolder(
+                            path, access, purpose, isFile, existing.IsGame || isGame, IsMetalCache: existing.IsMetalCache || isMetalCache);
                     }
 
                     return;
@@ -723,6 +673,11 @@ public sealed record SandboxPlan(
                         _warnings.Add($"{path} ({purpose}) lies inside the writable folder {existing.Path}");
                     }
 
+                    if (isMetalCache && !existing.IsMetalCache)
+                    {
+                        _folders[_folders.IndexOf(existing)] = existing with { IsMetalCache = true };
+                    }
+
                     return;
                 }
             }
@@ -737,6 +692,7 @@ public sealed record SandboxPlan(
                     .ToArray())
                 {
                     _folders.Remove(inside);
+                    isMetalCache |= inside.IsMetalCache;
                     if (access == SandboxAccess.ReadWrite && inside.Access == SandboxAccess.ReadExecute)
                     {
                         _warnings.Add($"{inside.Path} ({inside.Purpose}) lies inside the writable folder {path}");
@@ -744,7 +700,7 @@ public sealed record SandboxPlan(
                 }
             }
 
-            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame, isData));
+            _folders.Add(new SandboxFolder(path, access, purpose, isFile, isGame, isData, isMetalCache));
         }
 
         // A hidden folder at or above path and below outer: outer's grant does not reach path.

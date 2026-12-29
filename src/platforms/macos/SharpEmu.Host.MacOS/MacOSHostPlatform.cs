@@ -22,5 +22,6 @@ internal sealed class MacOSHostPlatform : IHostPlatform
 
     public IHostInput Input { get; } = new WindowHostInput();
 
-    public HostTscInstructionFacts ProbeTscInstructions() => MacTscInstructionProbe.Facts;
+    // Guest code does not read the host's counter here. The emulator answers for it, so any rate can be had.
+    public HostTscInstructionFacts ProbeTscInstructions() => new(true, true, "translated guest code");
 }

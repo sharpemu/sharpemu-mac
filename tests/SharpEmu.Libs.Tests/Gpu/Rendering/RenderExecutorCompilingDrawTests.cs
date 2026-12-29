@@ -270,7 +270,7 @@ public sealed class RenderExecutorCompilingDrawTests : IDisposable
         _pipelines.PendingComputeCompletion = Task.CompletedTask;
         _pipelines.ComputePipelineAsked = ask =>
         {
-            if (ask > 1) compiles.Add(SharpEmu.HLE.GuestGpuProgress.Shared.SampleLocal().Compiles);
+            if (ask > 1) compiles.Add(SharpEmu.HLE.GuestGpuProgress.Shared.Sample().Compiles);
         };
 
         _executor.Dispatch(5, Banks(), 4, 1, 1, 0x41);

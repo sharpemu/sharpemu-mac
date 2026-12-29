@@ -6,10 +6,9 @@ using System.Collections.Concurrent;
 namespace SharpEmu.Core.Runtime;
 
 /// <summary>
-/// Finds the x64 emulator executable and its folder from a process's own base directory. The x64 process is its own
-/// emulator; the macOS GUI host is a separate arm64 process that runs from Contents/MacOS/arm64 inside the bundle (or
-/// from the osx-arm64 folder of a build tree), so everything that ships beside the emulator (the demo package, the
-/// data-root layout) is looked up from the folder this finds, not from <see cref="AppContext.BaseDirectory"/>.
+/// Finds the emulator executable and its folder from a process's own base directory. Everything that ships beside the
+/// emulator (the demo package, the data-root layout) is looked up from the folder this finds, not from
+/// <see cref="AppContext.BaseDirectory"/>.
 /// </summary>
 public static class EmulatorLocator
 {
@@ -39,10 +38,6 @@ public static class EmulatorLocator
 
         candidates.Add(Path.Combine(baseDirectory, ExecutableName));
         candidates.Add(Path.Combine(baseDirectory, "win-x64", ExecutableName));
-        candidates.Add(Path.Combine(baseDirectory, "..", ExecutableName));
-        // The native arm64 GUI host (SharpEmu.GuiHost): in a build tree the x64 emulator sits in the sibling RID
-        // folder; in the bundle it is "..", above.
-        candidates.Add(Path.Combine(baseDirectory, "..", "osx-x64", ExecutableName));
 
         return candidates.FirstOrDefault(File.Exists) is { } found ? Path.GetFullPath(found) : null;
     }

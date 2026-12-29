@@ -5,7 +5,7 @@ using System.Diagnostics;
 
 namespace SharpEmu.PerfAudit;
 
-/// <summary>Primitive costs under the host the emulator runs on (Rosetta x64 on Apple silicon): lock, Interlocked, timestamp.</summary>
+/// <summary>Primitive costs under the host the emulator runs on: lock, Interlocked, timestamp.</summary>
 internal static class MiscBenches
 {
     public static void Run()

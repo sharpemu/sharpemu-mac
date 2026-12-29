@@ -16,7 +16,6 @@ public static partial class PerfOverlay
     private static readonly object HostLock = new();
     private static OverlayHost? _host;
     private static IOverlayDataSource? _attachedSource;
-    private static IFontFactory? _attachedFonts;
 
     private static OverlayHost Host
     {
@@ -40,7 +39,7 @@ public static partial class PerfOverlay
                     : OverlayLayoutModel.InspectorPreset;
                 // SHARPEMU_OVERLAY_SIMULATE=<scenario> replaces the emulator's telemetry with the simulator.
                 var source = _attachedSource ?? SimulatedOverlayDataSource.FromEnvironment() ?? OverlayTelemetry.DataSource;
-                _host = new OverlayHost(source, _attachedFonts, static () => DisplayState.DrawOnScreen,
+                _host = new OverlayHost(source, null, static () => DisplayState.DrawOnScreen,
                     new OverlayLayoutStore(SharpEmuPaths.UserPath("overlay")), preset, LaunchPreset());
                 return _host;
             }
@@ -48,8 +47,7 @@ public static partial class PerfOverlay
     }
 
     /// <summary>
-    /// The preset a launch asked for (<c>--overlay-preset</c>, carried in <see cref="PresetEnvironment"/>
-    /// so the split GPU host sees it too), or the minimal one for the legacy minimal mode; null keeps
+    /// The preset a launch asked for (<c>--overlay-preset</c>, carried in <see cref="PresetEnvironment"/>), or the minimal one for the legacy minimal mode; null keeps
     /// the saved layout.
     /// </summary>
     private static string? LaunchPreset()
@@ -74,17 +72,6 @@ public static partial class PerfOverlay
         {
             _attachedSource = source;
             _host?.AttachDataSource(source);
-        }
-    }
-
-    /// <summary>Sets the font factory used to rasterize overlay text; without one, the guest font services are tried and a built-in bitmap font is the last resort.</summary>
-    public static void SetFontFactory(IFontFactory factory)
-    {
-        ArgumentNullException.ThrowIfNull(factory);
-        lock (HostLock)
-        {
-            _attachedFonts = factory;
-            _host?.SetFontFactory(factory);
         }
     }
 

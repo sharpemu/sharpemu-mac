@@ -11,13 +11,13 @@ Start with the log. Run the game with `--log-file` (see
 
 ## SharpEmu does not start
 
-**`Unsupported process architecture ...` (exit code 5).** The process is not
-x86-64. On Apple Silicon use the `osx-x64` build and install Rosetta 2:
+**`SharpEmu needs macOS 26.5 or later` (exit code 5).** Update macOS. Finder shows a
+message of its own for the app bundle.
 
-```sh
-softwareupdate --install-rosetta
-arch -x86_64 /usr/bin/true    # prints nothing when Rosetta works
-```
+**`SHARPEMU_GPU_PROCESS=1 is not supported any more` (exit code 5).** SharpEmu used to
+render in a second process, and this switched it on. Remove the variable from the
+environment or from the custom variables in the settings. The old **GPU process** switch
+in saved settings is ignored.
 
 **macOS refuses to open the app.** Release bundles are ad-hoc signed and not
 notarized unless the publisher supplied a Developer ID and notarization
@@ -64,11 +64,6 @@ everything for a title in one go, run it once with `--precompile-only`.
 Exit code 4 means that the run failed, not that the game was closed. These are the
 usual causes; the log names the one that applies.
 
-**The GPU process ended.** The log says
-`[GPU-SPLIT][ERROR] The GPU process exited unexpectedly. The guest is stopped.` and
-`The game was stopped by an emulator failure`. The reason is in the GPU process's own
-log, `<log>.gpuhost.log` with `--log-file`.
-
 **The game stopped itself.** The log says `The game stopped itself with an error:` and names the
 call (`abort()`, `sceKernelDebugRaiseException(...)`) and the thread. The game found something it
 could not go on with. The cause is usually above that line: look for a `failed with 0x...` line of a
@@ -94,8 +89,7 @@ lines say what hangs:
   sleep, timed wait or audio push returns, so quiet guest threads are expected.
 - `Stall GPU side`: when the GPU side last finished anything.
 - `[METAL-V2][STALL-REPORT]`: the command stream, the item the GPU worker runs,
-  the compiles, and what each queue waits for. With the GPU process, that process
-  writes them; if it does not answer within seconds, the log says so.
+  the compiles, and what each queue waits for.
   `in_flight[0]` is the oldest command buffer the GPU has not finished.
   `status=[committed]` with `kernel_started=no` means macOS has not started it,
   `gpu_started=yes` that it runs, and `cpu_barriers=[passed of]` how far it got.
@@ -111,7 +105,10 @@ watchdog off.
 ## Memory use and paging
 
 Titles use a lot of memory. To see where it goes, set `SHARPEMU_LOG_MEMORY=1`:
-the log then carries periodic `[MEM]` lines. The detiled image cache is sized
+the log then carries periodic `[MEM]` lines. On the `dotnet` line of each process,
+`decompressions=` counts the pages macOS had to decompress for it; many of them
+mean that memory is short. The `reach` line says how much of the guest memory kept
+resident is unmapped or empty. The detiled image cache is sized
 from the memory the host has free and shrinks under memory pressure. To bound it,
 set `SHARPEMU_METAL_V2_IMAGE_BUDGET_MB` (at least 256). Close other large apps
 before long sessions.

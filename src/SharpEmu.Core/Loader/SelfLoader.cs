@@ -12,6 +12,7 @@ using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Memory;
 using SharpEmu.Core.Patches;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.Core.Loader;
@@ -28,7 +29,7 @@ public sealed class SelfLoader : ISelfLoader
     private const ushort ElfTypePs5Executable = 0xFE10;
     private const ushort ElfTypePs5Module = 0xFE18;
     private const ulong SelfSegmentFlag = 0x800;
-    private const int PageSize = 0x1000;
+    private const int PageSize = (int)HostPage.Bytes;
     private const ulong ImportStubBaseAddress = 0x0000_7000_0000_0000UL;
     private const ulong ImportStubAddressStride = 0x0000_0000_0100_0000UL;
     private const ulong ImportStubSlotSize = 0x10;
@@ -108,10 +109,8 @@ public sealed class SelfLoader : ISelfLoader
     private const uint RelocationTypeSize32 = 32;
     private const uint RelocationTypeSize64 = 33;
     private const uint RelocationTypeRelative64 = 38;
-    private const ulong Ps5MainImageBase = 0x0000000800000000UL;
     private const ulong Ps4MainImageBase = 0x0000000000400000UL;
-    private const ulong Ps5ModuleSearchStart = 0x0000000804000000UL;
-    private const ulong Ps5ModuleSearchEnd = 0x0000000900000000UL;
+    private const ulong Ps5ModuleSearchOffset = 0x0000000004000000UL;
     private const ulong Ps4ModuleSearchStart = 0x0000000002000000UL;
     private const ulong Ps4ModuleSearchEnd = 0x0000000040000000UL;
     private const ulong ModulePlacementStep = 0x00200000UL;
@@ -250,12 +249,9 @@ public sealed class SelfLoader : ISelfLoader
 
         if (virtualMemory is PhysicalVirtualMemory physicalVm)
         {
-            // In the two-process split's layout the pages no executable segment touches are views of
-            // the shared backing, so the GPU process sees .rodata (shader binaries), .data and .bss.
-            var executableSpans = CollectExecutableSpans(programHeaders);
             if (clearVirtualMemory)
             {
-                if (!physicalVm.TryAllocateModuleImage(imageBase, totalImageSize, executableSpans, out var allocatedBase))
+                if (!physicalVm.TryAllocateAtExact(imageBase, totalImageSize, executable: true, out var allocatedBase))
                 {
                     // Exact allocation failed — the host may have already claimed
                     // part of this range (ASLR, Rosetta 2, or another process).
@@ -297,8 +293,7 @@ public sealed class SelfLoader : ISelfLoader
                 // and the diagnostic below should report the base that was
                 // actually requested, not 0.
                 var preferredImageBase = imageBase;
-                if (!TryAllocateAdditionalImageAtExact(physicalVm, preferredImageBase, totalImageSize, isNextGen, out var exactImageBase,
-                        executableSpans))
+                if (!TryAllocateAdditionalImageAtExact(physicalVm, preferredImageBase, totalImageSize, isNextGen, out var exactImageBase))
                 {
                     var allocatedBase = physicalVm.AllocateAt(preferredImageBase, totalImageSize, executable: true);
                     if (allocatedBase != preferredImageBase)
@@ -407,7 +402,7 @@ public sealed class SelfLoader : ISelfLoader
         if (virtualMemory is PhysicalVirtualMemory patchableMemory)
         {
             // Reserved first: see GuestRedZonePatcher.ReserveSpinNapArena.
-            var spinNapArena = SpinNapRuntime.IsEnabled
+            var spinNapArena = PatchesSpinLoops
                 ? GuestRedZonePatcher.ReserveSpinNapArena(patchableMemory, imageBase, totalImageSize)
                 : null;
             // Built once from the code before the red-zone pass rewrites it, and shared: both passes see the same
@@ -724,6 +719,9 @@ public sealed class SelfLoader : ISelfLoader
         }
     }
 
+    /// <summary>Translated code finds the loops itself (<see cref="SpinNapRuntime.NapTranslated"/>).</summary>
+    private static bool PatchesSpinLoops => SpinNapRuntime.IsEnabled && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+
     /// <summary>The executable's function boundaries for the red-zone and spin-nap passes, when the spin-nap pass
     /// will run on this host (see <see cref="GuestRedZonePatcher.FunctionMap"/>).</summary>
     private static GuestRedZonePatcher.FunctionMap? BuildFunctionMap(
@@ -731,7 +729,7 @@ public sealed class SelfLoader : ISelfLoader
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase)
     {
-        if (!SpinNapRuntime.IsEnabled || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+        if (!PatchesSpinLoops)
         {
             return null;
         }
@@ -765,7 +763,7 @@ public sealed class SelfLoader : ISelfLoader
         GuestRedZonePatcher.SpinNapArena? reservedArena,
         GuestRedZonePatcher.FunctionMap? functionMap)
     {
-        if (!SpinNapRuntime.IsEnabled)
+        if (!PatchesSpinLoops)
         {
             return;
         }
@@ -2496,12 +2494,12 @@ public sealed class SelfLoader : ISelfLoader
     {
         if (clearVirtualMemory)
         {
-            return isNextGen ? Ps5MainImageBase : Ps4MainImageBase;
+            return isNextGen ? GuestMemoryLayout.ImageBase : Ps4MainImageBase;
         }
 
         var (searchStart, searchEnd) = GetModuleSearchRange(isNextGen);
         var alignedSize = AlignUp(Math.Max(totalImageSize, (ulong)PageSize), (ulong)PageSize);
-        var imageAlignment = ImageAlignment(virtualMemory);
+        const ulong imageAlignment = (ulong)PageSize;
         var candidate = searchStart;
         foreach (var region in virtualMemory.SnapshotRegions())
         {
@@ -2536,34 +2534,12 @@ public sealed class SelfLoader : ISelfLoader
         return AlignUp(candidate, imageAlignment);
     }
 
-    // A split layout maps a module's data pages as views of the backing, a guest page (16 KiB) at
-    // a time: a module on a guest page boundary keeps its segment boundaries on page boundaries.
-    private static ulong ImageAlignment(IVirtualMemory virtualMemory) =>
-        virtualMemory is PhysicalVirtualMemory { SplitsModuleImages: true } ? GuestMemoryLayout.GuestPage : (ulong)PageSize;
-
-    // The image-relative spans of the executable PT_LOAD segments.
-    private static IReadOnlyList<(ulong Offset, ulong Size)> CollectExecutableSpans(IReadOnlyList<ProgramHeader> programHeaders)
-    {
-        var spans = new List<(ulong Offset, ulong Size)>();
-        foreach (var header in programHeaders)
-        {
-            if (header.HeaderType == ProgramHeaderType.Load && header.MemorySize != 0 &&
-                (header.Flags & ProgramHeaderFlags.Execute) != 0)
-            {
-                spans.Add((header.VirtualAddress, header.MemorySize));
-            }
-        }
-
-        return spans;
-    }
-
     internal static bool TryAllocateAdditionalImageAtExact(
         PhysicalVirtualMemory physicalVm,
         ulong preferredBase,
         ulong totalImageSize,
         bool isNextGen,
-        out ulong allocatedBase,
-        IReadOnlyList<(ulong Offset, ulong Size)>? executableSpans = null)
+        out ulong allocatedBase)
     {
         var (searchStart, searchEnd) = GetModuleSearchRange(isNextGen);
         var alignedSize = AlignUp(Math.Max(totalImageSize, (ulong)PageSize), (ulong)PageSize);
@@ -2577,28 +2553,25 @@ public sealed class SelfLoader : ISelfLoader
         // gigabyte (Wukong's Wwise plugins found room 448 MB on in a good run). Giving up
         // after a fixed number of steps let the host place the module anywhere, below the
         // range the return-address checks treat as code.
-        return TryAllocateModuleBetween(physicalVm, preferredBase, searchEnd, searchEnd, alignedSize, executableSpans, out allocatedBase) ||
-            TryAllocateModuleBetween(physicalVm, searchStart, preferredBase, searchEnd, alignedSize, executableSpans, out allocatedBase);
+        return TryAllocateModuleBetween(physicalVm, preferredBase, searchEnd, searchEnd, alignedSize, out allocatedBase) ||
+            TryAllocateModuleBetween(physicalVm, searchStart, preferredBase, searchEnd, alignedSize, out allocatedBase);
     }
 
     // Tries every ModulePlacementStep from start for a module that begins before end and
-    // ends by searchEnd. Without its executable spans the module is one private allocation.
+    // ends by searchEnd.
     private static bool TryAllocateModuleBetween(
         PhysicalVirtualMemory physicalVm,
         ulong start,
         ulong end,
         ulong searchEnd,
         ulong alignedSize,
-        IReadOnlyList<(ulong Offset, ulong Size)>? executableSpans,
         out ulong allocatedBase)
     {
-        for (var candidate = AlignUp(start, ImageAlignment(physicalVm));
+        for (var candidate = AlignUp(start, (ulong)PageSize);
             candidate < end && candidate + alignedSize <= searchEnd;
             candidate += ModulePlacementStep)
         {
-            if (executableSpans is null
-                    ? physicalVm.TryAllocateAtExact(candidate, alignedSize, executable: true, out allocatedBase)
-                    : physicalVm.TryAllocateModuleImage(candidate, alignedSize, executableSpans, out allocatedBase))
+            if (physicalVm.TryAllocateAtExact(candidate, alignedSize, executable: true, out allocatedBase))
             {
                 return true;
             }
@@ -2620,7 +2593,7 @@ public sealed class SelfLoader : ISelfLoader
         }
 
         return isNextGen
-            ? (Ps5ModuleSearchStart, Ps5ModuleSearchEnd)
+            ? (GuestMemoryLayout.ImageBase + Ps5ModuleSearchOffset, GuestMemoryLayout.ImageBase + GuestMemoryLayout.ImageAreaBytes)
             : (Ps4ModuleSearchStart, Ps4ModuleSearchEnd);
     }
 

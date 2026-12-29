@@ -335,6 +335,7 @@ internal sealed partial class MaterializationProgram
     private readonly bool[] _constantValid;
     private readonly Level[] _levels;
     private readonly int[][] _sourceWords;
+    private readonly int[] _sourceOffsets;
     private readonly int[] _tableWords;
     private readonly uint[] _tableOffsets;
     private readonly int[] _rangeLow;
@@ -440,6 +441,12 @@ internal sealed partial class MaterializationProgram
         }
 
         _sourceWords = sourceWords;
+        _sourceOffsets = new int[sourceWords.Length + 1];
+        for (var index = 0; index < sourceWords.Length; index++)
+        {
+            _sourceOffsets[index + 1] = _sourceOffsets[index] + sourceWords[index].Length;
+        }
+
         _tableWords = tableWords;
         _tableOffsets = tableOffsets;
         _rangeLow = rangeLow;
@@ -826,7 +833,8 @@ internal sealed partial class MaterializationProgram
     internal sealed class Output
     {
         public uint[] Words = new uint[256];
-        public int[] Offsets = new int[33];
+        // Where each source's words start: the program's own table (_sourceOffsets), only read here.
+        public int[] Offsets = [];
         public uint[] Table = new uint[64];
         public int TableLength;
         public DeviceAddressRange[] Ranges = new DeviceAddressRange[8];
@@ -906,11 +914,9 @@ internal sealed partial class MaterializationProgram
         public required ulong[] Addresses;
         public required int[] Lengths;
         public required byte[] Bytes;
-        // Addresses whose read found no memory; one read through a null base carries NullBaseUnreadable (the addresses are
-        // 48-bit), so the read again is marked as one (GuestReadContext.NullBase).
+        // Addresses whose read found no memory.
         public required ulong[] Unreadable;
 
-        internal const ulong NullBaseUnreadable = 1UL << 63;
         // The sources the plan's branches left active (empty without branches).
         public required bool[] ActiveSources;
 
@@ -1149,27 +1155,17 @@ internal sealed partial class MaterializationProgram
     {
         var values = scratch.Values;
         var valid = scratch.Valid;
-        var total = 0;
-        foreach (var registers in _sourceWords)
-        {
-            total += registers.Length;
-        }
-
+        output.Offsets = _sourceOffsets;
+        var total = _sourceOffsets[^1];
         if (output.Words.Length < total)
         {
             output.Words = new uint[Math.Max(total, output.Words.Length * 2)];
-        }
-
-        if (output.Offsets.Length < _sourceWords.Length + 1)
-        {
-            output.Offsets = new int[_sourceWords.Length + 1];
         }
 
         var cursor = 0;
         for (var source = 0; source < _sourceWords.Length; source++)
         {
             var registers = _sourceWords[source];
-            output.Offsets[source] = cursor;
             var inactive = activeSources.Length != 0 && !activeSources[plan.MaterializationSources[source]];
             for (var word = 0; word < registers.Length; word++)
             {
@@ -1189,7 +1185,6 @@ internal sealed partial class MaterializationProgram
             }
         }
 
-        output.Offsets[_sourceWords.Length] = cursor;
         var tableLength = checked(_tableWords.Length + additionalTableWords);
         if (output.Table.Length < tableLength)
         {
@@ -1717,7 +1712,7 @@ internal sealed partial class MaterializationProgram
     {
         var values = scratch.Values;
         var valid = scratch.Valid;
-        if (inputs.ReadMemory is not null && RuntimeValueEvaluator.ReadThroughBase(inputs.ReadMemory, address, baseAddress, out var word))
+        if (inputs.ReadMemory is not null && inputs.ReadMemory(address, out var word))
         {
             values[target] = word;
             valid[target] = true;
@@ -1733,7 +1728,7 @@ internal sealed partial class MaterializationProgram
         valid[target] = (baseAddress & ~3ul) == 0 || (absolute && inputs.ReadMemory is not null && !inputs.ReadsClean);
         if (scratch.Recording)
         {
-            scratch.Unreadable.Add((baseAddress & ~3ul) == 0 ? address | ReadProof.NullBaseUnreadable : address);
+            scratch.Unreadable.Add(address);
         }
     }
 }

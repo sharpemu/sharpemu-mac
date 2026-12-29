@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Memory.GpuMemory;
 
 internal sealed class RecordingAddressSpace : IGuestAddressSpace
 {
-    public ulong ProtectionPageSize { get; init; } = 4096;
+    public ulong ProtectionPageSize { get; init; } = TrackerLayout.PageBytes;
 
     public List<(ulong Address, ulong Size, GuestPageProtection Protection)> Protects { get; } = new();
 

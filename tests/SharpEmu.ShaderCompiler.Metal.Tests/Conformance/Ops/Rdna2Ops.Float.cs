@@ -756,7 +756,7 @@ internal static class FloatModel
     ];
 
     /// <summary>Float to 32-bit integer: out-of-range values (and infinities) saturate, NaN gives 0
-    /// (ISA 12.8 V_CVT_I32_F32 etc.; FLR rounds down, RPI is floor(S0 + 0.5) with the f32 sum rounded).</summary>
+    /// (ISA 12.8 V_CVT_I32_F32 etc.; FLR rounds down, RPI is floor(S0 + 0.5) of the exact sum, as upstream 2fb71fa90 has it: the ISA does not say how the sum is rounded).</summary>
     public static LaneFunction ToInteger(FloatFormat f, bool signed, ToIntegerRounding rounding) => (in LaneInputs lane) =>
     {
         var a = In(lane, lane.S0, f);
@@ -779,9 +779,10 @@ internal static class FloatModel
                 ToIntegerRounding.Truncate => SoftFloat.TruncateToInteger(a, f),
                 // BigInteger >> rounds toward negative infinity.
                 ToIntegerRounding.Floor => exponent >= 0 ? signedMantissa << exponent : signedMantissa >> -exponent,
-                // D.i = (int)floor(S0.f + 0.5): the sum is an f32 addition, rounded to nearest even.
-                _ => SoftFloat.TruncateToInteger(
-                    SoftFloat.RoundToIntegral(SoftFloat.Add(a, SoftFloat.F32(0.5f), f, keepDenormal: false), f, 2), f),
+                // D.i = (int)floor(S0.f + 0.5)
+                _ => exponent >= 0
+                    ? signedMantissa << exponent
+                    : (signedMantissa + (BigInteger.One << (-exponent - 1))) >> -exponent,
             };
         }
 

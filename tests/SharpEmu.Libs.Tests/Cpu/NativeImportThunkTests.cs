@@ -3,7 +3,6 @@
 
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.HLE;
-using System.Runtime.InteropServices;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Cpu;
@@ -163,21 +162,18 @@ public sealed unsafe class NativeImportThunkTests
     // Executes the emitted machine code. A thunk that returned the incoming RAX
     // (the SysV variadic vector count the guest passes in) instead of zeroing it
     // would pass a byte comparison and fail here.
-    [Fact]
+    [GuestExecutionFact]
     public void ConstantZeroThunkReturnsZeroWhenExecuted()
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-        {
-            return;
-        }
-
         const ulong raxSentinel = 0x1122334455667788UL;
         var code = DirectExecutionBackend.EmitGuestFastPathStub(
             DirectExecutionBackend.GuestFastPathStub.ConstantZero,
             blockTlsIndex: 0,
             fallbackTrampoline: 0);
 
-        var page = (byte*)NativeMemory.AlignedAlloc(4096, 4096);
+        using var caller = new EmittedCodeCaller();
+        var page = (byte*)HostMemory.Alloc(null, 4096, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+        Assert.True(page != null);
         try
         {
             var offset = 0;
@@ -197,21 +193,13 @@ public sealed unsafe class NativeImportThunkTests
             }
 
             Assert.True(offset < 4096);
-            Assert.Equal(0, MProtect((nint)page, 4096, ProtReadExec));
-            var entry = (delegate* unmanaged<ulong>)page;
+            Assert.True(HostMemory.Protect(page, 4096, HostMemory.PAGE_EXECUTE_READ, out _));
 
-            Assert.Equal(0UL, entry());
+            Assert.Equal(0UL, caller.Call((nint)page));
         }
         finally
         {
-            _ = MProtect((nint)page, 4096, ProtReadWrite);
-            NativeMemory.AlignedFree(page);
+            HostMemory.Free(page, 0, HostMemory.MEM_RELEASE);
         }
     }
-
-    private const int ProtReadWrite = 0x1 | 0x2;
-    private const int ProtReadExec = 0x1 | 0x4;
-
-    [DllImport("libc", EntryPoint = "mprotect", SetLastError = true)]
-    private static extern int MProtect(nint address, nuint length, int protection);
 }

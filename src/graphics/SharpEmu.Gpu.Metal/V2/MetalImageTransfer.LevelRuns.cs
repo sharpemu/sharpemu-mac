@@ -10,7 +10,6 @@ internal readonly record struct MetalLevelRun(uint Level, uint Layer, ulong Star
 
 internal sealed partial class MetalImageTransfer
 {
-    private static readonly nint SelFillLevels = MetalNative.Selector("fillBuffer:range:value:");
 
     public bool TryGetTiledLevelRuns(in ImageDescription description, List<MetalLevelRun> runs)
     {
@@ -35,7 +34,7 @@ internal sealed partial class MetalImageTransfer
         IMetalSubmissionContext context, in ImageDescription description, SubresourceRange range, nint texture,
         ulong guestBase, ulong pieceSize, uint textureFirstLevel)
     {
-        if (_disposed || context.CommandBuffer == 0 || texture == 0)
+        if (_disposed || context.CommandBuffer.IsNull || texture == 0)
         {
             return false;
         }
@@ -47,8 +46,7 @@ internal sealed partial class MetalImageTransfer
         }
 
         var blit = _tiler.BeginBlit(context);
-        MetalNative.SendFillBuffer(
-            blit, SelFillLevels, zeros.Buffer, new NsRange { Location = (nuint)zeros.Offset, Length = (nuint)pieceSize }, 0);
+        blit.FillBuffer(zeros.Buffer, new NsRange { Location = (nuint)zeros.Offset, Length = (nuint)pieceSize }, 0);
         MetalTiler.EndEncoding(context, blit);
         return EncodeGuestToTexture(
             context, in description, range, zeros, default, texture, guestBase, pieceSize, textureFirstLevel);

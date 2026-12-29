@@ -22,7 +22,7 @@ public sealed class KernelBlockDeadlineTimerTests
     private const ulong Base = 0x6_5100_0000; // KernelWaitParityTests.CreateQueue writes its handle there.
     private const BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(false)]
     [InlineData(true)]
     public void DeadlineTimerTimesOutInGuestTime(bool hold)

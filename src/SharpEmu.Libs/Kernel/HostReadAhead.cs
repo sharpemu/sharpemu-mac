@@ -43,6 +43,12 @@ internal static partial class HostReadAhead
     [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
     private static partial int Fcntl(int descriptor, int command, ref RaAdvisory advisory);
 
+    // fcntl is variadic. On arm64 Apple passes variadic arguments on the stack, which the ninth integer argument is
+    // the first to use; on x86-64 they go where a fixed third argument does.
+    [LibraryImport("libc", EntryPoint = "fcntl", SetLastError = true)]
+    private static partial int FcntlArm64(
+        int descriptor, int command, nint x2, nint x3, nint x4, nint x5, nint x6, nint x7, ref RaAdvisory advisory);
+
     // F_RDADVISE is advisory, and a refusal can be about one call (an offset
     // the filesystem will not prefetch) rather than about support. Giving up on
     // the first failure would silently drop read-ahead for the whole process,
@@ -50,6 +56,9 @@ internal static partial class HostReadAhead
     private const int FailuresBeforeGivingUp = 32;
     private static int _consecutiveFailures;
     private static int _unavailable;
+
+    /// <summary>How many hints in a row the kernel has refused.</summary>
+    internal static int ConsecutiveFailures => Volatile.Read(ref _consecutiveFailures);
 
     internal static bool Enabled { get; } =
         OperatingSystem.IsMacOS() &&
@@ -78,7 +87,11 @@ internal static partial class HostReadAhead
             // DangerousGetHandle is correct here: the call does not outlive this
             // frame, and the caller's CachedHostFile owns the handle for the
             // lifetime of its entry in the open-file cache.
-            if (Fcntl((int)handle.DangerousGetHandle(), FRdAdvise, ref advisory) == 0)
+            var descriptor = (int)handle.DangerousGetHandle();
+            var result = RuntimeInformation.ProcessArchitecture == Architecture.Arm64
+                ? FcntlArm64(descriptor, FRdAdvise, 0, 0, 0, 0, 0, 0, ref advisory)
+                : Fcntl(descriptor, FRdAdvise, ref advisory);
+            if (result == 0)
             {
                 Volatile.Write(ref _consecutiveFailures, 0);
             }

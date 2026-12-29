@@ -13,8 +13,6 @@ namespace SharpEmu.Gpu.Metal.Tests;
 // read-out; nothing is asserted beyond the transfer completing.
 public sealed partial class MetalImageTransferTests
 {
-    private static readonly nint SelGpuStartTime = MetalNative.Selector("GPUStartTime");
-    private static readonly nint SelGpuEndTime = MetalNative.Selector("GPUEndTime");
 
     private static ImageDescription TimingCase(uint which) => which switch
     {
@@ -58,10 +56,10 @@ public sealed partial class MetalImageTransferTests
             harness.Transfer.EncodeGuestToTexture(harness, description, range,
                 new MetalGuestRange(guest, 0, size, 0), default, texture, 0, size);
             encodersUp = harness.EncodersStarted - before;
-            MetalNative.SendVoid(buffer, MetalNative.Selector("retain"));
+            buffer.Retain();
             harness.Submit();
-            bestUp = Math.Min(bestUp, MetalNative.SendDouble(buffer, SelGpuEndTime) - MetalNative.SendDouble(buffer, SelGpuStartTime));
-            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+            bestUp = Math.Min(bestUp, buffer.GpuEndTime() - buffer.GpuStartTime());
+            buffer.Release();
 
             harness.Begin();
             buffer = harness.CommandBuffer;
@@ -69,10 +67,10 @@ public sealed partial class MetalImageTransferTests
             harness.Transfer.EncodeTextureToGuest(harness, description, range, texture,
                 new MetalGuestRange(guest, 0, size, 0), default, 0, size);
             encodersDown = harness.EncodersStarted - before;
-            MetalNative.SendVoid(buffer, MetalNative.Selector("retain"));
+            buffer.Retain();
             harness.Submit();
-            bestDown = Math.Min(bestDown, MetalNative.SendDouble(buffer, SelGpuEndTime) - MetalNative.SendDouble(buffer, SelGpuStartTime));
-            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+            bestDown = Math.Min(bestDown, buffer.GpuEndTime() - buffer.GpuStartTime());
+            buffer.Release();
         }
 
         output.WriteLine(
@@ -177,10 +175,10 @@ public sealed partial class MetalImageTransferTests
             harness.Begin();
             var buffer = harness.CommandBuffer;
             Assert.True(harness.Transfer.TryEncodeFusedAlias(harness, source, from, target, fused, out var refusal), refusal);
-            MetalNative.SendVoid(buffer, MetalNative.Selector("retain"));
+            buffer.Retain();
             harness.Submit();
-            bestFused = Math.Min(bestFused, MetalNative.SendDouble(buffer, SelGpuEndTime) - MetalNative.SendDouble(buffer, SelGpuStartTime));
-            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+            bestFused = Math.Min(bestFused, buffer.GpuEndTime() - buffer.GpuStartTime());
+            buffer.Release();
 
             harness.Begin();
             buffer = harness.CommandBuffer;
@@ -188,10 +186,10 @@ public sealed partial class MetalImageTransferTests
                 new MetalGuestRange(published, 0, size, 0), default, 0, size));
             Assert.True(harness.Transfer.EncodeGuestToTexture(harness, target, SubresourceRange.First,
                 new MetalGuestRange(published, 0, size, 0), default, roundTrip, 0, size));
-            MetalNative.SendVoid(buffer, MetalNative.Selector("retain"));
+            buffer.Retain();
             harness.Submit();
-            bestRoundTrip = Math.Min(bestRoundTrip, MetalNative.SendDouble(buffer, SelGpuEndTime) - MetalNative.SendDouble(buffer, SelGpuStartTime));
-            MetalNative.SendVoid(buffer, MetalNative.Selector("release"));
+            bestRoundTrip = Math.Min(bestRoundTrip, buffer.GpuEndTime() - buffer.GpuStartTime());
+            buffer.Release();
         }
 
         Assert.Equal(ReadTexels(harness, target, roundTrip), ReadTexels(harness, target, fused));

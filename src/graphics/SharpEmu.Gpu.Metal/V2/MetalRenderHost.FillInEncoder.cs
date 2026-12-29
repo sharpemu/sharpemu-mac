@@ -39,7 +39,7 @@ internal sealed partial class MetalRenderHost
     {
         if (!FillsShareCompute || !FillPiecesAreWords() || DeferredLabelCopiesTouch(address, size) ||
             (_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size)) ||
-            ComputeEncoderForTransfer() is not (var encoder and not 0))
+            ComputeEncoderForTransfer() is not { IsNull: false } encoder)
         {
             return false;
         }
@@ -81,18 +81,18 @@ internal sealed partial class MetalRenderHost
 
     // The open compute encoder, or with SHARPEMU_METAL_V2_COPY_IN_ENCODER=1 one opened for a transfer when no encoder is
     // open at all (as a blit encoder would be; the clears still waiting keep waiting, as for a blit). 0 otherwise.
-    private nint ComputeEncoderForTransfer()
+    private MetalEncoder ComputeEncoderForTransfer()
     {
-        if (_computeEncoder != 0)
+        if (!_computeEncoder.IsNull)
         {
             return _computeEncoder;
         }
 
-        return CopiesShareCompute && _renderEncoder == 0 ? EnsureComputeEncoder(materializeClears: false) : 0;
+        return CopiesShareCompute && _renderEncoder.IsNull ? EnsureComputeEncoder(materializeClears: false) : default;
     }
 
     // A fill of size bytes (a multiple of four) at buffer + offset, between memory barriers in the compute encoder.
-    private void EncodeFillWords(nint encoder, nint buffer, ulong offset, ulong size, uint value)
+    private void EncodeFillWords(MetalEncoder encoder, nint buffer, ulong offset, ulong size, uint value)
     {
         BeginWordTransfer(encoder, FillWordsPipeline());
         EncodeFillRun(encoder, buffer, offset, size, value);
@@ -100,29 +100,29 @@ internal sealed partial class MetalRenderHost
     }
 
     // Word dispatches between memory barriers in the compute encoder, not ordered against each other.
-    private void BeginWordTransfer(nint encoder, nint pipeline)
+    private void BeginWordTransfer(MetalEncoder encoder, nint pipeline)
     {
         NoteRecordedWork();
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
-        MetalNative.SendVoid(encoder, SelOcclusionPipeline, pipeline);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.SetComputePipelineState(pipeline);
     }
 
-    private void EndWordTransfer(nint encoder)
+    private void EndWordTransfer(MetalEncoder encoder)
     {
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         // The next guest dispatch binds its own pipeline again; its buffers are bound per dispatch.
         _boundComputePipeline = 0;
     }
 
-    private unsafe void EncodeFillRun(nint encoder, nint buffer, ulong offset, ulong size, uint value)
+    private unsafe void EncodeFillRun(MetalEncoder encoder, nint buffer, ulong offset, ulong size, uint value)
     {
         var words = size / sizeof(uint);
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, buffer, (nuint)offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, buffer, (nuint)offset, 0);
         var fill = stackalloc uint[2];
         fill[0] = value;
         fill[1] = (uint)words;
-        MetalNative.SendSetBytes(encoder, SelOcclusionBytes, (nint)fill, 2 * sizeof(uint), 1);
-        MetalNative.SendDispatch(encoder, SelOcclusionDispatch,
+        encoder.SetBytes(MetalStage.Compute, (nint)fill, 2 * sizeof(uint), 1);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (nuint)((words + FillThreads - 1) / FillThreads), Height = 1, Depth = 1 },
             new MtlSize { Width = FillThreads, Height = 1, Depth = 1 });
     }
@@ -154,7 +154,7 @@ internal sealed partial class MetalRenderHost
         !(destination == source && destinationOffset < sourceOffset + size && sourceOffset < destinationOffset + size);
 
     // One copy between memory barriers in the compute encoder.
-    private void EncodeCopyWords(nint encoder, nint source, ulong sourceOffset, nint destination, ulong destinationOffset, ulong size)
+    private void EncodeCopyWords(MetalEncoder encoder, nint source, ulong sourceOffset, nint destination, ulong destinationOffset, ulong size)
     {
         BeginWordTransfer(encoder, CopyWordsPipeline());
         EncodeCopyRun(encoder, source, sourceOffset, destination, destinationOffset, size);
@@ -162,13 +162,13 @@ internal sealed partial class MetalRenderHost
         _copiesInEncoder++;
     }
 
-    private unsafe void EncodeCopyRun(nint encoder, nint source, ulong sourceOffset, nint destination, ulong destinationOffset, ulong size)
+    private unsafe void EncodeCopyRun(MetalEncoder encoder, nint source, ulong sourceOffset, nint destination, ulong destinationOffset, ulong size)
     {
         var count = (uint)(size / sizeof(uint));
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, source, (nuint)sourceOffset, 0);
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, destination, (nuint)destinationOffset, 1);
-        MetalNative.SendSetBytes(encoder, SelOcclusionBytes, (nint)(&count), sizeof(uint), 2);
-        MetalNative.SendDispatch(encoder, SelOcclusionDispatch,
+        encoder.SetBuffer(MetalStage.Compute, source, (nuint)sourceOffset, 0);
+        encoder.SetBuffer(MetalStage.Compute, destination, (nuint)destinationOffset, 1);
+        encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 2);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (nuint)((count + FillThreads - 1) / FillThreads), Height = 1, Depth = 1 },
             new MtlSize { Width = FillThreads, Height = 1, Depth = 1 });
         if (PassProfileEnabled)

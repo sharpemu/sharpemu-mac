@@ -76,15 +76,6 @@ public sealed class HostBackingObject : IDisposable
     public ulong ChunkBytes { get; init; }
 
     /// <summary>
-    /// Whether a guest view of this backing can be made executable (a guest maps or protects
-    /// backed memory with execute). False where the host maps the backing with a maximum
-    /// protection without execute (macOS POSIX shm; macOS chunked objects in a process that
-    /// refuses writable-and-executable pages); a request for execute is then refused, not faked.
-    /// </summary>
-    /// <remarks>Host-package contract; written by the owning backend.</remarks>
-    public bool ViewsCanExecute { get; init; } = true;
-
-    /// <summary>
     /// True when the backend reserved the backing and commits its pages on demand (Windows
     /// demand-committed sections), so a view must commit a range before the guest touches it.
     /// </summary>
@@ -127,14 +118,6 @@ public sealed class HostBackingObject : IDisposable
     /// </summary>
     /// <remarks>Host-package contract; written by the owning backend.</remarks>
     public Func<HostBackingObject, IHostBackingGpuAlias?>? CreateGpuAlias { get; init; }
-
-    /// <summary>
-    /// What another process needs to map this backing (<see cref="IHostGuestMirrorMemory.TryMapMirror"/>);
-    /// null unless the backend was asked to make it shareable. Its descriptor or handles belong to
-    /// this backing and are released with it.
-    /// </summary>
-    /// <remarks>Host-package contract; written by the owning backend.</remarks>
-    public GuestBackingExport? Export { get; init; }
 
     /// <summary>
     /// Creates a backing object for storage the caller has already reserved at

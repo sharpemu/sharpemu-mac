@@ -112,8 +112,7 @@ public static class SystemMenu
         AttachWindow(new LocalSystemMenuHost(toggleFullscreen, isFullscreen));
 
     /// <summary>
-    /// Attaches the window the menu is drawn in. The split's guest process attaches the GPU process's window this way,
-    /// with its fullscreen state and performance overlay reached over the split.
+    /// Attaches the window the menu is drawn in.
     /// </summary>
     public static void AttachWindow(ISystemMenuHost host)
     {
@@ -127,7 +126,7 @@ public static class SystemMenu
     }
 
     /// <summary>
-    /// The window is gone (closed, or the GPU process that held it was lost): the menu closes whatever state it was in,
+    /// The window is gone: the menu closes whatever state it was in,
     /// a quit in progress included, so the guest's execution pause and its clock hold are never left behind.
     /// </summary>
     public static void DetachWindow()

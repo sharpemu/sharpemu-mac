@@ -13,10 +13,9 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// </summary>
 public sealed unsafe class MetalStagedRangePartialTests : IDisposable
 {
-    private const ulong Mib = 1024 * 1024;
-    private const ulong Page = 4096;
+    private const ulong Page = SharpEmu.HLE.GpuMemory.TrackerLayout.PageBytes;
     private const ulong Range = 0x10_0000_0000;
-    private const ulong Size = 4 * Mib;
+    private const ulong Size = 1024 * Page;
 
     // Real buffers, and a watch model that counts watchers per page the way the page guard does.
     private sealed class Backend : IStagedRangeBackend, IDisposable
@@ -82,7 +81,7 @@ public sealed unsafe class MetalStagedRangePartialTests : IDisposable
 
     public void Dispose() => _backend.Dispose();
 
-    private MetalStagedRangeCache Cache(bool partial = true) => new(_backend, 64 * Mib, partial);
+    private MetalStagedRangeCache Cache(bool partial = true) => new(_backend, 16 * Size, partial);
 
     private void Read(ulong address, Span<byte> destination)
     {

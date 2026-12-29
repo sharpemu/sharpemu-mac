@@ -102,6 +102,83 @@ public sealed class ViewSnapshotTests
         Assert.NotSame(ViewSnapshot.Build(new()), ViewSnapshot.Build(new()));
     }
 
+    // Allocations of many small views: ranges over whole runs, across chunk edges, past gaps and past breaks in the backing
+    // are answered as a walk over the records answers them, before and after parts are unmapped and mapped elsewhere.
+    [Theory]
+    [InlineData(11)]
+    [InlineData(12)]
+    public void RangesOverManyViewsAreAnsweredAsAWalkAnswersThem(int seed)
+    {
+        const ulong Page = 0x4000;
+        const int Pages = 6000;
+        var random = new System.Random(seed);
+        var views = new SortedList<ulong, ViewRecord>();
+        var backing = 0UL;
+        for (var page = 1; page <= Pages; page++)
+        {
+            backing += random.Next(700) == 0 ? Page * 3 : Page;
+            if (random.Next(900) != 0)
+            {
+                views[(ulong)page * Page] = new ViewRecord((ulong)page * Page, Page, backing, HostPageProtection.ReadWrite);
+            }
+        }
+
+        var snapshot = ViewSnapshot.Build(views);
+        Assert.True(snapshot.ChunkCount > 2);
+        var answers = new int[2, 2];
+        for (var change = 0; change < 60; change++)
+        {
+            for (var probe = 0; probe < 200; probe++)
+            {
+                var address = (ulong)random.NextInt64(0, (long)Page * (Pages + 4));
+                var size = (ulong)random.NextInt64(1, random.Next(2) == 0 ? (long)Page * 4 : (long)Page * 2500);
+                var (covered, contiguous, offset) = Walk(views, address, size);
+                Assert.Equal(covered, snapshot.Covers(address, size));
+                Assert.Equal(contiguous, snapshot.TryResolveSpan(address, size, out var resolved));
+                Assert.Equal(contiguous ? offset : 0, resolved);
+                answers[covered ? 1 : 0, contiguous ? 1 : 0]++;
+            }
+
+            var first = (ulong)random.Next(1, Pages) * Page;
+            var count = random.Next(1, 40);
+            for (var page = 0; page < count; page++)
+            {
+                var address = first + (ulong)page * Page;
+                views.Remove(address);
+                if (change % 3 != 0)
+                {
+                    views[address] = new ViewRecord(address, Page, (ulong)(change * 100_000 + page) * Page, HostPageProtection.ReadWrite);
+                }
+            }
+
+            snapshot = snapshot.Rebuilt(views, first, first + (ulong)count * Page - 1);
+        }
+
+        Assert.True(answers[0, 0] > 100 && answers[1, 0] > 100 && answers[1, 1] > 100);
+        var empty = ViewSnapshot.Build(new());
+        Assert.False(empty.Covers(0x4000, 1));
+        Assert.False(empty.TryResolveSpan(0x4000, 1, out _));
+    }
+
+    private static (bool Covered, bool Contiguous, ulong Offset) Walk(SortedList<ulong, ViewRecord> views, ulong address, ulong size)
+    {
+        const ulong Page = 0x4000;
+        var contiguous = true;
+        ulong? start = null;
+        for (var page = address / Page * Page; page < address + size; page += Page)
+        {
+            if (!views.TryGetValue(page, out var record))
+            {
+                return (false, false, 0);
+            }
+
+            start ??= record.Offset;
+            contiguous &= record.Offset - start.Value == page - address / Page * Page;
+        }
+
+        return (true, contiguous, start!.Value + address % Page);
+    }
+
     private static void AssertHolds(SortedList<ulong, ViewRecord> views, ViewSnapshot snapshot, System.Random random)
     {
         Assert.Equal(views.Count, snapshot.Count);

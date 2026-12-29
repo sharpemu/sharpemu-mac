@@ -151,7 +151,7 @@ public sealed partial class DirectExecutionBackend
 
             _replacedStreamingStores[rip] = 0;
             var opcode = rip + (ulong)escape + 1;
-            ChangeGuestCode(opcode, () => written = WriteTlsInstructionLocked((nint)opcode, [0x11]));
+            written = WriteTlsInstructionLocked((nint)opcode, [0x11]);
         }
 
         if (written && Interlocked.Exchange(ref _streamingStoreAnnounced, 1) == 0)

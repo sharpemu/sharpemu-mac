@@ -262,6 +262,27 @@ public sealed class Gen5ExecFullAnalysisTests
         Assert.DoesNotContain(after, Analyze());
     }
 
+    // The carry goes to VCC, which held the saved EXEC, and no operand names it.
+    [Theory]
+    [InlineData("VAddcU32")]
+    [InlineData("VSubbU32")]
+    [InlineData("VSubbrevU32")]
+    [InlineData("VAddCoCiU32")]
+    [InlineData("VCmpLtU32")]
+    public void AnUnnamedWriteToVccBeforeTheRestore_DoesNotCount(string opcode)
+    {
+        const uint Vcc = 106;
+        Scalar("SMovB64", Vcc, Gen5Operand.Scalar(Exec));
+        Kill();
+        var compare = opcode.StartsWith("VCmp", StringComparison.Ordinal);
+        Add(opcode, compare ? Gen5ShaderEncoding.Vopc : Gen5ShaderEncoding.Vop2, compare ? [] : [Gen5Operand.Vector(3)],
+            [Gen5Operand.Vector(2), Gen5Operand.Vector(4)]);
+        Scalar("SMovB64", Exec, Gen5Operand.Scalar(Vcc));
+        var after = VectorAdd();
+
+        Assert.DoesNotContain(after, Analyze());
+    }
+
     [Fact]
     public void AJoinWithAPartialPath_IsUnknown()
     {

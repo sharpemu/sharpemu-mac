@@ -36,6 +36,12 @@ public static class SuperResolutionSettings
     // (jitter-compensated, else plain scaled) path, whatever SHARPEMU_PSSR_UPSCALER asks for.
     public const string MetalFxVariable = "SHARPEMU_METAL_V2_METALFX";
 
+    // SHARPEMU_FRAME_INTERPOLATION=1: the Metal backend shows a frame made by MetalFX between every two frames of a game
+    // that it upscales. Off by default: it adds half a frame of latency and pictures the game did not draw.
+    public const string FrameInterpolationVariable = "SHARPEMU_FRAME_INTERPOLATION";
+
+    public static bool FrameInterpolationRequested => Environment.GetEnvironmentVariable(FrameInterpolationVariable)?.Trim() == "1";
+
     public static SuperResolutionUpscaler Requested => Parse(Environment.GetEnvironmentVariable(UpscalerVariable));
 
     public static bool MetalFxAllowed => Environment.GetEnvironmentVariable(MetalFxVariable) != "0";
@@ -117,15 +123,8 @@ public static class SuperResolutionSettings
 
     public static bool Enabled => ConsoleHardware.IsPro || Quality is not null;
 
-    /// <summary>
-    /// The GPU process of the two-process split: takes the quality and the plan the guest process chose, which cannot be
-    /// worked out here (the game's patch entry and the display query live there).
-    /// </summary>
-    public static void Adopt(SuperResolutionQuality? quality, SuperResolutionPlan? plan)
-    {
-        Quality = quality;
-        Plan = plan;
-    }
+    /// <summary>Test hook: the quality and the plan as an earlier choice left them.</summary>
+    internal static void SetForTests(SuperResolutionQuality? quality, SuperResolutionPlan? plan) => (Quality, Plan) = (quality, plan);
 
     /// <summary>
     /// Why PS5-mode upscaling cannot run with the basic path chosen: a plain stretch of the planned render size would

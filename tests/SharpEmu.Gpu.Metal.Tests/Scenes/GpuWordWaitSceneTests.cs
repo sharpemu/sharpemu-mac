@@ -17,7 +17,6 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
 {
     private static readonly nint SelNewSharedEvent = MetalNative.Selector("newSharedEvent");
     private static readonly nint SelSetSignaledValue = MetalNative.Selector("setSignaledValue:");
-    private static readonly nint SelEncodeWaitForEvent = MetalNative.Selector("encodeWaitForEvent:value:");
     private static readonly nint SelRelease = MetalNative.Selector("release");
 
     // A held GPU is released by this deadline whatever happens, so a wrong wait fails the test
@@ -52,7 +51,7 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
         var learnGate = MetalNative.Send(DeviceOf(host), SelNewSharedEvent);
         try
         {
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, learnGate, 1);
+            host.CommandBuffer.WaitForEvent(learnGate, 1);
             RunBoth(rig, writer, consumer);
             var signaller = new Thread(() =>
             {
@@ -81,7 +80,7 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
         using var watchdog = Watchdog(gate, () => Interlocked.Exchange(ref released, 1));
         try
         {
-            host.WriteFencePlantedHook = buffer => MetalV2Native.SendEventValue(buffer, SelEncodeWaitForEvent, gate, 1);
+            host.WriteFencePlantedHook = buffer => buffer.WaitForEvent(gate, 1);
             RunBoth(rig, writer, consumer);
             host.WriteFencePlantedHook = null;
             Assert.Equal(plantedBefore + 1, host.WriteFenceCounters.Planted);
@@ -142,7 +141,7 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
         try
         {
             // The whole buffer waits on the gate: the writer, and the fence after it, cannot run.
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             RunBoth(rig, writer, consumer);
             Assert.True(host.WriteFenceCounters.Planted > plantedBefore, "no write fence was planted over the word");
             before = host.WriteFenceCounters;
@@ -230,7 +229,7 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
         try
         {
             // The GPU holds before the producer, so the label cannot land until the test says so.
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             var waitsBefore = host.HostGpuWaits;
             var suspendsBefore = SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter.OperandSuspends;
             rig.Enqueue(producer);
@@ -299,7 +298,7 @@ public sealed class GpuWordWaitSceneTests(ITestOutputHelper output) : SceneTestB
         try
         {
             // The whole buffer waits on the gate: the writer cannot run until the test lets it.
-            MetalV2Native.SendEventValue(host.CommandBuffer, SelEncodeWaitForEvent, gate, 1);
+            host.CommandBuffer.WaitForEvent(gate, 1);
             RunBoth(rig, writer, consumer);
             var reader = new Thread(() =>
             {

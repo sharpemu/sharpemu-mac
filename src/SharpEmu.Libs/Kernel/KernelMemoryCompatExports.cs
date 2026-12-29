@@ -209,10 +209,10 @@ public static partial class KernelMemoryCompatExports
 
     private static ulong _nextVirtualAddress;
     // Start the address search outside the host memory regions.
-    // On macOS, also exclude the graphics memory region below 0x7000000000.
+    // On macOS, also exclude the range the host keeps to itself.
     private static readonly ulong DefaultMapSearchBase =
         OperatingSystem.IsWindows() ? 0x1_0000_0000UL :
-        OperatingSystem.IsMacOS() ? 0x70_0000_0000UL : 0x20_0000_0000UL;
+        OperatingSystem.IsMacOS() ? GuestMemoryLayout.HostPlacementStart : 0x20_0000_0000UL;
     private const ulong Gen5KernelPlacementBase = 0x2_0000_0000UL;
 
     // The PS5 kernel places Gen5 mappings from 0x2_0000_0000 (upstream #1242), and a guest sees the
@@ -222,7 +222,8 @@ public static partial class KernelMemoryCompatExports
     // KERN_NO_SPACE from 0xF_C000_0000 to 0x70_0000_0000), so the Gen5 base applies there too. A search
     // that runs into the guard moves past it: the host refuses the reservation and the backing search
     // jumps to the next unmapped host range. SHARPEMU_GEN5_LOW_PLACEMENT=0 keeps the old macOS base
-    // (DefaultMapSearchBase) for Gen5 titles.
+    // (DefaultMapSearchBase) for Gen5 titles. So does a host that has its own memory in the low range
+    // (GuestMemoryLayout.LowAddressesAreGuests), where a title's mappings would end up between the host's.
     private static readonly bool Gen5LowPlacementOnMacOS =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GEN5_LOW_PLACEMENT"), "0", StringComparison.Ordinal);
 
@@ -230,7 +231,8 @@ public static partial class KernelMemoryCompatExports
 
     private static ulong GuestPlacementBase(CpuContext ctx) =>
         ctx.TargetGeneration == Generation.Gen5 &&
-        (!OperatingSystem.IsMacOS() || (Gen5LowPlacementOverride ?? Gen5LowPlacementOnMacOS))
+        (!OperatingSystem.IsMacOS() ||
+         (Gen5LowPlacementOverride ?? (Gen5LowPlacementOnMacOS && GuestMemoryLayout.LowAddressesAreGuests)))
             ? Gen5KernelPlacementBase
             : DefaultMapSearchBase;
     private static ulong _threadAtexitCountCallback;
@@ -405,11 +407,6 @@ public static partial class KernelMemoryCompatExports
 
         var mappedLength = AlignUp(length, 0x1000UL);
         var effectiveAlignment = Math.Max(alignment, 0x1000UL);
-        if (TryAllocateHleDataFromBacking(ctx, mappedLength, effectiveAlignment, out address))
-        {
-            return ZeroHleData(ctx, address, mappedLength);
-        }
-
         lock (_memoryGate)
         {
             var desiredAddress = AlignUp(
@@ -435,25 +432,7 @@ public static partial class KernelMemoryCompatExports
         return ZeroHleData(ctx, address, mappedLength);
     }
 
-    // The two-process split's layout: HLE data the GPU may read (AGC register-default blobs,
-    // AvPlayer frames, the VideoOut label fallback) comes from the guest allocator arena, one view
-    // of the shared backing the GPU process sees, instead of a private mapping of its own. Arena
-    // memory is not part of the guest's VA map, as for every other arena allocation.
-    private static bool TryAllocateHleDataFromBacking(CpuContext ctx, ulong length, ulong alignment, out ulong address)
-    {
-        address = 0;
-        var allocator = ctx.Memory as IGuestMemoryAllocator;
-        if (allocator is null && ctx.Memory is ICpuMemoryWrapper { Inner: IGuestMemoryAllocator inner })
-        {
-            allocator = inner;
-        }
-
-        return allocator is { AllocatesFromBacking: true } &&
-            allocator.TryAllocateGuestMemory(length, alignment, out address) &&
-            address != 0;
-    }
-
-    // HLE data starts zeroed, as a fresh mapping is; arena memory may have been used and freed before.
+    // HLE data starts zeroed, as a fresh mapping is.
     private static bool ZeroHleData(CpuContext ctx, ulong address, ulong length)
     {
         for (ulong offset = 0; offset < length;)
@@ -7030,19 +7009,6 @@ public static partial class KernelMemoryCompatExports
         return TryWriteCompat(ctx, address, bytes);
     }
 
-    // One transaction for the whole batch: every entry would otherwise hand the GPU worker
-    // its own mapping change and wait for the GPU to drain before it could run.
-    private static int KernelBatchMapCore(CpuContext ctx, int flags)
-    {
-        if (!SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled)
-            return RunBatchMap(ctx, flags);
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var changesBefore = _workerMappingChangesOnThread;
-        var result = RunBatchMap(ctx, flags);
-        NoteBatchMapStats(ctx, _workerMappingChangesOnThread == changesBefore, System.Diagnostics.Stopwatch.GetTimestamp() - started);
-        return result;
-    }
-
     // A batch every entry of which runs on the guest thread is one direct transaction. Otherwise, with
     // BatchMapDirectLikeStandalone, a batch with one entry that needs the GPU worker (an unmap of GPU memory, a map
     // over it) runs each entry as its own call would, so only that entry parks the worker, for itself. Holding the
@@ -7052,7 +7018,7 @@ public static partial class KernelMemoryCompatExports
     // which costs less than a park per entry. The count is judged on the state before the batch; a wrong guess only
     // costs time, since each entry still decides for itself. Entries ran one after another before too; the batch
     // was never atomic to the guest (a failing entry leaves the earlier ones).
-    private static int RunBatchMap(CpuContext ctx, int flags)
+    private static int KernelBatchMapCore(CpuContext ctx, int flags)
     {
         if (!BatchMapDirectLikeStandalone || _insideMappingTransaction || GuestGpuMemoryHook.Current is null)
             return RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
@@ -7071,35 +7037,10 @@ public static partial class KernelMemoryCompatExports
             : RunMappingTransaction(() => KernelBatchMapTransaction(ctx, flags), () => BatchOnlyAddsOutsideGpuMemory(ctx, flags));
     }
 
-    private static long _batchMapsNoted;
-
-    // SHARPEMU_TRANSPORT_STATS=1: what each batch carried; every 2000th call is printed whole.
-    private static void NoteBatchMapStats(CpuContext ctx, bool direct, long ticks)
-    {
-        var entriesAddress = ctx[CpuRegister.Rdi];
-        var entryCount = Math.Clamp(unchecked((int)ctx[CpuRegister.Rsi]), 0, 64);
-        Span<int> operations = stackalloc int[entryCount];
-        var detail = Interlocked.Increment(ref _batchMapsNoted) % 2000 == 1 ? new System.Text.StringBuilder() : null;
-        for (var index = 0; index < entryCount; index++)
-        {
-            var entryAddress = entriesAddress + (ulong)(index * OrbisKernelBatchMapEntrySize);
-            operations[index] = TryReadBatchMapEntry(ctx, entryAddress, out var entry) ? entry.Operation : -1;
-            detail?.Append(System.Globalization.CultureInfo.InvariantCulture,
-                $" [{entry.Operation} 0x{entry.Start:X}+0x{entry.Length:X} off=0x{entry.Offset:X} prot={entry.Protection} type={entry.Type}]");
-        }
-
-        SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NoteBatchMap(operations, direct, ticks);
-        if (detail is not null)
-            Console.Error.WriteLine(
-                $"[TRANSPORT][BATCHMAP] call {_batchMapsNoted}: entries={unchecked((int)ctx[CpuRegister.Rsi])} direct={direct} " +
-                $"us={ticks * 1e6 / System.Diagnostics.Stopwatch.Frequency:F0}{detail}");
-    }
-
     /// <summary>
     /// SHARPEMU_BATCH_MAP_DIRECT=0 restores the old batch: it runs on the guest thread only when every entry maps
-    /// memory where the GPU has never looked, and otherwise the whole batch runs inside one GPU worker park (in the
-    /// split a park and two calls), protect and map entries included, though the same calls made one by one park the
-    /// worker only for an unmap or map of GPU memory (<see cref="RunBatchMap"/>).
+    /// memory where the GPU has never looked, and otherwise the whole batch runs inside one GPU worker park, protect and map entries included, though the same calls made one by one park the
+    /// worker only for an unmap or map of GPU memory (<see cref="KernelBatchMapCore"/>).
     /// </summary>
     internal static readonly bool BatchMapDirectLikeStandalone =
         Environment.GetEnvironmentVariable("SHARPEMU_BATCH_MAP_DIRECT") != "0";
@@ -7167,15 +7108,9 @@ public static partial class KernelMemoryCompatExports
                 break;
             }
 
-            var entryStarted = SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             if (entry.Operation == OrbisKernelMapOpMapDirect &&
                 TryMapDirectGroup(ctx, flags, entriesAddress, index, entryCount, out var grouped))
             {
-                // A group counts as one map entry in the phase times: it costs one host view.
-                if (entryStarted != 0)
-                    SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
-                        SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.MapDirectEntry,
-                        System.Diagnostics.Stopwatch.GetTimestamp() - entryStarted);
                 index += grouped - 1;
                 processedCount += grouped;
                 continue;
@@ -7219,13 +7154,6 @@ public static partial class KernelMemoryCompatExports
                     entry.Protection),
                 _ => (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT,
             };
-            if (entryStarted != 0 && entry.Operation is OrbisKernelMapOpMapDirect or OrbisKernelMapOpUnmap)
-                SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.NotePhase(
-                    entry.Operation == OrbisKernelMapOpUnmap
-                        ? SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.UnmapEntry
-                        : SharpEmu.Libs.Gpu.GpuCommands.TransportPathStats.MappingPhase.MapDirectEntry,
-                    System.Diagnostics.Stopwatch.GetTimestamp() - entryStarted);
-
             if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
             {
                 break;

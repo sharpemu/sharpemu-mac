@@ -158,7 +158,7 @@ public sealed partial class DirectExecutionBackend
 
 	private string FormatGuestCodeAddress(ulong address) => address switch
 	{
-		>= GuestImageBase and < GuestImageLimit => $"app+0x{address - GuestImageBase:X}",
+		_ when address >= GuestImageBase && address < GuestImageLimit => $"app+0x{address - GuestImageBase:X}",
 		_ when TryFormatNearestRuntimeSymbol(address, out var symbol) => $"0x{address:X} [{symbol}]",
 		_ => $"0x{address:X}",
 	};

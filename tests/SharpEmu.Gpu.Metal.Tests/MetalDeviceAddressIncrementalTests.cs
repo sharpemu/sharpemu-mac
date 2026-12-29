@@ -100,6 +100,9 @@ public sealed class MetalDeviceAddressIncrementalTests : IDisposable
         var memory = new Memory();
         var table = new MetalDeviceAddressTable();
         Assert.Equal(3, Rebuild(table, memory, Spans));
+        var runs = new List<(ulong Offset, ulong Size)>();
+        table.AddBackingRuns(runs);
+        Assert.Equal(table.SpanBytes, runs.Aggregate(0UL, static (sum, run) => sum + run.Size));
 
         // Nothing changed: every span keeps its runs.
         Assert.Equal(0, Rebuild(table, memory, Spans));
@@ -133,7 +136,7 @@ public sealed class MetalDeviceAddressIncrementalTests : IDisposable
     }
 
     // Pages mapped one by one onto a backing of 1 MiB granules cut into windows, as the guest maps and unmaps them; every
-    // change is journalled, as the view log of the guest process journals it.
+    // change is journalled, as the address space's mapping journal does it.
     private sealed class PagedMemory : IMetalGranuleRuns
     {
         public const ulong Pages = 2048;

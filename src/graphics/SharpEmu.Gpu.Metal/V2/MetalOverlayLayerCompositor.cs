@@ -46,7 +46,7 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
     /// another size (a resize the painting side has not caught up with) is skipped until its repaint.
     /// </summary>
     public unsafe bool Encode(
-        nint encoder, IReadOnlyList<OverlayLayerFrame> frames, int surfaceWidth, int surfaceHeight, bool hdr, double headroom,
+        MetalEncoder encoder, IReadOnlyList<OverlayLayerFrame> frames, int surfaceWidth, int surfaceHeight, bool hdr, double headroom,
         bool systemOnly = false)
     {
         DrawnLayers = 0;
@@ -97,20 +97,17 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
                 }
                 else
                 {
-                    MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), _pipeline);
+                    encoder.SetRenderPipelineState(_pipeline);
                 }
 
-                MetalNative.SendSetAtIndex(
-                    encoder, MetalNative.Selector("setFragmentSamplerState:atIndex:"), _sampler, 0);
+                encoder.SetSamplerState(MetalStage.Fragment, _sampler, 0);
                 bound = true;
             }
 
             // The viewport is the whole layer where it is drawn now (it may start left of or end right of the surface
             // while it slides); the scissor keeps the part on the surface, so a sliding layer is clipped, not dropped.
             var (visibleX, visibleWidth) = frame.VisibleColumns(surfaceWidth);
-            MetalNative.SendVoidViewport(
-                encoder,
-                MetalNative.Selector("setViewport:"),
+            encoder.SetViewport(
                 new MtlViewport
                 {
                     OriginX = frame.DrawLeft,
@@ -120,9 +117,7 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
                     ZNear = 0,
                     ZFar = 1,
                 });
-            MetalNative.SendVoidScissor(
-                encoder,
-                MetalNative.Selector("setScissorRect:"),
+            encoder.SetScissorRect(
                 new MtlScissorRect
                 {
                     X = (nuint)visibleX,
@@ -130,9 +125,8 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
                     Width = (nuint)visibleWidth,
                     Height = (nuint)frame.Height,
                 });
-            MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setFragmentTexture:atIndex:"), texture, 0);
-            MetalNative.SendDrawPrimitives(
-                encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:"), Mtl.PrimitiveTriangle, 0, 3);
+            encoder.SetTexture(MetalStage.Fragment, texture, 0);
+            encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
             _drawn.Add(frame.Id);
             DrawnLayers++;
         }
@@ -140,13 +134,9 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
         if (bound)
         {
             // Later draws in this encoder (the performance overlay) must not inherit the last layer's rectangle.
-            MetalNative.SendVoidViewport(
-                encoder,
-                MetalNative.Selector("setViewport:"),
+            encoder.SetViewport(
                 new MtlViewport { Width = surfaceWidth, Height = surfaceHeight, ZNear = 0, ZFar = 1 });
-            MetalNative.SendVoidScissor(
-                encoder,
-                MetalNative.Selector("setScissorRect:"),
+            encoder.SetScissorRect(
                 new MtlScissorRect { Width = (nuint)surfaceWidth, Height = (nuint)surfaceHeight });
         }
 
@@ -241,6 +231,8 @@ internal sealed class MetalOverlayLayerCompositor : IDisposable
         var samplerDescriptor = MetalNative.Send(
             MetalNative.Send(MetalNative.Class("MTLSamplerDescriptor"), MetalNative.Selector("alloc")),
             MetalNative.Selector("init"));
+        // Metal 4 binds a sampler by the ID it has only with argument-buffer support.
+        MetalNative.SendVoidBool(samplerDescriptor, MetalNative.Selector("setSupportArgumentBuffers:"), true);
         _sampler = MetalNative.Send(_device, MetalNative.Selector("newSamplerStateWithDescriptor:"), samplerDescriptor);
         MetalNative.SendVoid(samplerDescriptor, MetalNative.Selector("release"));
         if (_sampler == 0)

@@ -1,0 +1,29 @@
+<!--
+Copyright (C) 2026 SharpEmu Emulator Project
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+<!-- Builds libsharpemu-sandbox.dylib (SeatbeltNative in SharpEmu.HLE calls it) and copies it to the output. -->
+<Project>
+
+  <ItemGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <SandboxNativeSource Include="$(MSBuildThisFileDirectory)*.c" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+    <!-- IntermediateOutputPath is not set yet here; an empty one would put the library next to the sources. -->
+    <SandboxNativeDirectory>$(BaseIntermediateOutputPath)native/</SandboxNativeDirectory>
+    <SandboxNativeLibrary>$(SandboxNativeDirectory)libsharpemu-sandbox.dylib</SandboxNativeLibrary>
+  </PropertyGroup>
+
+  <Target Name="SharpEmuBuildSandboxNative" BeforeTargets="AssignTargetPaths" Condition="'$(SandboxNativeLibrary)' != ''"
+    Inputs="@(SandboxNativeSource);$(MSBuildThisFileFullPath)" Outputs="$(SandboxNativeLibrary)">
+    <MakeDir Directories="$(SandboxNativeDirectory)" />
+    <Exec Command="xcrun clang -arch arm64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -Werror -fvisibility=hidden -dynamiclib -install_name @rpath/libsharpemu-sandbox.dylib -framework CoreFoundation -lobjc -o &quot;$(SandboxNativeLibrary)&quot; @(SandboxNativeSource->'&quot;%(FullPath)&quot;', ' ')" />
+  </Target>
+
+  <ItemGroup Condition="'$(SandboxNativeLibrary)' != ''">
+    <None Include="$(SandboxNativeLibrary)" Link="libsharpemu-sandbox.dylib" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+  </ItemGroup>
+
+</Project>

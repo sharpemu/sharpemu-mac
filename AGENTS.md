@@ -7,9 +7,8 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 ## 1. What this is
 macOS fork of the SharpEmu PS5 emulator: C#/.NET 10 (SDK `10.0.103`, `global.json`), Metal-only GPU backend, Avalonia GUI.
-Guest x86-64 code runs natively, so the main process is `osx-x64` under Rosetta 2 (Rosetta ends after macOS 27); the
-Metal GPU host is a separate native `osx-arm64` process (`src/SharpEmu.GpuHost`, default on, `SHARPEMU_GPU_PROCESS=0` off).
-Apple silicon only. `origin` = github sharpemu/sharpemu-mac (PRs, CI, releases); `upstream` = sharpemu/sharpemu
+One native `osx-arm64` process, macOS 26.5 or later: guest x86-64 code is translated to ARM64 (`src/SharpEmu.Cpu.Translation`,
+`docs/macos/arm64-execution.md`). No Rosetta, no `osx-x64` build, no separate GPU process. `origin` = github sharpemu/sharpemu-mac (PRs, CI, releases); `upstream` = sharpemu/sharpemu
 (merged in, never rebased). Integration branch: `origin/main`; always `git fetch origin` and base new work on it.
 
 ## 2. Map
@@ -19,7 +18,7 @@ Apple silicon only. `origin` = github sharpemu/sharpemu-mac (PRs, CI, releases);
 - `src/SharpEmu.Libs/Gpu/` — shared GPU engine: `GpuCommands` (PM4 interpreter), `Rendering`, `Pipelines`, `Images`, `Scheduling`.
 - `src/SharpEmu.Libs/` (other dirs) — HLE libraries (Kernel, Agc, VideoOut, Audio…). `src/SharpEmu.HLE/` — guest memory, `PageGuard`.
 - `src/SharpEmu.Core/` — loader, guest patchers, spin-nap (`Loader/`), CPU direct execution (`Cpu/`).
-- `src/SharpEmu.GpuHost|GpuSplit|GpuRemote/` — two-process split. `src/platforms/macos/` — host memory, input, x64 execution.
+- `src/SharpEmu.Cpu.Translation/` — x86-64 → ARM64 translator. `src/platforms/macos/` — host memory, input, native code execution.
 - `src/SharpEmu.CLI/` — the one executable (CLI + GUI); `src/SharpEmu.GUI/` — Avalonia launcher.
 - `src/graphics/SharpEmu.Gpu.Vulkan/` — upstream backend, not in the macOS build; semantic reference only.
 - `tests/` — .NET suites (table in `docs/macos/testing.md`); `tests/scripts/` — Python build-tool tests.

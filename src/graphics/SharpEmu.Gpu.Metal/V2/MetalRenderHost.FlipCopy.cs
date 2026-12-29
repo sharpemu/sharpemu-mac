@@ -75,9 +75,9 @@ internal sealed partial class MetalRenderHost
         EndEncoders(PassEndCause.Present);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, $"flip-copy {width}x{height}")
-            : MetalNative.Send(EnsureCommandBuffer(), SelBlitEncoder);
+            : EnsureCommandBuffer().BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             return RefuseFlipCopy(MetalFlipCopyPool.Refusal.Encoder, $"format={pixelFormat} {width}x{height}");
         }
@@ -87,9 +87,7 @@ internal sealed partial class MetalRenderHost
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            MetalNative.SendCopyTextureSlice(
-                encoder,
-                SelCopyTextureSlice,
+            encoder.CopyTexture(
                 source,
                 0,
                 0,
@@ -103,7 +101,7 @@ internal sealed partial class MetalRenderHost
         finally
         {
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
 
         NoteRecordedWork();

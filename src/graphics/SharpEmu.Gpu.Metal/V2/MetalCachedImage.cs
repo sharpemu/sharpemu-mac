@@ -110,29 +110,6 @@ internal sealed partial class MetalCachedImage : IDisposable
     public MetalImageEpochs? Epochs { get; set; }
 
     /// <summary>
-    /// The split GPU process's pending-writeback summary (MetalImageCache.PendingWritebacks), which
-    /// holds this image's pages while it is GPU-modified. Set while the image is in the cache;
-    /// setting it moves the claim, and null drops it.
-    /// </summary>
-    public IPendingWritebackPages? PendingWritebacks
-    {
-        get => _pendingWritebacks;
-        set
-        {
-            ReleasePendingWriteback();
-            _pendingWritebacks = value;
-            if (_gpuModified)
-            {
-                ClaimPendingWriteback();
-            }
-        }
-    }
-
-    private IPendingWritebackPages? _pendingWritebacks;
-    private ulong _pendingAddress;
-    private ulong _pendingSize;
-
-    /// <summary>
     /// Moves wherever this image bumps a count of <see cref="Epochs"/> (and where the cache changes
     /// its metadata): a memo of a binding of this image alone is stale once it moved.
     /// </summary>
@@ -438,6 +415,9 @@ internal sealed partial class MetalCachedImage : IDisposable
     }
 
     public MetalImageUses Uses;
+
+    /// <summary>How the presenter reads the image, from its last flip; null for one that was never flipped.</summary>
+    public ImageViewDescription? FlipView;
 
     /// <summary>
     /// The image's bytes are recorded as GPU-written (MetalImageCache.Lossy.cs); set the
@@ -757,6 +737,24 @@ internal sealed partial class MetalCachedImage : IDisposable
 
     /// <summary>The tile backing of a sparse texture (MetalImageCache.Sparse.cs); null for an ordinary one.</summary>
     public MetalSparseResidency? Sparse;
+
+    /// <summary>Whether the image's current texture is a sparse one.</summary>
+    public bool HasSparseTexture => Sparse is { } sparse && sparse.Texture == Texture && Texture != 0;
+
+    /// <summary>
+    /// Whether the current texture is sparse and this view of it needs a swizzle, which Metal reads wrong from a sparse
+    /// texture (MetalImageCache.Sparse.cs).
+    /// </summary>
+    public bool SparseNeedsBackingFor(in ImageViewDescription requested)
+    {
+        if (!HasSparseTexture)
+        {
+            return false;
+        }
+
+        SwizzleOf(MetalV2Formats.HostMapping(requested.Format, requested.Mapping), out var identity);
+        return !identity;
+    }
 
     /// <summary>What the cache added to its total for this image when it registered it, taken back on removal.</summary>
     public ulong CountedBytes;
@@ -1419,10 +1417,8 @@ internal sealed partial class MetalCachedImage : IDisposable
         var wasModified = _gpuModified;
         var wasDirty = _cpuDirty;
         var wasPublished = _publishedCount != 0;
-        // Claimed before the image is GPU-modified: the guest process never sees it so unclaimed.
         // Every stale run goes: a caller whose write leaves some of them stale marks those again
         // after this (MetalImageCache.CompleteDeferredLocked).
-        ClaimPendingWriteback();
         _gpuModified = true;
         if (keepStale)
         {
@@ -1610,7 +1606,6 @@ internal sealed partial class MetalCachedImage : IDisposable
     {
         var wasModified = _gpuModified;
         _gpuModified = false;
-        ReleasePendingWriteback();
         _publishedCount = 0;
         _reloadedCount = 0;
         if (wasModified)
@@ -1633,29 +1628,6 @@ internal sealed partial class MetalCachedImage : IDisposable
             MarkCpuDirty(MetalImageDirtyCause.CpuWrite);
             ClearGpuModified();
         }
-    }
-
-    private void ClaimPendingWriteback()
-    {
-        if (_pendingSize != 0 || _pendingWritebacks is not { } pending || ImageDescription.IsEmptyRange(Description.Data))
-        {
-            return;
-        }
-
-        _pendingAddress = Description.Data.Address;
-        _pendingSize = Description.Data.Size;
-        pending.Add(_pendingAddress, _pendingSize);
-    }
-
-    private void ReleasePendingWriteback()
-    {
-        if (_pendingSize == 0)
-        {
-            return;
-        }
-
-        _pendingWritebacks!.Remove(_pendingAddress, _pendingSize);
-        _pendingSize = 0;
     }
 
     /// <summary>
@@ -1840,6 +1812,13 @@ internal sealed partial class MetalCachedImage : IDisposable
             }
 
             identitySwizzle = true;
+        }
+
+        if (HasSparseTexture && !identitySwizzle)
+        {
+            throw GpuFatal.Fatal(
+                $"A sparse texture cannot give a swizzled view (MetalImageCache.Sparse.cs): address=0x{Description.Data.Address:X16} " +
+                $"format={Shape.PixelFormat} swizzle={swizzle.Red},{swizzle.Green},{swizzle.Blue},{swizzle.Alpha}.");
         }
 
         // A volume rendered slice by slice asks for the 2D-array view Vulkan makes of a

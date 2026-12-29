@@ -374,8 +374,7 @@ public static class KernelPthreadCompatExports
             GuestClockHold.Resumed -= OnClockResumed;
         }
 
-        // Runs on the thread that released the clock (in the two-process split, the reader of the GPU process's
-        // notices): it never takes the condition lock, and repeated releases share the one queued re-arm.
+        // Runs on the thread that released the clock: it never takes the condition lock, and repeated releases share the one queued re-arm.
         private void OnClockResumed()
         {
             if (Interlocked.CompareExchange(ref _waitState, RearmQueued, Parked) == Parked)

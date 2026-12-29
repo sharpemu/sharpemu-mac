@@ -269,15 +269,9 @@ public static class Gen5ExecFullAnalysis
         {
             written |= Bit(ExecLow) | Bit(ExecHigh);
         }
-        else if (opcode.StartsWith("VCmp", StringComparison.Ordinal) && scalarDestination is null)
+        else if (Gen5SourceOperands.WritesVccUnnamed(instruction))
         {
-            // VOPC compares write VCC.
-            written |= Mask(106);
-        }
-
-        if (opcode.StartsWith('V') && opcode.Contains("Co", StringComparison.Ordinal) && scalarDestination is null)
-        {
-            // VOP2 carry forms write VCC without listing it.
+            // VOPC compares and the carry forms of VOP2 write VCC without listing it.
             written |= Mask(106);
         }
 

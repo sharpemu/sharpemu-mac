@@ -26,7 +26,7 @@ public readonly record struct PacketContext(uint Header, ulong PacketAddress, ui
 public readonly record struct FlipRequest(int Handle, int Index, int FlipMode, long FlipArgument);
 
 // Parses one queue's command stream and keeps that queue's register and packet state.
-public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGuestReadPacketSource
+public sealed partial class GpuCommandInterpreter
 {
     public const int ComputeQueueBase = 0x20;
     public const uint ConstantRamDwords = 0x3000;
@@ -57,7 +57,7 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     private ReadOnlyMemory<byte> _submittedCommands;
     private IReadOnlyDictionary<ulong, byte[]>? _submittedRegisterTables;
 
-    // The copy holds the root's packet words only (the split's): register tables are read from memory, and the rule
+    // The copy holds the root's packet words only: register tables are read from memory, and the rule
     // that a GPU-written table wins over a captured one has nothing to decide.
     private bool _submittedTablesFromCopy;
     private ulong _submittedCommandAddress;
@@ -72,12 +72,6 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
     private bool _suspendedForLanding;
     private ulong _packetAddress;
 
-    void SharpEmu.HLE.GuestMemory.IGuestReadPacketSource.CurrentPacket(out int queue, out ulong submission, out ulong packet)
-    {
-        queue = QueueId;
-        submission = SubmitId;
-        packet = _packetAddress;
-    }
     // The deferred dispatch runs of the stream thread, the rollback a handler asked for, and the raw shader register
     // mirror's undo log while a run is open.
     private IDeferredDispatchRuns? _runs;
@@ -470,8 +464,6 @@ public sealed partial class GpuCommandInterpreter : SharpEmu.HLE.GuestMemory.IGu
         _dispatchMayOverlap = false;
         // So is whatever was copied out of a command buffer: the guest may have stored into it since.
         BeginPacketBlockSlice();
-        // Who asked, for a failed guest read's report (the split GPU process): this walker's current packet.
-        SharpEmu.HLE.GuestMemory.GuestReadContext.SetPacketSource(this);
         _sliceStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         _pendingCommands = _host.CommandSignal;
         _packetWindowGeneration++;

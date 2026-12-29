@@ -4,6 +4,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.HLE.GpuMemory;
 
@@ -193,12 +194,6 @@ public static class FrameOverlapDiagnostic
     /// <summary>The command stream walked a submission to its end.</summary>
     public static void OnSubmissionWalked(ulong address, ulong bytes) => InFlight?.OnSubmissionWalked(address, bytes);
 
-    /// <summary>
-    /// The guest process of the two-process split: its read faults go to the GPU process, which
-    /// holds the watches. Set only while the diagnostic is on; must not allocate or lock.
-    /// </summary>
-    public static Func<ulong, bool>? RemoteReadFault { get; set; }
-
     public static FrameOverlapTracker? Tracker => Volatile.Read(ref _tracker);
 
     /// <summary>The GPU host that records frames attaches its page guard (null detaches).</summary>
@@ -335,11 +330,11 @@ public static class FrameOverlapDiagnostic
     public static string? TakeWindowLine() => InFlight?.TakeWindowLine() ?? Tracker?.TakeWindowLine();
 }
 
-/// <summary>The guest pages of one frame, one bit per 4 KiB page in 4 MiB blocks.</summary>
+/// <summary>The guest pages of one frame, one bit per tracked page in 4 MiB blocks.</summary>
 internal sealed class OverlapPageSet
 {
     private const int BlockShift = 22;
-    private const int PageShift = 12;
+    private const int PageShift = HostPage.Shift;
     private const int WordsPerBlock = TrackerLayout.PagesPerBlock / 64;
     private readonly Dictionary<ulong, ulong[]> _blocks = new();
 
@@ -402,7 +397,7 @@ internal sealed class OverlapPageSet
             return false;
         }
 
-        for (var page = address & ~0xFFFUL; page < address + size; page += 0x1000)
+        for (var page = address & ~(HostPage.Bytes - 1); page < address + size; page += HostPage.Bytes)
         {
             if (Contains(page))
             {
@@ -1081,7 +1076,7 @@ public sealed class FrameOverlapTracker : IDisposable
         }
     }
 
-    /// <summary>A managed (HLE) write the GPU process heard of: it does not fault, so it is counted here.</summary>
+    /// <summary>A managed (HLE) write: it does not fault, so it is counted here.</summary>
     public void NoteManagedWrite(ulong address, ulong size)
     {
         if (Volatile.Read(ref _armed) is null || size == 0 || size > ulong.MaxValue - address)
@@ -1376,7 +1371,7 @@ public sealed class FrameOverlapTracker : IDisposable
             var window = _window;
             window.Frames++;
             window.InPlacePages.Add(frame.ReadInPlace.Count);
-            window.InPlaceMb.Add(frame.ReadInPlace.Count * 4096.0 / 1048576.0);
+            window.InPlaceMb.Add(frame.ReadInPlace.Count * (double)HostPage.Bytes / 1048576.0);
             window.StagedMb.Add(frame.StagedBytes / 1048576.0);
             window.UploadMb.Add(frame.UploadBytes / 1048576.0);
             window.DaPages.Add(frame.DeviceAddress.Count);

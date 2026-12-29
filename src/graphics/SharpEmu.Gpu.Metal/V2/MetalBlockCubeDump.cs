@@ -24,9 +24,6 @@ internal static class MetalBlockCubeDump
 
     private static readonly string? Directory = SharpEmuPaths.ResolveDumpPath("SHARPEMU_METAL_V2_DUMP_BC_UPLOAD", "metal-bc-uploads");
     private static readonly nint SelContents = MetalNative.Selector("contents");
-    private static readonly nint SelCopy = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
     private static readonly nint SelNewBuffer = MetalNative.Selector("newBufferWithLength:options:");
     private static readonly Dictionary<ulong, Tracked> Seen = [];
     private static readonly Dictionary<ulong, int> Writebacks = [];
@@ -124,8 +121,7 @@ internal static class MetalBlockCubeDump
             var imageBytes = rowBytes * Units(height, level, block);
             for (uint layer = 0; layer < layers; layer++)
             {
-                MetalNative.SendCopyTextureToBufferOptions(
-                    blit, SelCopy, texture, layer, level, default,
+                blit.CopyTextureToBuffer(texture, layer, level, default,
                     new MtlSize { Width = Math.Max(width >> (int)level, 1), Height = Math.Max(height >> (int)level, 1), Depth = 1 },
                     buffer, (nuint)(offsets[level] + layer * imageBytes), (nuint)rowBytes, (nuint)imageBytes, 0);
             }
@@ -192,8 +188,7 @@ internal static class MetalBlockCubeDump
         for (uint level = 0; level < levels; level++)
         {
             var rowBytes = Units(width, level, block) * description.BytesPerBlock;
-            MetalNative.SendCopyTextureToBufferOptions(
-                blit, SelCopy, texture, 0, level, default,
+            blit.CopyTextureToBuffer(texture, 0, level, default,
                 new MtlSize { Width = Math.Max(width >> (int)level, 1), Height = Math.Max(height >> (int)level, 1), Depth = 1 },
                 buffer, (nuint)offsets[level], (nuint)rowBytes, (nuint)(rowBytes * Units(height, level, block)), 0);
         }

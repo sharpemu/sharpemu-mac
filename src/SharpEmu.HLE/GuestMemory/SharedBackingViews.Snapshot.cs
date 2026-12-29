@@ -20,9 +20,9 @@ public sealed unsafe partial class SharedBackingViews
         // Each chunk's first record address, ascending: a chunk holds the records from its start up
         // to the next chunk's (the first from address zero, the last to the top). No chunk is empty.
         private readonly ulong[] _starts;
-        private readonly ViewRecord[][] _chunks;
+        private readonly Chunk[] _chunks;
 
-        private ViewSnapshot(ulong[] starts, ViewRecord[][] chunks, int count)
+        private ViewSnapshot(ulong[] starts, Chunk[] chunks, int count)
         {
             _starts = starts;
             _chunks = chunks;
@@ -37,7 +37,88 @@ public sealed unsafe partial class SharedBackingViews
         // how a reservation tells that the mapping may have moved (AliasSnapshot).
         public ViewSnapshot Republished() => new(_starts, _chunks, Count);
 
-        public ref readonly ViewRecord At(int chunk, int index) => ref _chunks[chunk][index];
+        public ref readonly ViewRecord At(int chunk, int index) => ref _chunks[chunk].Records[index];
+
+        // Whether views cover every byte of a range that is not empty and does not wrap. A guest allocation is mapped as
+        // thousands of 64 KiB views, and every buffer binding asks this for its whole range: the runs of adjacent views
+        // answer it in one step for each chunk the range reaches into, not one search for each view.
+        public bool Covers(ulong address, ulong size)
+        {
+            if (!TryFind(address, out var chunk, out var index))
+            {
+                return false;
+            }
+
+            ref readonly var first = ref At(chunk, index);
+            if (address - first.Address >= first.Size)
+            {
+                return false;
+            }
+
+            while (true)
+            {
+                var records = _chunks[chunk].Records;
+                var last = _chunks[chunk].Runs[index].LastAdjacent;
+                var end = records[last].Address + records[last].Size;
+                if (end - address >= size)
+                {
+                    return true;
+                }
+
+                if (last + 1 < records.Length || chunk + 1 >= _chunks.Length || _starts[chunk + 1] != end)
+                {
+                    return false;
+                }
+
+                chunk++;
+                index = 0;
+            }
+        }
+
+        // The backing offset of a range (not empty, not wrapping) whose views follow each other in guest space and in the
+        // backing; false when a view of it is missing or lies elsewhere in the backing.
+        public bool TryResolveSpan(ulong address, ulong size, out ulong offset)
+        {
+            offset = 0;
+            if (!TryFind(address, out var chunk, out var index))
+            {
+                return false;
+            }
+
+            ref readonly var first = ref At(chunk, index);
+            if (address - first.Address >= first.Size)
+            {
+                return false;
+            }
+
+            var start = first.Offset + (address - first.Address);
+            while (true)
+            {
+                var records = _chunks[chunk].Records;
+                var last = _chunks[chunk].Runs[index].LastContiguous;
+                ref readonly var record = ref records[last];
+                var end = record.Address + record.Size;
+                if (end - address >= size)
+                {
+                    offset = start;
+                    return true;
+                }
+
+                if (last + 1 < records.Length || chunk + 1 >= _chunks.Length)
+                {
+                    return false;
+                }
+
+                ref readonly var next = ref _chunks[chunk + 1].Records[0];
+                if (next.Address != end || next.Offset != record.Offset + record.Size)
+                {
+                    return false;
+                }
+
+                chunk++;
+                index = 0;
+            }
+        }
 
         // The last record whose address is at or below this one.
         public bool TryFind(ulong address, out int chunk, out int index)
@@ -49,7 +130,7 @@ public sealed unsafe partial class SharedBackingViews
                 return false;
             }
 
-            var records = _chunks[chunk];
+            var records = _chunks[chunk].Records;
             var low = 0;
             var high = records.Length - 1;
             index = 0;
@@ -73,7 +154,7 @@ public sealed unsafe partial class SharedBackingViews
         // The record after this one, in address order; false past the last.
         public bool TryNext(ref int chunk, ref int index)
         {
-            if (index + 1 < _chunks[chunk].Length)
+            if (index + 1 < _chunks[chunk].Records.Length)
             {
                 index++;
                 return true;
@@ -120,7 +201,7 @@ public sealed unsafe partial class SharedBackingViews
             }
 
             var starts = new List<ulong>();
-            var chunks = new List<ViewRecord[]>();
+            var chunks = new List<Chunk>();
             AppendChunks(views, 0, views.Count, starts, chunks);
             return new ViewSnapshot([.. starts], [.. chunks], views.Count);
         }
@@ -143,13 +224,13 @@ public sealed unsafe partial class SharedBackingViews
             var stop = bounded ? LowerBound(views.Keys, end) : views.Count;
 
             var starts = new List<ulong>(_starts.Length + 2);
-            var chunks = new List<ViewRecord[]>(_chunks.Length + 2);
+            var chunks = new List<Chunk>(_chunks.Length + 2);
             var count = 0;
             for (var chunk = 0; chunk < first; chunk++)
             {
                 starts.Add(_starts[chunk]);
                 chunks.Add(_chunks[chunk]);
-                count += _chunks[chunk].Length;
+                count += _chunks[chunk].Records.Length;
             }
 
             AppendChunks(views, begin, stop, starts, chunks);
@@ -158,7 +239,7 @@ public sealed unsafe partial class SharedBackingViews
             {
                 starts.Add(_starts[chunk]);
                 chunks.Add(_chunks[chunk]);
-                count += _chunks[chunk].Length;
+                count += _chunks[chunk].Records.Length;
             }
 
             return new ViewSnapshot([.. starts], [.. chunks], count);
@@ -166,7 +247,7 @@ public sealed unsafe partial class SharedBackingViews
 
         // The records at list indices [begin, stop), split into chunks of nearly equal size.
         private static void AppendChunks(
-            SortedList<ulong, ViewRecord> views, int begin, int stop, List<ulong> starts, List<ViewRecord[]> chunks)
+            SortedList<ulong, ViewRecord> views, int begin, int stop, List<ulong> starts, List<Chunk> chunks)
         {
             var total = stop - begin;
             if (total <= 0)
@@ -187,8 +268,39 @@ public sealed unsafe partial class SharedBackingViews
                 }
 
                 starts.Add(records[0].Address);
-                chunks.Add(records);
+                chunks.Add(new Chunk(records));
                 position += length;
+            }
+        }
+
+        // For a record of a chunk, the last record of its chunk that is reached from it over views adjacent in guest space,
+        // and over views adjacent in guest space and in the backing.
+        private readonly record struct ViewRun(int LastAdjacent, int LastContiguous);
+
+        private sealed class Chunk
+        {
+            public readonly ViewRecord[] Records;
+            public readonly ViewRun[] Runs;
+
+            public Chunk(ViewRecord[] records)
+            {
+                Records = records;
+                Runs = new ViewRun[records.Length];
+                var run = new ViewRun(records.Length - 1, records.Length - 1);
+                for (var index = records.Length - 1; index >= 0; index--)
+                {
+                    if (index + 1 < records.Length)
+                    {
+                        ref readonly var record = ref records[index];
+                        ref readonly var next = ref records[index + 1];
+                        var adjacent = next.Address == record.Address + record.Size;
+                        run = new ViewRun(
+                            adjacent ? run.LastAdjacent : index,
+                            adjacent && next.Offset == record.Offset + record.Size ? run.LastContiguous : index);
+                    }
+
+                    Runs[index] = run;
+                }
             }
         }
 
@@ -221,6 +333,7 @@ public sealed unsafe partial class SharedBackingViews
 
     private void NoteViewChangeLocked(in ViewRecord record)
     {
+        _codeViewsChanged |= IsCode(record);
         _changedLow = Math.Min(_changedLow, record.Address);
         _changedHigh = Math.Max(_changedHigh, record.Size == 0 ? record.Address : record.Address + (record.Size - 1));
     }

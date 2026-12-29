@@ -16,7 +16,7 @@ namespace SharpEmu.Host.Memory.Tests;
 /// </summary>
 public sealed class BackingAliasSpanTests
 {
-    private const ulong Page = 4096;
+    private const ulong Page = HostPage.Bytes;
 
     [Fact]
     public void ARangeCrossingTwoAdjacentMappingsResolvesToOneAlias()
@@ -24,7 +24,7 @@ public sealed class BackingAliasSpanTests
         var host = new PinnedViews();
         using var views = new SharedBackingViews(host, 3 * Page);
         Assert.True(views.TryMapReservedRange(0x10_0000, Page, 0, HostPageProtection.ReadWrite, out _));
-        Assert.True(views.TryMapReservedRange(0x10_1000, Page, Page, HostPageProtection.ReadWrite, out _));
+        Assert.True(views.TryMapReservedRange(0x10_0000 + Page, Page, Page, HostPageProtection.ReadWrite, out _));
 
         // The single-mapping test refuses it; the span test resolves it.
         Assert.False(views.TryResolveAlias(0x10_0000 + Page - 64, 128, out _));
@@ -44,7 +44,7 @@ public sealed class BackingAliasSpanTests
         Assert.Equal(0, views.OverlappingViewRecords);
 
         // Starts inside the first mapping's second page.
-        Assert.True(views.TryMapReservedRange(0x10_1000, Page, 2 * Page, HostPageProtection.ReadWrite, out _));
+        Assert.True(views.TryMapReservedRange(0x10_0000 + Page, Page, 2 * Page, HostPageProtection.ReadWrite, out _));
         Assert.Equal(1, views.OverlappingViewRecords);
     }
 
@@ -82,10 +82,10 @@ public sealed class BackingAliasSpanTests
         var host = new PinnedViews();
         using var views = new SharedBackingViews(host, 4 * Page);
         Assert.True(views.TryMapReservedRange(0x10_0000, Page, 0, HostPageProtection.ReadWrite, out _));
-        Assert.True(views.TryMapReservedRange(0x10_1000, Page, Page, HostPageProtection.ReadWrite, out _));
-        Assert.True(views.TryMapReservedRange(0x10_2000, Page, 2 * Page, HostPageProtection.ReadWrite, out _));
+        Assert.True(views.TryMapReservedRange(0x10_0000 + Page, Page, Page, HostPageProtection.ReadWrite, out _));
+        Assert.True(views.TryMapReservedRange(0x10_0000 + (2 * Page), Page, 2 * Page, HostPageProtection.ReadWrite, out _));
         // And one below the first, ending exactly where it starts.
-        Assert.True(views.TryMapReservedRange(0x0F_F000, Page, 3 * Page, HostPageProtection.ReadWrite, out _));
+        Assert.True(views.TryMapReservedRange(0x10_0000 - Page, Page, 3 * Page, HostPageProtection.ReadWrite, out _));
         Assert.Equal(0, views.OverlappingViewRecords);
     }
 
@@ -96,7 +96,7 @@ public sealed class BackingAliasSpanTests
         using var views = new SharedBackingViews(host, 3 * Page);
         Assert.True(views.TryMapReservedRange(0x10_0000, Page, 0, HostPageProtection.ReadWrite, out _));
         // A page of guest address space between them.
-        Assert.True(views.TryMapReservedRange(0x10_2000, Page, Page, HostPageProtection.ReadWrite, out _));
+        Assert.True(views.TryMapReservedRange(0x10_0000 + (2 * Page), Page, Page, HostPageProtection.ReadWrite, out _));
         Assert.False(views.TryResolveAliasSpan(0x10_0000 + Page - 64, 128, out _));
     }
 
@@ -107,7 +107,7 @@ public sealed class BackingAliasSpanTests
         using var views = new SharedBackingViews(host, 3 * Page);
         Assert.True(views.TryMapReservedRange(0x10_0000, Page, 0, HostPageProtection.ReadWrite, out _));
         // Adjacent in guest space but a different part of the backing.
-        Assert.True(views.TryMapReservedRange(0x10_1000, Page, 2 * Page, HostPageProtection.ReadWrite, out _));
+        Assert.True(views.TryMapReservedRange(0x10_0000 + Page, Page, 2 * Page, HostPageProtection.ReadWrite, out _));
         Assert.False(views.TryResolveAliasSpan(0x10_0000 + Page - 64, 128, out _));
     }
 
@@ -129,7 +129,7 @@ public sealed class BackingAliasSpanTests
         using var views = new SharedBackingViews(host, 3 * Page);
         Assert.True(views.TryMapReservedRange(0x10_0000, Page, 0, HostPageProtection.ReadWrite, out _));
         Assert.False(views.TryResolveAliasSpan(0x10_0000 + Page - 64, 128, out _));
-        Assert.False(views.TryResolveAliasSpan(0x0F_F000, Page, out _));
+        Assert.False(views.TryResolveAliasSpan(0x10_0000 - Page, Page, out _));
     }
 
     // Enough of IHostViewMemory to keep the view bookkeeping honest; nothing maps.

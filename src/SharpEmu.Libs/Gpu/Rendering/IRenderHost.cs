@@ -837,7 +837,8 @@ public interface IRenderHost
     // surface's metadata once lived (transient memory reused for counters) does not.
     bool CoversMetadata(ulong address, ulong size) => IsMetadata(address);
 
-    bool ClearMetadata(ulong address);
+    // The word is that of the fill, when it is known. False when the fill is no clear and has to be made.
+    bool ClearMetadata(ulong address, uint? word = null);
 
     // A dispatch taken as a metadata clear, which stores nothing now, would have stored to this range: a program resolved
     // ahead of it from any of these bytes no longer stands (IConcurrentResolveHost.ImageClearWritesLogged).

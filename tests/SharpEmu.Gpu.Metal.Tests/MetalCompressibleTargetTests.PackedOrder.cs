@@ -88,12 +88,11 @@ public sealed unsafe partial class MetalCompressibleTargetTests
         for (var index = 0; index < Texels; index++) BitConverter.TryWriteBytes(words.AsSpan(index * 4), (uint)Words[index]);
         Run(command =>
         {
-            var encoder = MetalNative.Send(command, MetalNative.Selector("computeCommandEncoder"));
-            MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), Kernel("store_words"));
-            MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setTexture:atIndex:"),
-                MetalNative.Send(texture, MetalNative.Selector("newTextureViewWithPixelFormat:"),
+            var encoder = command.ComputeEncoder();
+            encoder.SetComputePipelineState(Kernel("store_words"));
+            encoder.SetTexture(MetalStage.Compute, MetalNative.Send(texture, MetalNative.Selector("newTextureViewWithPixelFormat:"),
                     (nint)MetalV2Formats.UintStorageFormat(pixelFormat)), 0);
-            MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), Buffer(words), 0, 0);
+            encoder.SetBuffer(MetalStage.Compute, Buffer(words), 0, 0);
             Dispatch(encoder);
         });
 
@@ -236,10 +235,10 @@ public sealed unsafe partial class MetalCompressibleTargetTests
         var output = Buffer(new byte[Texels * 16]);
         Run(command =>
         {
-            var encoder = MetalNative.Send(command, MetalNative.Selector("computeCommandEncoder"));
-            MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), Kernel("sample_texels"));
-            MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setTexture:atIndex:"), view, 0);
-            MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), output, 0, 0);
+            var encoder = command.ComputeEncoder();
+            encoder.SetComputePipelineState(Kernel("sample_texels"));
+            encoder.SetTexture(MetalStage.Compute, view, 0);
+            encoder.SetBuffer(MetalStage.Compute, output, 0, 0);
             Dispatch(encoder);
         });
         var values = new float[Texels * 4];
@@ -252,19 +251,17 @@ public sealed unsafe partial class MetalCompressibleTargetTests
         var output = Buffer(new byte[Texels * 2]);
         Run(command =>
         {
-            var blit = MetalNative.Send(command, MetalNative.Selector("blitCommandEncoder"));
-            MetalNative.SendCopyTextureToBuffer(blit,
-                MetalNative.Selector("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:" +
-                    "destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+            var blit = command.BlitEncoder();
+            blit.CopyTextureToBuffer(
                 texture, 0, 0, default, new MtlSize { Width = Texels, Height = 1, Depth = 1 }, output, 0, Texels * 2, Texels * 2);
-            MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+            blit.EndEncoding();
         });
         var words = new ushort[Texels];
         new ReadOnlySpan<ushort>((void*)MetalNative.Send(output, MetalNative.Selector("contents")), words.Length).CopyTo(words);
         return words;
     }
 
-    private static void Draw(nint command, nint target, nuint pixelFormat, byte[] colours, MtlClearColor? clear)
+    private static void Draw(MetalCommandBuffer command, nint target, nuint pixelFormat, byte[] colours, MtlClearColor? clear)
     {
         var pass = MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("renderPassDescriptor"));
         var attachment = MetalNative.SendAtIndex(MetalNative.Send(pass, MetalNative.Selector("colorAttachments")),
@@ -278,16 +275,15 @@ public sealed unsafe partial class MetalCompressibleTargetTests
             MetalNative.SendVoidClearColor(attachment, MetalNative.Selector("setClearColor:"), colour);
         }
 
-        var encoder = MetalNative.Send(command, MetalNative.Selector("renderCommandEncoderWithDescriptor:"), pass);
+        var encoder = command.RenderEncoder(pass);
         if (clear is null)
         {
-            MetalNative.SendVoid(encoder, MetalNative.Selector("setRenderPipelineState:"), RenderPipeline(pixelFormat));
-            MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setFragmentBuffer:offset:atIndex:"), Buffer(colours), 0, 0);
-            MetalNative.SendDrawPrimitivesInstanced(encoder,
-                MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:instanceCount:"), 3, 0, 3, 1);
+            encoder.SetRenderPipelineState(RenderPipeline(pixelFormat));
+            encoder.SetBuffer(MetalStage.Fragment, Buffer(colours), 0, 0);
+            encoder.DrawInstanced(3, 0, 3, 1);
         }
 
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+        encoder.EndEncoding();
     }
 
     private static readonly Lazy<nint> OrderLibrary = new(static () =>
@@ -326,11 +322,11 @@ public sealed unsafe partial class MetalCompressibleTargetTests
         return pipeline;
     }
 
-    private static void Dispatch(nint encoder)
+    private static void Dispatch(MetalEncoder encoder)
     {
-        MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:"),
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = Texels, Height = 1, Depth = 1 });
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
+        encoder.EndEncoding();
     }
 
     private static nint Buffer(byte[] bytes)
@@ -342,15 +338,15 @@ public sealed unsafe partial class MetalCompressibleTargetTests
         }
     }
 
-    private static readonly Lazy<nint> OrderQueue = new(static () =>
-        MetalNative.Send(Device.Value, MetalNative.Selector("newCommandQueue")));
+    private static readonly Lazy<MetalQueue> OrderQueue = new(static () =>
+        MetalQueue.Create(Device.Value));
 
-    private static void Run(Action<nint> encode)
+    private static void Run(Action<MetalCommandBuffer> encode)
     {
-        var command = MetalNative.Send(OrderQueue.Value, MetalNative.Selector("commandBuffer"));
+        var command = OrderQueue.Value.NewCommandBuffer();
         encode(command);
-        MetalNative.SendVoid(command, MetalNative.Selector("commit"));
-        MetalNative.SendVoid(command, MetalNative.Selector("waitUntilCompleted"));
-        Assert.Equal(0, MetalNative.Send(command, MetalNative.Selector("error")));
+        command.Commit();
+        command.WaitUntilCompleted();
+        Assert.Equal(0, command.Error());
     }
 }

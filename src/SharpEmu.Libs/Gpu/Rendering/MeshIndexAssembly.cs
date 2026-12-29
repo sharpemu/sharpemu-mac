@@ -137,8 +137,8 @@ internal static class MeshIndexAssembly
         return false;
     }
 
-    // The widest path the JIT lowers to hardware here: AVX2 on a native x64 host, NEON on arm64 (the GPU host) and
-    // SSE under Rosetta 2, which has no AVX. Each wider path finishes with the narrower ones, then the scalar tail.
+    // The widest path the JIT lowers to hardware here: AVX2 on a native x64 host, NEON on arm64 and
+    // SSE on an x64 host without AVX2. Each wider path finishes with the narrower ones, then the scalar tail.
     internal static WidenPath PreferredPath =>
         Vector256.IsHardwareAccelerated ? WidenPath.Vector256 :
         Vector128.IsHardwareAccelerated ? WidenPath.Vector128 : WidenPath.Scalar;

@@ -3,6 +3,7 @@
 
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
@@ -14,7 +15,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 // translations between the neutral vocabulary and Metal.
 public sealed class MetalV2HostTests
 {
-    // Every complete group of three is one rectangle (one patch); a trailing incomplete
+    // Every complete group of three is one rectangle; a trailing incomplete
     // group draws nothing.
     [Theory]
     [InlineData(0u, 0u)]
@@ -25,9 +26,9 @@ public sealed class MetalV2HostTests
     [InlineData(5u, 1u)]
     [InlineData(6u, 2u)]
     [InlineData(300u, 100u)]
-    public void ARectangleListDrawsOnePatchPerCompleteRectangle(uint count, uint patches)
+    public void ARectangleListDrawsEveryCompleteRectangle(uint count, uint rectangles)
     {
-        Assert.Equal(patches, MetalV2Formats.RectanglePatchCount(count));
+        Assert.Equal(rectangles, MetalV2Formats.RectangleCount(count));
     }
 
     [Fact]
@@ -214,6 +215,13 @@ public sealed class MetalV2HostTests
             Assert.True(last > first);
         }
     }
+
+    [Theory]
+    [InlineData(0x100u, 0x380u, 1.0f, 3.5f)]
+    [InlineData(0x300u, 0x100u, 3.0f, 3.0f)]
+    [InlineData(0u, 0u, 0.0f, 0.0f)]
+    public void ASamplersLargestLevelIsNeverBelowItsSmallest(uint min, uint max, float smallest, float largest) =>
+        Assert.Equal((smallest, largest), MetalV2Formats.SamplerLodRange(new SamplerDescriptorWords([0, min | (max << 12), 0, 0])));
 
     [Fact]
     public void AnUnmappedImageFormatSubstitutesTheSizeEquivalentOne()

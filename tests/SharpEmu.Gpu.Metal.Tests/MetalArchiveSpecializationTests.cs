@@ -92,19 +92,19 @@ public sealed unsafe class MetalArchiveSpecializationTests(ITestOutputHelper out
         nint error = 0;
         var state = MetalNative.Send(device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
         if (state == 0) return 0xDEAD;
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var buffer = MetalNative.SendNewBuffer(device, MetalNative.Selector("newBufferWithLength:options:"), 64, 0);
         var words = (uint*)MetalNative.Send(buffer, MetalNative.Selector("contents"));
         words[0] = 5;
-        var commands = MetalNative.Send(queue, MetalNative.Selector("commandBuffer"));
-        var encoder = MetalNative.Send(commands, MetalNative.Selector("computeCommandEncoder"));
-        MetalNative.SendVoid(encoder, MetalNative.Selector("setComputePipelineState:"), state);
-        MetalNative.SendSetBuffer(encoder, MetalNative.Selector("setBuffer:offset:atIndex:"), buffer, 0, 0);
-        MetalNative.SendDispatch(encoder, MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:"),
+        var commands = queue.NewCommandBuffer();
+        var encoder = commands.ComputeEncoder();
+        encoder.SetComputePipelineState(state);
+        encoder.SetBuffer(MetalStage.Compute, buffer, 0, 0);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = 1, Height = 1, Depth = 1 });
-        MetalNative.SendVoid(encoder, MetalNative.Selector("endEncoding"));
-        MetalNative.SendVoid(commands, MetalNative.Selector("commit"));
-        MetalNative.SendVoid(commands, MetalNative.Selector("waitUntilCompleted"));
+        encoder.EndEncoding();
+        commands.Commit();
+        commands.WaitUntilCompleted();
         return words[0];
     }
 

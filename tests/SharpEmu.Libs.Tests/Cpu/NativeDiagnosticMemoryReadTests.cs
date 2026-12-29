@@ -37,7 +37,7 @@ public sealed class NativeDiagnosticMemoryReadTests
     [Fact]
     public void MacOsDiagnosticReadsRespectNativePageProtection()
     {
-        if (!OperatingSystem.IsMacOS() || RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
+        if (!OperatingSystem.IsMacOS()) return;
 
         var memory = HostPlatform.Current.Memory;
         var size = (ulong)Environment.SystemPageSize;

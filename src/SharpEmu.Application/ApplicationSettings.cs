@@ -91,6 +91,9 @@ public sealed class ApplicationSettings
 
     public string PssrQuality { get; set; } = "Off";
 
+    /// <summary>MetalFX shows a generated frame between every two frames of a game that is upscaled (macOS only).</summary>
+    public bool FrameInterpolation { get; set; }
+
     /// <summary>Publish launcher/game status to Discord Rich Presence.</summary>
     public bool DiscordRichPresence { get; set; } = true;
 
@@ -100,7 +103,7 @@ public sealed class ApplicationSettings
 
     /// <summary>
     /// Run games in a sandbox: a Windows AppContainer, or on macOS a Seatbelt profile the game process applies to
-    /// itself (with the GPU in its own process). Off by default; SHARPEMU_SANDBOX=0/1 in the
+    /// itself. Off by default; SHARPEMU_SANDBOX=0/1 in the
     /// environment overrides it (<c>SharpEmu.HLE.Host.Sandbox.SandboxLaunchPolicy</c>).
     /// </summary>
     public bool RunInSandbox { get; set; }

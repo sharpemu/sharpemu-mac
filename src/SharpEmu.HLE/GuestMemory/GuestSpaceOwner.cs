@@ -83,12 +83,6 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
     public ulong BackingSize => _views.Size;
 
-    /// <summary>What another process needs to map the backing; null unless the host made it shareable.</summary>
-    public GuestBackingExport? BackingExport => _views.BackingExport;
-
-    /// <summary>The shared table of the backing's views; null unless the backing is shareable.</summary>
-    public GuestViewTable? ViewTable => _views.ViewTable;
-
     public CpuMappedPublicationPreparationResult TryPrepareMappedReadValidation(CpuMappedCopyObservation original,
         out CpuMappedReadValidation? validation)
     {
@@ -951,29 +945,38 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
             return;
         }
 
-        foreach (var (address, size) in ExcludeDriverAperture(UserAddressStart, UserAddressEnd))
+        // Programs and the stacks of guest threads are in the application area on a host that keeps their usual addresses.
+        // They are mapped at an address of their own, which has to be free then.
+        var images = new HostAddressRange(GuestMemoryLayout.ImageBase, GuestMemoryLayout.ImageAreaBytes);
+        var stacks = new HostAddressRange(GuestMemoryLayout.StackAreaStart, GuestMemoryLayout.StackAreaBytes);
+        foreach (var (address, size) in ExcludeDriverAperture(UserAddressStart, UserAddressEnd)
+                     .SelectMany(range => Exclude(images, range.Address, range.Address + range.Size))
+                     .SelectMany(range => Exclude(stacks, range.Address, range.Address + range.Size)))
         {
             ReserveFreeRanges(address, address + size);
         }
     }
 
-    private IEnumerable<(ulong Address, ulong Size)> ExcludeDriverAperture(ulong start, ulong end)
+    private IEnumerable<(ulong Address, ulong Size)> ExcludeDriverAperture(ulong start, ulong end) =>
+        Exclude(_driverAperture, start, end);
+
+    private static IEnumerable<(ulong Address, ulong Size)> Exclude(HostAddressRange? excluded, ulong start, ulong end)
     {
-        if (_driverAperture is not { } aperture || aperture.Address >= end || aperture.Address + aperture.Size <= start)
+        if (excluded is not { } hole || hole.Address >= end || hole.Address + hole.Size <= start)
         {
             yield return (start, end - start);
             yield break;
         }
 
-        if (aperture.Address > start)
+        if (hole.Address > start)
         {
-            yield return (start, aperture.Address - start);
+            yield return (start, hole.Address - start);
         }
 
-        var apertureEnd = aperture.Address + aperture.Size;
-        if (apertureEnd < end)
+        var holeEnd = hole.Address + hole.Size;
+        if (holeEnd < end)
         {
-            yield return (apertureEnd, end - apertureEnd);
+            yield return (holeEnd, end - holeEnd);
         }
     }
 
@@ -1082,11 +1085,8 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
                     ? explicitHost.ChangeDerivedAccess(start, stop - start, originalGuestAccess.Value, protection, ordinaryEnrollment)
                     : _host.ChangeAccess(start, stop - start, protection);
                 if (!changed) return false;
-                // A shareable backing logs it for the process that replicates its views.
-                if (range.Kind == RangeKind.Backed) _views.ViewTable?.Protect(start, stop - start, protection);
-                // SYNC-e0a109650: upstream's range hint skips the walk next time; a backed range whose
-                // protection the view table replicates is never hinted, so the log above stays complete.
-                if (stop == end && (range.Kind != RangeKind.Backed || _views.ViewTable is null))
+                // SYNC-e0a109650: upstream's range hint skips the walk next time.
+                if (stop == end)
                 {
                     hint.Begin = range.Address;
                     hint.End = range.Address + range.Size;

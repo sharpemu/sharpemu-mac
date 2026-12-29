@@ -164,9 +164,9 @@ internal sealed class FrameTimeLog : IDisposable
 /// <summary>
 /// SHARPEMU_PRESENT_TIMES=&lt;path&gt;: the same per-frame timestamps as
 /// <see cref="FrameTimeLog"/>, taken where the renderer takes a guest flip off its command
-/// stream instead of where the guest requests it. Under the two-process split the two differ:
-/// the guest can run ahead of a busy GPU process and be held back, so its flip requests come in
-/// bursts while the frames reach the screen at the renderer's own pace.
+/// stream instead of where the guest requests it. The two differ: the guest can run ahead of a
+/// busy GPU worker and be held back, so its flip requests come in bursts while the frames reach
+/// the screen at the renderer's own pace.
 /// </summary>
 public static class PresentTimeLog
 {
@@ -181,16 +181,14 @@ public static class PresentTimeLog
         }
     }
 
-    // Opened on the first presented frame, by the process that presents: under the split the
-    // guest process compiles the same presentation code without running it, and a log it had
-    // opened (with read-only sharing) would shut the GPU process out of the file.
+    // Opened on the first presented frame.
     private static class Holder
     {
         internal static readonly FrameTimeLog? Log;
 
         static Holder()
         {
-            // One file per process (<path>.<pid>): under the split both processes load this code.
+            // One file per process (<path>.<pid>).
             var path = SharpEmuPaths.ResolveDumpPath("SHARPEMU_PRESENT_TIMES", $"present-times-{DateTime.Now:yyyyMMdd-HHmmss}.txt");
             if (path is null)
             {

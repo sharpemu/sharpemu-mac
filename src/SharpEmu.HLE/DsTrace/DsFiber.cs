@@ -14,9 +14,9 @@ namespace SharpEmu.HLE.DsTrace;
 public static class DsFiber
 {
     // Runtime addresses of the three WaitForCounter switch sites (RA2).
-    public const ulong SiteSuspend = 0x80086d6ccUL;
-    public const ulong SiteResume = 0x80086f6d4UL;
-    public const ulong SiteMigrate = 0x80086f59bUL;
+    public static ulong SiteSuspend => GuestMemoryLayout.ImageBase + 0x86d6cc;
+    public static ulong SiteResume => GuestMemoryLayout.ImageBase + 0x86f6d4;
+    public static ulong SiteMigrate => GuestMemoryLayout.ImageBase + 0x86f59b;
 
     /// <summary>At sceFiberSwitch entry, before FiberRunCore.</summary>
     public static void BeginSwitch(CpuContext ctx)

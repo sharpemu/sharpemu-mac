@@ -1,12 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Iced.Intel;
-using SharpEmu.Cpu.DirectExecution.MacOS.X64;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 using Xunit;
 using static Iced.Intel.AssemblerRegisters;
 
@@ -15,8 +13,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 // Access faults of managed code on a thread that runs guest code: they are the runtime's, and the guest's stay ours.
 public sealed partial class BlockedWindowExecutionTests
 {
-    private const string MeasureVariable = "SHARPEMU_GUARD_FAULT_BENCH_OUTPUT";
-    private const ulong TrackedPage = 0x1000;
+    private const ulong TrackedPage = HostPage.Bytes;
 
     [Fact]
     public Task ANullDereferenceInAnImportFailsThatCallLikeAnyOtherException() =>
@@ -127,115 +124,4 @@ public sealed partial class BlockedWindowExecutionTests
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int Length(int[] values) => values.Length;
-
-    // Opt-in (SHARPEMU_GUARD_FAULT_BENCH_OUTPUT names the report): what a guest store to a guarded page costs with and
-    // without the native step in the signal's entry, in alternating blocks of one process.
-    [Fact]
-    public async Task GuardFaultCost()
-    {
-        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable(MeasureVariable)))
-        {
-            return;
-        }
-
-        await InWorker(nameof(GuardFaultCost), MeasureGuardFaults);
-    }
-
-    private static unsafe void MeasureGuardFaults(Guest guest)
-    {
-        const int pages = 64, blocks = 1200;
-        GuestImageWriteTracker.Configure(enabled: true);
-        var memory = guest.Map(pages * TrackedPage);
-        var store = guest.Emit(c =>
-        {
-            var again = c.CreateLabel();
-            c.Label(ref again);
-            c.mov(__qword_ptr[rdi], rsi);
-            c.add(rdi, (int)TrackedPage);
-            c.dec(rsi);
-            c.jne(again);
-            c.xor(eax, eax);
-            c.ret();
-        });
-        Span<nint> entries = [CurrentHandler(), PosixFaultBridge.CreateSignalTrampoline(emitNativeStep: null)];
-        List<double>[] costs = [[], []];
-        for (var block = 0; block < blocks + 4; block++)
-        {
-            // ABBA
-            var arm = (block & 3) is 1 or 2 ? 1 : 0;
-            SetHandler(entries[arm]);
-            for (var page = 0; page < pages; page++)
-            {
-                GuestImageWriteTracker.Track(memory + (ulong)page * TrackedPage, TrackedPage);
-            }
-
-            var started = Stopwatch.GetTimestamp();
-            guest.Call(store, memory, pages);
-            var elapsed = Stopwatch.GetElapsedTime(started);
-            for (var page = 0; page < pages; page++)
-            {
-                Assert.True(GuestImageWriteTracker.ConsumeDirty(memory + (ulong)page * TrackedPage));
-            }
-
-            if (block >= 4)
-            {
-                costs[arm].Add(elapsed.TotalNanoseconds / pages);
-            }
-        }
-
-        SetHandler(entries[0]);
-        // Each pair of neighbouring blocks has one of each kind, so the load of the machine drops out of the difference.
-        var differences = costs[0].Zip(costs[1], (with, without) => with - without).Order().ToArray();
-        File.AppendAllText(Environment.GetEnvironmentVariable(MeasureVariable)!, FormattableString.Invariant(
-            $"native step alone {TimeNativeStep(guest):F1} ns; with - without per fault: quartiles {differences[differences.Length / 4]:F0} / {differences[differences.Length / 2]:F0} / {differences[differences.Length * 3 / 4]:F0} ns\n"));
-        File.AppendAllLines(Environment.GetEnvironmentVariable(MeasureVariable)!, costs.Select((cost, arm) =>
-        {
-            cost.Sort();
-            return FormattableString.Invariant(
-                $"{(arm == 0 ? "with" : "without")} native step: {cost.Count * pages} faults, ns per fault: min {cost[0]:F0}, quartiles {cost[cost.Count / 4]:F0} / {cost[cost.Count / 2]:F0} / {cost[cost.Count * 3 / 4]:F0}");
-        }));
-    }
-
-    // On a routed thread and out of native code, as after a guest's fault.
-    private static unsafe double TimeNativeStep(Guest guest)
-    {
-        const int rounds = 20_000_000;
-        MacOSGuestFaultRouting.RouteGuestFaultsToSignals();
-        var loop = (delegate* unmanaged<int, int>)guest.Emit(c =>
-        {
-            var again = c.CreateLabel();
-            c.push(rbx);
-            c.mov(ebx, edi);
-            c.Label(ref again);
-            c.mov(edi, PosixSignalLayout.SigBus);
-            MacOSGuestFaultRouting.EmitReturnToRuntime(c);
-            c.test(eax, eax);
-            c.dec(ebx);
-            c.jne(again);
-            c.pop(rbx);
-            c.ret();
-        });
-        Assert.Equal(0, loop(rounds));
-        var started = Stopwatch.GetTimestamp();
-        Assert.Equal(0, loop(rounds));
-        return Stopwatch.GetElapsedTime(started).TotalNanoseconds / rounds;
-    }
-
-    private static unsafe nint CurrentHandler()
-    {
-        byte* action = stackalloc byte[PosixSignalLayout.SigactionSize];
-        Assert.Equal(0, PosixSignalLayout.Sigaction(PosixSignalLayout.SigBus, null, action));
-        return *(nint*)action;
-    }
-
-    private static unsafe void SetHandler(nint handler)
-    {
-        byte* action = stackalloc byte[PosixSignalLayout.SigactionSize];
-        foreach (var signal in new[] { PosixSignalLayout.SigBus, 11 })
-        {
-            Assert.Equal(0, PosixSignalLayout.Sigaction(signal, null, action));
-            *(nint*)action = handler;
-            Assert.Equal(0, PosixSignalLayout.Sigaction(signal, action, null));
-        }
-    }
 }

@@ -80,8 +80,6 @@ public static partial class VideoOutExports
 
     /// <summary>Flips the game has seen complete, on every port.</summary>
     public static long CompletedFlips => Interlocked.Read(ref _completedFlips);
-    // Where the buffers' holds are published for the split's GPU process (AgcBufferStateTable); null in one process.
-    private static AgcBufferStateTable? _agcBufferState;
 
     // The flip target of hosts that present without a GPU tick: a completed flip is presented at once.
     private sealed class CommandStreamFlipTarget : ICommandStreamFlipTarget
@@ -117,7 +115,6 @@ public static partial class VideoOutExports
         {
             var id = ++_nextFlipRequestId;
             _unpublishedGpuFlips.Add(id, (handle, bufferIndex));
-            PublishBufferStateLocked(handle, bufferIndex);
             return id;
         }
     }
@@ -158,19 +155,16 @@ public static partial class VideoOutExports
         FlipRequest request;
         lock (_stateGate)
         {
-            (int Handle, int Index) allocated = default;
-            if (allocatedId != 0 && !_unpublishedGpuFlips.Remove(allocatedId, out allocated))
+            if (allocatedId != 0 && !_unpublishedGpuFlips.Remove(allocatedId))
                 throw new InvalidOperationException("The GPU flip was cancelled before capture.");
 
             if (!_ports.TryGetValue(handle, out var port))
             {
-                if (allocatedId != 0) PublishBufferStateLocked(allocated.Handle, allocated.Index);
                 return OrbisVideoOutErrorInvalidHandle;
             }
 
             if (bufferIndex >= 0 && port.BufferSlots[bufferIndex].GroupIndex < 0)
             {
-                if (allocatedId != 0) PublishBufferStateLocked(allocated.Handle, allocated.Index);
                 return OrbisVideoOutErrorInvalidIndex;
             }
 
@@ -229,8 +223,6 @@ public static partial class VideoOutExports
                 NoteGpuQueuedFlipLocked(request);
             }
             if (!recordedEop) RefreshLabelLocked(port, bufferIndex);
-            if (allocatedId != 0 && allocated != (handle, bufferIndex))
-                PublishBufferStateLocked(allocated.Handle, allocated.Index);
         }
 
         if (bufferIndex >= 0 && TryGetDisplayBufferInfo(handle, bufferIndex, out var displayBuffer))
@@ -566,12 +558,7 @@ public static partial class VideoOutExports
     {
         lock (_stateGate)
         {
-            var unpublished = _unpublishedGpuFlips.Values.ToArray();
             _unpublishedGpuFlips.Clear();
-            foreach (var (handle, index) in unpublished)
-            {
-                PublishBufferStateLocked(handle, index);
-            }
 
             foreach (var request in _flipRequests.Values.ToArray())
             {
@@ -586,8 +573,7 @@ public static partial class VideoOutExports
     {
         lock (_stateGate)
         {
-            if (_unpublishedGpuFlips.Remove(requestId, out var unpublished))
-                PublishBufferStateLocked(unpublished.Handle, unpublished.Index);
+            _ = _unpublishedGpuFlips.Remove(requestId);
             if (_flipRequests.TryGetValue(requestId, out var request))
             {
                 CancelFlipLocked(request);
@@ -698,7 +684,6 @@ public static partial class VideoOutExports
 
             request.ReleaseOrder = ++_lastReleaseOrder;
             info = new(request.Handle, request.BufferIndex, request.FlipMode, request.FlipArg);
-            _agcBufferState?.PublishEopOrder(_lastReleaseOrder);
             RefreshLabelLocked(_ports[request.Handle], request.BufferIndex);
             return true;
         }
@@ -729,59 +714,12 @@ public static partial class VideoOutExports
 
     private static void RefreshLabelLocked(VideoOutPortState port, int index)
     {
-        PublishBufferStateLocked(port.Handle, index);
         if (port.Labels == 0 || index < 0) return;
         Span<byte> bytes = stackalloc byte[sizeof(ulong)];
         System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(bytes,
             BufferHeldLocked(port, index, ulong.MaxValue, ulong.MaxValue) ? 1ul : 0ul);
         if (!port.LabelMemory!.TryWrite(port.Labels + (uint)(index * sizeof(ulong)), bytes))
             throw new InvalidOperationException("Cannot publish the display buffer label.");
-    }
-
-    // Caller holds the state gate. Publishes one buffer's hold for the split's GPU process: the same answer
-    // BufferHeldLocked gives, for any thresholds (AgcBufferStateTable).
-    private static void PublishBufferStateLocked(int handle, int index)
-    {
-        if (_agcBufferState is not { } table || index is < 0 or >= MaxDisplayBuffers || !_ports.ContainsKey(handle)) return;
-        ulong minimumRelease = 0, minimumRequest = 0;
-        foreach (var request in _flipRequests.Values)
-        {
-            if (request.Handle != handle || request.BufferIndex != index || request.Outcome != FlipOutcome.Pending) continue;
-            if (request.RecordedEop)
-            {
-                if (request.ReleaseOrder != 0 && (minimumRelease == 0 || request.ReleaseOrder < minimumRelease))
-                    minimumRelease = request.ReleaseOrder;
-            }
-            else if (minimumRequest == 0 || request.RequestId < minimumRequest)
-            {
-                minimumRequest = request.RequestId;
-            }
-        }
-        foreach (var pending in _unpublishedGpuFlips)
-        {
-            if (pending.Value == (handle, index) && (minimumRequest == 0 || pending.Key < minimumRequest))
-                minimumRequest = pending.Key;
-        }
-        table.PublishBuffer(handle, index, minimumRelease, minimumRequest);
-    }
-
-    // Publishes every buffer's hold and the release order into the table, and keeps it published until detached (null).
-    internal static void AttachAgcBufferState(AgcBufferStateTable? table)
-    {
-        lock (_stateGate)
-        {
-            _agcBufferState = table;
-            if (table is null) return;
-            table.Clear();
-            table.PublishEopOrder(_lastReleaseOrder);
-            foreach (var handle in _ports.Keys)
-            {
-                for (var index = 0; index < MaxDisplayBuffers; index++)
-                {
-                    PublishBufferStateLocked(handle, index);
-                }
-            }
-        }
     }
 
     internal static bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId)

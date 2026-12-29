@@ -12,8 +12,7 @@ using SyntheticGuest = SharpEmu.Libs.Tests.Cpu.GuestSignalDeliveryNativeTests.Sy
 namespace SharpEmu.Libs.Tests.Cpu;
 
 /// <summary>
-/// Guest code that runs `int 0x41`, natively and with the real fault handler, each case in a worker process of its own.
-/// Plain arm64 `dotnet test` returns early: run these with the x64 SDK (docs/macos/testing.md).
+/// Guest code that runs `int 0x41`, translated and with the real fault handler, each case in a worker process of its own.
 /// </summary>
 public sealed class GuestBreakNativeTests
 {
@@ -21,7 +20,7 @@ public sealed class GuestBreakNativeTests
     private const string Returned = "[GUEST-BREAK] the guest went on";
 
     private static bool IsSupportedHost =>
-        RuntimeInformation.ProcessArchitecture == Architecture.X64 && OperatingSystem.IsMacOS();
+        GuestExecution.IsAvailable && OperatingSystem.IsMacOS();
 
     private static bool IsWorker => string.Equals(
         Environment.GetEnvironmentVariable(Gen5NativeReturnSmokeTests.WorkerEnvironmentVariable), "1", StringComparison.Ordinal);
@@ -49,7 +48,6 @@ public sealed class GuestBreakNativeTests
             Assert.Single(Matches(output, "The game stopped itself with int 0x41 at "));
             Assert.Single(Matches(output, " again, 64 times so far."));
             Assert.Empty(Matches(output, "NATIVE EXCEPTION CAUGHT"));
-            Assert.Contains(" int=0x41 rsp=", output, StringComparison.Ordinal);
             Assert.Contains("sceSaveDataDeleteTransactionResource = 0x809F001B (x3, managed ", output, StringComparison.Ordinal);
             Assert.Contains("rdi=0x7 rsi=0x8 rdx=0x9 rcx=0xA r8=0xB r9=0xC to 0xABCDEF", output, StringComparison.Ordinal);
             return;

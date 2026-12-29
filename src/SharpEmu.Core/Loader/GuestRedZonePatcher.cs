@@ -9,8 +9,7 @@ using SharpEmu.HLE;
 
 namespace SharpEmu.Core.Loader;
 
-// Protect the guest red zone from host exception writes on Windows and macOS.
-// Split unaligned vector stores when Rosetta requires smaller memory accesses.
+// Protect the guest red zone from host exception writes on Windows.
 internal static partial class GuestRedZonePatcher
 {
     private const int GuestRedZoneBytes = 128;
@@ -129,9 +128,8 @@ internal static partial class GuestRedZonePatcher
 
         var protectRedZone = (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) &&
             !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_DISABLE_RED_ZONE_PATCH"), "1", StringComparison.Ordinal);
-        var splitVectorStores = RosettaVectorStorePatch.IsRequired;
         var rewriteInstructions = ShaInstructionRewrite.IsRequired || Sse4aRewrite.IsRequired || CacheLineRewrite.IsRequired || RdtscRewrite.IsRequired;
-        if (!protectRedZone && !splitVectorStores && !rewriteInstructions)
+        if (!protectRedZone && !rewriteInstructions)
         {
             return default;
         }
@@ -142,7 +140,7 @@ internal static partial class GuestRedZonePatcher
         var large = executableBytes >= LargeExecutableBytes;
         var cachePath = imageData.IsEmpty
             ? null
-            : PatchCachePath(imageData, appliedPatchIds, protectRedZone, splitVectorStores, memory, programHeaders, imageBase, cacheDirectory);
+            : PatchCachePath(imageData, appliedPatchIds, protectRedZone, memory, programHeaders, imageBase, cacheDirectory);
         List<PatchSite> sites = [];
         List<TscTrapSite> trapSites = [];
         var scan = default(PatchResult);
@@ -165,7 +163,7 @@ internal static partial class GuestRedZonePatcher
             }
 
             sites = CollectPatchSites(
-                memory, programHeaders, imageBase, functionMap, protectRedZone, splitVectorStores, rewriteInstructions, out scan,
+                memory, programHeaders, imageBase, functionMap, protectRedZone, rewriteInstructions, out scan,
                 out trapSites, large ? new Progress($"{hostName} red-zone scan", functionMap.Total) : null);
             sites.Sort(static (left, right) => left.Address.CompareTo(right.Address));
             if (cachePath is not null)
@@ -195,7 +193,7 @@ internal static partial class GuestRedZonePatcher
         {
             // Reserve relocation expansion, stack guards, and alignment for each span.
             var relocatedInstructionCount = site.Instructions.Count + (site.TerminalBranch.HasValue ? 1 : 0);
-            requiredBytes = checked(requiredBytes + 32UL + (ulong)relocatedInstructionCount * (splitVectorStores ? 64UL : 32UL));
+            requiredBytes = checked(requiredBytes + 32UL + (ulong)relocatedInstructionCount * 32UL);
         }
         requiredBytes = AlignUp(checked(requiredBytes +
             (ulong)scan.ShaInstructionCount * ShaInstructionRewrite.MaximumExpansionBytes +
@@ -239,7 +237,7 @@ internal static partial class GuestRedZonePatcher
                 continue;
             }
 
-            if (!TryPatchSite(memory, site, ref trampolineCursor, trampolineEnd, splitVectorStores, rewriteInstructions))
+            if (!TryPatchSite(memory, site, ref trampolineCursor, trampolineEnd, rewriteInstructions))
             {
                 failed++;
                 continue;
@@ -281,7 +279,7 @@ internal static partial class GuestRedZonePatcher
             $"stack_after={result.StackRefusals} too_short={result.TooShortRefusals} " +
             $"indirect_branch={result.IndirectBranchRefusals}) " +
             $"jump_table_budget={result.JumpTableBudgetRefusals} " +
-            $"rosetta_vector_stores={result.VectorStoreCount} sha_rewrites={result.ShaInstructionCount} " +
+            $"sha_rewrites={result.ShaInstructionCount} " +
             $"trampolines=0x{trampolineBase:X16}+0x{result.TrampolineBytes:X} " +
             $"cache={cacheStatus} ms={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}.");
         if (Sse4aRewrite.IsRequired)
@@ -307,7 +305,6 @@ internal static partial class GuestRedZonePatcher
         ulong imageBase,
         FunctionMap functionMap,
         bool protectRedZone,
-        bool splitVectorStores,
         bool rewriteInstructions,
         out PatchResult result,
         out List<TscTrapSite> trapSites,
@@ -320,7 +317,6 @@ internal static partial class GuestRedZonePatcher
         var functionCount = 0;
         var redZoneFunctionCount = 0;
         var instructionCount = 0;
-        var vectorStoreCount = 0;
         var unrelocatableSites = 0;
         var refusalCounts = new int[6];
         var shaInstructionCount = 0;
@@ -375,7 +371,7 @@ internal static partial class GuestRedZonePatcher
                     : 0;
                 tscCandidates += tscReads;
                 var rewritesHere = ShaInstructionRewrite.IsRequired || Sse4aRewrite.IsRequired || CacheLineRewrite.IsRequired || tscReads != 0;
-                if (!usesRedZone && !splitVectorStores && !rewritesHere)
+                if (!usesRedZone && !rewritesHere)
                 {
                     continue;
                 }
@@ -418,7 +414,7 @@ internal static partial class GuestRedZonePatcher
                 var instruction = decoded[instructionIndex].Instruction;
                 var isRewriteSite = rewriteInstructions && CanRewriteInstruction(instruction);
                 if (!isRewriteSite &&
-                    ((!usesRedZone && !(splitVectorStores && RosettaVectorStorePatch.RequiresStoreSplit(instruction))) ||
+                    (!usesRedZone ||
                      !IsFaultableGuestMemoryInstruction(instruction)))
                 {
                     continue;
@@ -453,10 +449,6 @@ internal static partial class GuestRedZonePatcher
 
                 sites.Add(span);
                 lastSiteEnd = span.Address + (ulong)span.ByteLength;
-                if (splitVectorStores)
-                {
-                    vectorStoreCount += span.Instructions.Count(static instruction => RosettaVectorStorePatch.RequiresStoreSplit(instruction));
-                }
                 if (rewriteInstructions)
                 {
                     shaInstructionCount += span.Instructions.Count(static instruction =>
@@ -478,7 +470,6 @@ internal static partial class GuestRedZonePatcher
             RedZoneFunctions = redZoneFunctionCount,
             Instructions = instructionCount,
             CandidateSites = sites.Count,
-            VectorStoreCount = vectorStoreCount,
             UnrelocatableSites = unrelocatableSites,
             ControlFlowRefusals = refusalCounts[(int)SpanRefusal.ControlFlow],
             BranchTargetRefusals = refusalCounts[(int)SpanRefusal.BranchTargetAfter],
@@ -2250,7 +2241,6 @@ internal static partial class GuestRedZonePatcher
         PatchSite site,
         ref ulong trampolineCursor,
         ulong trampolineEnd,
-        bool splitVectorStores,
         bool rewriteInstructions)
     {
         // A span that starts before the faulting instruction may relocate an
@@ -2271,7 +2261,7 @@ internal static partial class GuestRedZonePatcher
         var core = prefix is null
             ? site.Instructions
             : site.Instructions.Skip(site.CoreStart).Take(site.CoreCount).ToList();
-        var instructions = splitVectorStores ? RosettaVectorStorePatch.SplitVectorStores(core) : core;
+        var instructions = core;
         if (rewriteInstructions)
         {
             instructions = ExpandRewrites(instructions);
@@ -2446,8 +2436,6 @@ internal static partial class GuestRedZonePatcher
         public int Instructions { get; init; }
 
         public int CandidateSites { get; init; }
-
-        public int VectorStoreCount { get; init; }
 
         public int ShaInstructionCount { get; init; }
 

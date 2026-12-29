@@ -1,23 +1,19 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#if SHARPEMU_CPU_MACOS_X64 || SHARPEMU_CPU_LINUX_X64
+#if SHARPEMU_CPU_LINUX_X64
 using System.Runtime.InteropServices;
 using Iced.Intel;
 using SharpEmu.HLE;
 using Xunit;
 using static Iced.Intel.AssemblerRegisters;
-#if SHARPEMU_CPU_MACOS_X64
-using Bridge = SharpEmu.Cpu.DirectExecution.MacOS.X64.PosixFaultBridge;
-#else
 using Bridge = SharpEmu.Cpu.DirectExecution.Linux.X64.PosixFaultBridge;
-#endif
 
 namespace SharpEmu.Libs.Tests.Cpu;
 
 /// <summary>
 /// The signal trampoline's floating-point switch: a guest that faults runs with the console's MXCSR (0x9FC0,
-/// flush-to-zero and denormals-are-zero) and, on macOS and under Rosetta, the signal handler starts with it. The
+/// flush-to-zero and denormals-are-zero), and the signal handler can start with it. The
 /// trampoline's prologue must hand the managed handler the host's MXCSR and x87 control word and its epilogue must put
 /// the interrupted ones back. Runs the exact emitted sequence around a probe, without a signal.
 /// </summary>
@@ -26,7 +22,7 @@ public sealed unsafe class PosixSignalFloatingPointTests
     private const uint GuestMxcsr = CpuContext.InitialMxcsr;
     private const ushort GuestFpuControlWord = 0x027F;
 
-    [NativeX64Fact]
+    [Fact]
     public void TheHandlerRunsWithTheHostFloatingPointControlAndTheGuestsComeBack()
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)

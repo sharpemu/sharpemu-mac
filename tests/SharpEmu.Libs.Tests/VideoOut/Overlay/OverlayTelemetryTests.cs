@@ -167,20 +167,20 @@ public sealed class OverlayTelemetryTests : IDisposable
             .Where(segment => segment.Lane == OverlayLane.GuestMain).ToArray();
     }
 
-    // A thread inside a call, not parked (a host wait, a long export), and the two processes of the split.
+    // A thread inside a call, not parked (a host wait, a long export).
     [Fact]
-    public void ACallThatHasNotReturnedIsPublishedToTheGpuProcess()
+    public void ACallThatHasNotReturnedIsKnownUntilItDoes()
     {
-        var calls = new List<(long Start, long End, int Import, OverlayLane Lane)>();
+        var calls = new List<(long Start, long End, int Import)>();
         var now = Stopwatch.GetTimestamp();
         var outer = OverlayTelemetry.EnterHleCall(903, now);
         var inner = OverlayTelemetry.EnterHleCall(904, now + Ms);
         OverlayTelemetry.LeaveHleCall(inner);
-        var open = OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, calls);
+        var open = OverlayTelemetry.TakeCallsForTests(OverlayTelemetry.CurrentThreadIdForTests, calls);
         Assert.Equal(903, open.Import);
-        Assert.InRange(open.StartTicks - now, -Ms / 100, Ms / 100);
+        Assert.Equal(now, open.StartTicks);
         OverlayTelemetry.LeaveHleCall(outer);
-        Assert.Equal(0, OverlayTelemetry.RoundTripForTests(OverlayTelemetry.CurrentThreadIdForTests, (_, _) => { }, calls).StartTicks);
+        Assert.Equal(0, OverlayTelemetry.TakeCallsForTests(OverlayTelemetry.CurrentThreadIdForTests, calls).StartTicks);
         Assert.Empty(calls);
     }
 
@@ -497,9 +497,9 @@ public sealed class OverlayTelemetryTests : IDisposable
     }
 
     [Fact]
-    public void TheBridgeCarriesTheBlockedPartOfEachImportAndCall()
+    public void OnlyAMostlyBlockedLongCallCarriesTheWaitFlag()
     {
-        const int import = 4001; // touched by no other test, so the guest totals are this thread's alone
+        const int import = 4001;
         OverlayTelemetry.DataSource.SetCaptureDemand(OverlayCaptureDemand.HleCalls | OverlayCaptureDemand.Timeline);
         ulong recorderId = 0;
         var recorder = new Thread(() =>
@@ -514,24 +514,12 @@ public sealed class OverlayTelemetryTests : IDisposable
         recorder.Start();
         recorder.Join();
 
-        var seen = 0;
-        var calls = new List<(long Start, long End, int Import, OverlayLane Lane)>();
-        OverlayTelemetry.RoundTripForTests(recorderId, (index, delta) =>
-        {
-            if (index != import) return;
-            seen++;
-            Assert.Equal(9f, delta.MainMs, 2);
-            Assert.Equal(6f, delta.MainBlockedMs, 2);
-            Assert.Equal(2, delta.MainCalls);
-            Assert.Equal(0f, delta.WorkerMs);
-            Assert.Equal(0f, delta.WorkerBlockedMs);
-        }, calls);
-        Assert.Equal(1, seen);
+        var calls = new List<(long Start, long End, int Import)>();
+        OverlayTelemetry.TakeCallsForTests(recorderId, calls);
 
         // Both calls are long; only the mostly blocked one carries the flag the timeline draws as a wait.
         var mine = calls.Where(call => (call.Import & ~OverlayTelemetry.MostlyBlockedCall) == import).ToArray();
         Assert.Equal(2, mine.Length);
-        Assert.All(mine, call => Assert.Equal(OverlayLane.GuestMain, call.Lane));
         var flagged = Assert.Single(mine, call => (call.Import & OverlayTelemetry.MostlyBlockedCall) != 0);
         Assert.Equal(8.0, (flagged.End - flagged.Start) * 1000.0 / Stopwatch.Frequency, 1);
     }

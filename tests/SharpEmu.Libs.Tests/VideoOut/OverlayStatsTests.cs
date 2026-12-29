@@ -26,64 +26,40 @@ public sealed class OverlayStatsTests
     }
 
     [Fact]
-    public void SamplerUsesCpuTimeDeltasOfBothProcesses()
+    public void TheSamplerUsesTheCpuTimeOfEachWindow()
     {
-        var guestCpu = 100.0;
-        var gpuCpu = 10.0;
-        var sampler = new OverlayResourceSampler(7, 8, 10, pid => pid == 7
-            ? new ProcessUsage(guestCpu, 4 * GiB)
-            : new ProcessUsage(gpuCpu, 2 * GiB));
-
-        guestCpu += 3.0; // three cores' worth over a one second window
-        gpuCpu += 0.8;
+        var cpu = 100.0;
+        var sampler = new OverlayResourceSampler(10, () => new ProcessUsage(cpu, 4 * GiB));
+        cpu += 3.0; // three cores' worth over a one second window
         var sample = sampler.Sample(1.0);
+        Assert.Equal(30.0, sample.CpuPercent, 9);
+        Assert.Equal(4 * GiB, sample.FootprintBytes);
 
-        Assert.True(sample.Split);
-        Assert.Equal(30.0, sample.GuestCpuPercent, 9);
-        Assert.Equal(8.0, sample.GpuProcessCpuPercent, 9);
-        Assert.Equal(38.0, sample.TotalCpuPercent, 9);
-        Assert.Equal(6 * GiB, sample.TotalFootprintBytes);
-
-        guestCpu += 1.0; // the next window is measured from this reading, not from startup
-        var next = sampler.Sample(2.0);
-        Assert.Equal(5.0, next.GuestCpuPercent, 9);
-        Assert.Equal(0.0, next.GpuProcessCpuPercent, 9);
+        cpu += 1.0; // the next window is measured from this reading, not from startup
+        Assert.Equal(5.0, sampler.Sample(2.0).CpuPercent, 9);
     }
 
     [Fact]
-    public void SingleProcessSamplerReportsOnlyItself()
+    public void AnUnreadableProcessIsReportedAsUnknownNotZero()
     {
-        var cpu = 0.0;
-        var sampler = new OverlayResourceSampler(0, 8, 4, _ => new ProcessUsage(cpu, GiB));
-        cpu = 1.0;
+        var sampler = new OverlayResourceSampler(10, () => null);
         var sample = sampler.Sample(1.0);
-        Assert.False(sample.Split);
-        Assert.Equal(25.0, sample.TotalCpuPercent, 9);
-        Assert.Equal(GiB, sample.TotalFootprintBytes);
-    }
-
-    [Fact]
-    public void AnUnreadableGuestIsReportedAsUnknownNotZero()
-    {
-        var sampler = new OverlayResourceSampler(7, 8, 10, pid => pid == 7 ? null : new ProcessUsage(0, GiB));
-        var sample = sampler.Sample(1.0);
-        Assert.True(double.IsNaN(sample.GuestCpuPercent));
-        Assert.True(double.IsNaN(sample.TotalCpuPercent));
-        Assert.Null(sample.TotalFootprintBytes);
+        Assert.True(double.IsNaN(sample.CpuPercent));
+        Assert.Null(sample.FootprintBytes);
         Assert.Contains("CPU ? · GPU N/A · RAM N/A", OverlayText.FormatTitle(new OverlayStats(0, 0, 0, sample, double.NaN, null, 0)));
     }
 
     [Fact]
-    public void FirstReadingOfAProcessThatAppearedLateHasNoBaseline()
+    public void TheFirstReadingThatSucceedsHasNoBaseline()
     {
         var available = false;
         var cpu = 5.0;
-        var sampler = new OverlayResourceSampler(7, 8, 10, pid => pid == 7 && !available ? null : new ProcessUsage(cpu, 0));
-        Assert.True(double.IsNaN(sampler.Sample(1.0).GuestCpuPercent));
+        var sampler = new OverlayResourceSampler(10, () => available ? new ProcessUsage(cpu, 0) : null);
+        Assert.True(double.IsNaN(sampler.Sample(1.0).CpuPercent));
         available = true;
-        Assert.True(double.IsNaN(sampler.Sample(1.0).GuestCpuPercent));
+        Assert.True(double.IsNaN(sampler.Sample(1.0).CpuPercent));
         cpu += 1.0;
-        Assert.Equal(10.0, sampler.Sample(1.0).GuestCpuPercent, 9);
+        Assert.Equal(10.0, sampler.Sample(1.0).CpuPercent, 9);
     }
 
     [Theory]
@@ -111,7 +87,7 @@ public sealed class OverlayStatsTests
     [Fact]
     public void TitleShowsEveryFieldInOneFormat()
     {
-        var resources = new ResourceSample(true, 38.0, 30.0, 8.0, (ulong)(2.9 * GiB), (ulong)(3.2 * GiB));
+        var resources = new ResourceSample(38.0, (ulong)(6.1 * GiB));
         var stats = new OverlayStats(26.8, 1920, 1080, resources, 71.2, (ulong)(4.8 * GiB), 397);
         Assert.Equal(
             "26.8 FPS (37.3 ms) · 1920×1080 · CPU 38% · GPU 71% · RAM 6.1 GB · VRAM 4.8 GB · 00:06:37",
@@ -121,7 +97,7 @@ public sealed class OverlayStatsTests
     [Fact]
     public void TitleOmitsWhatIsNotKnown()
     {
-        var resources = new ResourceSample(false, 3.0, double.NaN, 3.0, null, 800 * MiB);
+        var resources = new ResourceSample(3.0, 800 * MiB);
         var stats = new OverlayStats(0, 0, 0, resources, double.NaN, null, 0);
         Assert.Equal(
             "0.0 FPS · CPU 3% · GPU N/A · RAM 800 MB · 00:00:00",
@@ -135,7 +111,7 @@ public sealed class OverlayStatsTests
         try
         {
             CultureInfo.CurrentCulture = new CultureInfo("de-DE");
-            var resources = new ResourceSample(true, 38.0, 30.0, 8.0, 3 * GiB, 3 * GiB);
+            var resources = new ResourceSample(38.0, 6 * GiB);
             var title = OverlayText.FormatTitle(new OverlayStats(26.8, 0, 0, resources, 50, null, 0));
             Assert.StartsWith("26.8 FPS (37.3 ms) · CPU 38%", title);
             Assert.Contains("RAM 6.0 GB", title);

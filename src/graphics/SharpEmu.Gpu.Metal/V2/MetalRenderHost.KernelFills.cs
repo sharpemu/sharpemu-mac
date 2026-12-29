@@ -588,9 +588,9 @@ internal sealed partial class MetalRenderHost
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.GuestCopy);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(context.CommandBuffer, MetalProfiledEncoder.Blit, "kernel-copy-verify")
-            : MetalNative.Send(context.CommandBuffer, SelBlitEncoder);
+            : context.CommandBuffer.BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             MetalNative.SendVoid(buffer, SelKernelCheckRelease);
             Interlocked.Increment(ref _kernelCopyDestinationSkipped);
@@ -600,12 +600,12 @@ internal sealed partial class MetalRenderHost
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            MetalNative.SendCopyBuffer(encoder, SelCopyBuffer, window.Buffer, (nuint)window.Offset, buffer, 0, (nuint)size);
+            encoder.CopyBuffer(window.Buffer, (nuint)window.Offset, buffer, 0, (nuint)size);
         }
         finally
         {
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
 
         check.Before = buffer;

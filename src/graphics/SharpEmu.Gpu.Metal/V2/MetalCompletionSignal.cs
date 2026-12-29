@@ -14,38 +14,16 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// this process on a GPU signal, which left the completion path a one-millisecond
 /// poll: measured at two to five milliseconds of latency per host wait, and a wait
 /// that outlived the poll deadline cost a quarter of a second. A completion handler
-/// is a real wakeup, and it needs no per-buffer object: the block is a global literal
-/// (<c>_NSConcreteGlobalBlock</c>, <c>BLOCK_IS_GLOBAL</c>) whose <c>invoke</c> is an
-/// <see cref="UnmanagedCallersOnlyAttribute"/> function, built once and handed to
-/// every <c>addCompletedHandler:</c>.
+/// is a real wakeup, and it needs no per-buffer object: one <see cref="MetalGlobalBlock"/>,
+/// built once and handed to every <c>addCompletedHandler:</c>.
 ///
 /// The handler carries no state: the shared event still orders completions, so all
 /// the wakeup has to say is "look again".
 /// </summary>
 internal static unsafe class MetalCompletionSignal
 {
-    // Block_private.h: BLOCK_IS_GLOBAL.
-    private const int BlockIsGlobal = 1 << 28;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BlockDescriptor
-    {
-        public nuint Reserved;
-        public nuint Size;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BlockLiteral
-    {
-        public nint Isa;
-        public int Flags;
-        public int Reserved;
-        public nint Invoke;
-        public nint Descriptor;
-    }
-
     private static readonly object _gate = new();
-    private static Action<nint>? _handler;
+    private static Action<MetalCommandBuffer>? _handler;
     private static nint _block;
     private static bool _attempted;
     private static long _invocations;
@@ -59,7 +37,7 @@ internal static unsafe class MetalCompletionSignal
     /// Routes every command-buffer completion to <paramref name="handler"/>. Returns
     /// false when the block could not be built, which leaves the caller polling.
     /// </summary>
-    public static bool TryBind(Action<nint> handler)
+    public static bool TryBind(Action<MetalCommandBuffer> handler)
     {
         lock (_gate)
         {
@@ -74,7 +52,7 @@ internal static unsafe class MetalCompletionSignal
         }
     }
 
-    public static void Unbind(Action<nint> handler)
+    public static void Unbind(Action<MetalCommandBuffer> handler)
     {
         lock (_gate)
         {
@@ -89,23 +67,7 @@ internal static unsafe class MetalCompletionSignal
     {
         try
         {
-            if (!NativeLibrary.TryLoad("/usr/lib/libSystem.B.dylib", out var library) ||
-                !NativeLibrary.TryGetExport(library, "_NSConcreteGlobalBlock", out var isa) ||
-                isa == 0)
-            {
-                return 0;
-            }
-
-            var descriptor = (BlockDescriptor*)NativeMemory.AllocZeroed((nuint)sizeof(BlockDescriptor));
-            descriptor->Reserved = 0;
-            descriptor->Size = (nuint)sizeof(BlockLiteral);
-            var block = (BlockLiteral*)NativeMemory.AllocZeroed((nuint)sizeof(BlockLiteral));
-            block->Isa = isa;
-            block->Flags = BlockIsGlobal;
-            block->Reserved = 0;
-            block->Invoke = (nint)(delegate* unmanaged<nint, nint, void>)&Invoke;
-            block->Descriptor = (nint)descriptor;
-            return (nint)block;
+            return (nint)MetalGlobalBlock.TryCreate((nint)(delegate* unmanaged<nint, nint, void>)&Invoke);
         }
         catch (Exception exception)
         {
@@ -122,11 +84,17 @@ internal static unsafe class MetalCompletionSignal
     private static void Invoke(nint block, nint commandBuffer)
     {
         _ = block;
+        // The command buffer that completed, or the shared event when the block runs as an
+        // event listener's (MetalRenderHost.WriteFences.cs): the handler tells them apart.
+        Notify(new MetalCommandBuffer(commandBuffer));
+    }
+
+    /// <summary>A command buffer completed: what Metal calls the block for, and a Metal 4 one reports itself.</summary>
+    public static void Notify(MetalCommandBuffer commandBuffer)
+    {
         try
         {
             Interlocked.Increment(ref _invocations);
-            // The command buffer that completed, or the shared event when the block runs as an
-            // event listener's (MetalRenderHost.WriteFences.cs): the handler tells them apart.
             Volatile.Read(ref _handler)?.Invoke(commandBuffer);
         }
         catch

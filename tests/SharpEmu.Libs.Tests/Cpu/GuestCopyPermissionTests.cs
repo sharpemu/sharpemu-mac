@@ -26,11 +26,11 @@ public sealed unsafe class GuestCopyPermissionTests
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
     private const string MemcpyNid = "Q3VBxCXhUHs";
     private const string MemsetNid = "8zTFvBIAIN8";
-    private const int Page = 4096;
+    private const int Page = (int)TrackerLayout.PageBytes;
     private const int Pages = 4;
     private const GuestPageProtection ReadWrite = GuestPageProtection.Read | GuestPageProtection.Write;
 
-    [NativeX64Theory]
+    [GuestExecutionTheory]
     [InlineData(MemcpyNid)]
     [InlineData(MemsetNid)]
     public void ACopyOverAWatchedPageGoesThroughTheExportOnlyWhereTheGuestMayMakeIt(string nid)
@@ -67,7 +67,7 @@ public sealed unsafe class GuestCopyPermissionTests
         }
 
         Assert.True(region != null && (ulong)region + 2 * Pages * Page <= TrackerLayout.SpaceBytes, "no free pages below the tracked space");
-        var map = (ulong*)HostMemory.Alloc(null, (nuint)(TrackerLayout.SpaceBytes >> 15), HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
+        var map = (ulong*)HostMemory.Alloc(null, (nuint)(TrackerLayout.SpaceBytes / Page / 8), HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_READWRITE);
         Assert.True(map != null);
         var destination = (ulong)region;
         var source = destination + Pages * Page;
@@ -81,15 +81,16 @@ public sealed unsafe class GuestCopyPermissionTests
         var memory = new NotingMemory();
         var previousMap = GuestCopyWatchMap.Current;
         var previousGpu = GuestGpuMemoryHook.Current;
-        using var caller = new Caller(backend);
+        var context = new CpuContext(memory, Generation.Gen5);
+        using var caller = new Caller(backend, context);
         try
         {
             GuestGpuMemoryHook.Attach(null);
             GuestGpuMemoryHook.Attach(gpu);
-            var stub = CreateStub(backend, nid, new CpuContext(memory, Generation.Gen5));
+            var stub = CreateStub(backend, nid, context);
             // The second page of the destination is watched. Creating the stub may have published this process's own map.
             GuestCopyWatchMap.Publish((nint)map);
-            var watched = (destination >> 12) + 1;
+            var watched = (destination / Page) + 1;
             map[watched >> 6] = 1UL << (int)(watched & 63);
             new Span<byte>((void*)source, Pages * Page).Fill(0x5A);
 
@@ -176,12 +177,16 @@ public sealed unsafe class GuestCopyPermissionTests
     // guest code runs. RDI, RSI, RDX = the arguments, RCX = the stub, R8 = the slot.
     private sealed class Caller : IDisposable
     {
+        private readonly DirectExecutionBackend _backend;
+        private readonly CpuContext _context;
         private readonly ulong* _hostRspSlot = (ulong*)NativeMemory.AllocZeroed(sizeof(ulong));
         private readonly uint _hostRspTlsIndex;
         private readonly byte* _code;
 
-        public Caller(DirectExecutionBackend backend)
+        public Caller(DirectExecutionBackend backend, CpuContext context)
         {
+            _backend = backend;
+            _context = context;
             _hostRspTlsIndex = (uint)typeof(DirectExecutionBackend).GetField("_hostRspSlotTlsIndex", Instance)!.GetValue(backend)!;
             Assert.True(DirectExecutionPlatform.Current.SetTlsValue(_hostRspTlsIndex, (nint)_hostRspSlot));
             _code = (byte*)HostMemory.Alloc(null, 4096, HostMemory.MEM_COMMIT | HostMemory.MEM_RESERVE, HostMemory.PAGE_EXECUTE_READWRITE);
@@ -200,7 +205,7 @@ public sealed unsafe class GuestCopyPermissionTests
         }
 
         public ulong Call(nint stub, ulong destination, ulong argument, ulong length) =>
-            ((delegate* unmanaged<ulong, ulong, ulong, nint, ulong*, ulong>)_code)(destination, argument, length, stub, _hostRspSlot);
+            EmittedCode.Call(_backend, (nint)_code, _context, destination, argument, length, (ulong)stub, (ulong)_hostRspSlot);
 
         public void Dispose()
         {

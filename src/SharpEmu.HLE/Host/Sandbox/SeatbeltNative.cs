@@ -8,7 +8,7 @@ namespace SharpEmu.HLE.Host.Sandbox;
 /// <summary>
 /// The macOS sandbox (Seatbelt) calls: <c>sandbox_init_with_parameters</c> applies an SBPL profile to this process,
 /// irrevocably and for every thread; <c>sandbox_check</c> tells whether a process runs under one. Both are exported by
-/// libsystem_sandbox (re-exported by libSystem) in the arm64 and the x86_64 slice, so they work under Rosetta too.
+/// libsystem_sandbox (re-exported by libSystem).
 /// </summary>
 public static unsafe class SeatbeltNative
 {
@@ -67,6 +67,24 @@ public static unsafe class SeatbeltNative
         }
     }
 
+    /// <summary>
+    /// <see cref="Apply"/>, and then closes the connections to system services made before that the profile does not
+    /// allow (held-services.c): it is asked when a service is looked up, not when a message goes over a connection that
+    /// is open already. Returns the services that were closed; throws when one may have been missed.
+    /// </summary>
+    public static string[] ApplyAndCloseDeniedServices(string profile, IReadOnlyList<KeyValuePair<string, string>> parameters)
+    {
+        sharpemu_sandbox_before_confine();
+        Apply(profile, parameters);
+        const int Capacity = 16 * 1024;
+        var names = stackalloc byte[Capacity];
+        var closed = sharpemu_sandbox_close_denied_services(names, Capacity);
+        return closed >= 0
+            ? (Marshal.PtrToStringUTF8((nint)names) ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            : throw new InvalidOperationException(
+                "The connections to system services made before the sandbox could not all be found: a game could start programs through them.");
+    }
+
     /// <summary>True when this process runs under a Seatbelt profile (its own, or one it inherited).</summary>
     public static bool IsCurrentProcessSandboxed() =>
         OperatingSystem.IsMacOS() && sandbox_check(Environment.ProcessId, null, 0) == 1;
@@ -104,6 +122,12 @@ public static unsafe class SeatbeltNative
     // Variadic in C; with SANDBOX_FILTER_NONE (0) no variadic argument is read, so the fixed form is exact on both ABIs.
     [DllImport(LibSystem)]
     private static extern int sandbox_check(int pid, byte* operation, int type);
+
+    [DllImport("libsharpemu-sandbox.dylib")]
+    private static extern void sharpemu_sandbox_before_confine();
+
+    [DllImport("libsharpemu-sandbox.dylib")]
+    private static extern int sharpemu_sandbox_close_denied_services(byte* names, nuint capacity);
 
     [DllImport("libc", CharSet = CharSet.Ansi, BestFitMapping = false)]
     private static extern nint realpath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, nint resolved);

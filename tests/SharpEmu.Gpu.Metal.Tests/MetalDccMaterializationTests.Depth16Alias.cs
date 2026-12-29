@@ -15,13 +15,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 // texture and the guest bytes left at the end have to come out identical.
 public sealed unsafe partial class MetalDccMaterializationTests
 {
-    private static readonly nint SelPlaneToBuffer = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
 
-    private static readonly nint SelBufferToPlane = MetalNative.Selector(
-        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:" +
-        "toTexture:destinationSlice:destinationLevel:destinationOrigin:options:");
 
     private static ImageRequest Depth16AliasRequest(ImageRole role, uint width, uint height, uint layers)
     {
@@ -142,7 +136,7 @@ public sealed unsafe partial class MetalDccMaterializationTests
         var blit = harness.Tiler.BeginBlit(harness);
         for (uint layer = 0; layer < description.TransferLayers; layer++)
         {
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelBufferToPlane,
+            blit.CopyBufferToTexture(
                 buffer, (nuint)(sliceBytes * layer), (nuint)rowBytes, (nuint)sliceBytes,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 texture, layer, 0, default, (nuint)MtlBlitOption.None);
@@ -161,7 +155,7 @@ public sealed unsafe partial class MetalDccMaterializationTests
         var blit = harness.Tiler.BeginBlit(harness);
         for (uint layer = 0; layer < description.TransferLayers; layer++)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelPlaneToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 buffer, (nuint)(sliceBytes * layer), (nuint)rowBytes, (nuint)sliceBytes, (nuint)MtlBlitOption.None);

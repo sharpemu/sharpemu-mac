@@ -51,8 +51,7 @@ public static partial class KernelRuntimeCompatExports
     private const ulong ModuleInfoExSegmentsOffset = 0x160;
     private const ulong ModuleInfoExSegmentCountOffset = 0x1A0;
     private const int ModuleInfoSegmentSize = 16;
-    private const ulong GuestExecutableAddressFloor = 0x0000000800000000UL;
-    private const ulong GuestExecutableAddressCeiling = 0x0000000880000000UL;
+    private const ulong GuestExecutableAddressBytes = 0x0000000080000000UL;
     private const ulong HostUnwindBoundarySize = 0x10_0000UL;
     private const ulong DefaultKernelTscFrequency = 10_000_000UL;
     internal const ulong GuestTscFrequency = 1_594_023_850UL;
@@ -64,9 +63,6 @@ public static partial class KernelRuntimeCompatExports
     private const uint PageExecuteReadWrite = 0x40;
     private static readonly object _stateGate = new();
     private static readonly long _processStartCounter = Stopwatch.GetTimestamp();
-
-    /// <summary>The Stopwatch reading the process-relative clocks count from (native clock stubs subtract it).</summary>
-    public static long ProcessStartCounter => _processStartCounter;
 
     // The monotonic clocks' origin, under the name the shared fast-path stubs and wait deadlines use.
     internal static long MonotonicClockOrigin => _processStartCounter;
@@ -669,15 +665,15 @@ public static partial class KernelRuntimeCompatExports
     /// </summary>
     internal static string DescribeGuestTsc(string? setting, ulong multiplier, bool hostTscIsRdtsc, ulong hostFrequency, string evidence)
     {
+        if (multiplier != 0)
+        {
+            return $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {evidence}).";
+        }
+
         if (!hostTscIsRdtsc)
         {
             return $"[LOADER][INFO] Guest TSC: not applicable here, this process has no RDTSC and runs no guest code; " +
                 $"its own clock reads count at {hostFrequency} Hz.";
-        }
-
-        if (multiplier != 0)
-        {
-            return $"[LOADER][INFO] Guest TSC: {GuestTscFrequency} Hz from the host counter at {hostFrequency} Hz (BMI2: {evidence}).";
         }
 
         return string.Equals(setting, "0", StringComparison.Ordinal)
@@ -816,12 +812,6 @@ public static partial class KernelRuntimeCompatExports
     /// pacing on sceKernelReadTsc against this counter saw the two clocks disagree.
     /// </summary>
     internal static ulong ProcessTimeCounterFrequency => TscFrequency;
-
-    /// <summary>
-    /// True when the host Stopwatch ticks in nanoseconds, so the native sceKernelGetProcessTime stub
-    /// can derive microseconds from the raw host counter as <see cref="ReadProcessTimeMicroseconds"/> does.
-    /// </summary>
-    public static bool HostCounterMatchesProcessTimeFrequency => _stopwatchTicksAreNanoseconds;
 
     [SysAbiExport(
         Nid = "BNowx2l588E",
@@ -1337,8 +1327,6 @@ public static partial class KernelRuntimeCompatExports
         }
 
         SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.NoteLazyRange(apertureId, residentBase, apertureSize);
-        // The GPU process of the split has no kernel to ask (ContainsPrtRange): it is told instead.
-        SharpEmu.HLE.GpuMemory.PartiallyResidentRanges.Publish(apertureId, residentBase, apertureSize, lazilyBacked: true);
         Console.Error.WriteLine(
             $"[LOADER][TRACE] set_prt_aperture: id={apertureId} base=0x{apertureBase:X16} size=0x{apertureSize:X16}" +
             (residentBase != apertureBase ? $" relocated=0x{residentBase:X16}" : string.Empty));
@@ -1481,8 +1469,7 @@ public static partial class KernelRuntimeCompatExports
 
         if (!KernelModuleRegistry.TryGetModuleByAddress(queriedAddress, out var module))
         {
-            if (queriedAddress >= GuestExecutableAddressFloor &&
-                queriedAddress < GuestExecutableAddressCeiling)
+            if (queriedAddress - GuestMemoryLayout.ImageBase < GuestExecutableAddressBytes)
             {
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
             }

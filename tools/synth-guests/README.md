@@ -51,15 +51,15 @@ Specs referenced below are the P1 static model of DS (`p1-static-model.md`, sect
 | `agcbuild.c` | AGC command-buffer building on render-job workers (lever L1): THREADS workers each build DCBs with `sceAgcDcbSet{Cx,Sh,Uc}RegistersIndirect`, the `sceAgcSet{Cx,Sh,Uc}RegIndirectPatch{SetAddress,AddRegisters}` / `SetCxRegIndirectPatchSetNumRegisters` calls DS makes on those packets, and a draw packet (`DcbDrawIndexAuto`, optionally `DcbDrawIndex`). The guest checks the DCB the exports wrote (cursor advance, PM4 header, address, count, before and after patching). | `src/SharpEmu.Libs/Agc` exports; DS imports in `re-ds/imports.tsv` |
 | `tbbburst.c` | A burst of `THREADS` (12) joinable guest threads named `tbb_thead`, as Astro Bot starts them: each blocks on a start gate, computes a checksum, spins `SPIN_MS`, takes a shared mutex, sleeps 1 ms and reports. Pass/fail test, not a bench: prints `@@ tbbburst.verdict ok ran=12/12 joined=12` only if every thread ran, its checksum matches and every join returned its value; otherwise `verdict FAIL` and a deliberate null write so the run does not end `ORBIS_GEN2_OK`. | Astro Bot (PPSA21567) tester log: `tbb_native_worker unavailable` on macOS |
 | `baseline.c` | Warm-up, then `sceKernelUsleep(100000)` for the whole measured phase: the emulator's idle floor. | - |
-| `gpuflip.c` | The one guest that makes the GPU process (B) work. Pass/fail test, not a bench. Direct memory (`sceKernelAllocateDirectMemory` + `MapDirectMemory`, CPU+GPU read/write) for three 1920x1080 display buffers, `sceVideoOutOpen`, an event queue with `sceVideoOutAddFlipEvent`, `sceVideoOutRegisterBuffers2` (64-bit Gen5 format B8G8R8A8 sRGB, tiling 0); then per frame (`FRAMES=120`): a frame-dependent pattern written on the CPU, with `AGC=1` (default) a DCB built with `sceAgcDcbWriteData` (four known dwords) and `sceAgcCbReleaseMem` (bottom-of-pipe 64-bit label), submitted with `sceAgcDriverSubmitDcb`, the label polled and the four dwords verified; then `sceVideoOutSubmitFlip` (vsync), the flip event waited for and `sceVideoOutGetFlipStatus` checked (count, arg, buffer). Any wrong or missing value prints `@@ ERROR gpuflip_verify ...` and faults. | `src/SharpEmu.Libs/VideoOut`, `src/SharpEmu.Libs/Agc` exports |
+| `gpuflip.c` | The one guest that makes the GPU side work. Pass/fail test, not a bench. Direct memory (`sceKernelAllocateDirectMemory` + `MapDirectMemory`, CPU+GPU read/write) for three 1920x1080 display buffers, `sceVideoOutOpen`, an event queue with `sceVideoOutAddFlipEvent`, `sceVideoOutRegisterBuffers2` (64-bit Gen5 format B8G8R8A8 sRGB, tiling 0); then per frame (`FRAMES=120`): a frame-dependent pattern written on the CPU, with `AGC=1` (default) a DCB built with `sceAgcDcbWriteData` (four known dwords) and `sceAgcCbReleaseMem` (bottom-of-pipe 64-bit label), submitted with `sceAgcDriverSubmitDcb`, the label polled and the four dwords verified; then `sceVideoOutSubmitFlip` (vsync), the flip event waited for and `sceVideoOutGetFlipStatus` checked (count, arg, buffer). Any wrong or missing value prints `@@ ERROR gpuflip_verify ...` and faults. | `src/SharpEmu.Libs/VideoOut`, `src/SharpEmu.Libs/Agc` exports |
 
 The GPU staging-copy guest (e) is out of scope: Linux runs Vulkan, the Mac runs Metal.
 
 ### gpuflip: what it proves and how to run it
 
-The other guests never start B's GPU worker or presenter. gpuflip does: `AGC=0` (step 1) only flips CPU-written buffers, which
+The other guests never start the GPU worker or presenter. gpuflip does: `AGC=0` (step 1) only flips CPU-written buffers, which
 starts the presenter and the flip path; `AGC=1` (default, step 2) also runs the command processor, the command thread, the
-worker, the completion queue and the store ordering across the two processes (a label seen means the data written before it
+worker, the completion queue and the store ordering (a label seen means the data written before it
 landed). The pixels are written in the display tiling's layout (`SWIZZLE=1`, a port of the emulator's
 `Gen5RenderTargetOffset` for 4-byte elements), so the window shows eight colour bars under the frame-index band; `SWIZZLE=0`
 writes them linear and the window shows them scrambled (the control for the picture check below). A draw (a clear and a
@@ -71,21 +71,19 @@ write, but the context state for a draw into a display surface is not written. K
 On macOS, `macrun.py` is the pass/fail runner (the CPU harness below is Linux-only):
 
 ```
-python3 tools/synth-guests/macrun.py artifacts/synth-guests/gpuflip.bin [--env SHARPEMU_SANDBOX=1] [--sigterm-after 1.0]
+python3 tools/synth-guests/macrun.py artifacts/synth-guests/gpuflip.bin [--sigterm-after 1.0]
 ```
 
-It refuses to start while another `SharpEmu` or `SharpEmu.GpuHost` runs (waits up to `--wait-idle`), caps the run (`--timeout`
-120 s, then SIGTERM; it never sends SIGKILL and reports a pair still alive 30 s later), and fails on: no `Result=ORBIS_GEN2_OK` / `@@ DONE` / exit 0, any `@@ ERROR`, fatal line or thread-left / could-not-stop
-warning, a process of the pair still alive `--exit-grace` (5 s) after the end, or a crash report newer than the run (in `~/Library/Logs/DiagnosticReports` or `/Library/Logs/DiagnosticReports`). For gpuflip
-it also reads the GPU process's exit line `[GPU-SPLIT] GPU host summary ... flips=N flips_presented=P ...` and requires
-`P == N == frames` and, with `AGC=1`, B's `submissions` >= the guest's. `--sigterm-after S` sends SIGTERM S seconds after the
-guest's `@@ MARK start` (inside the flip loop); then only the shutdown and the summary are checked (and the picture, if a
+It refuses to start while another `SharpEmu` runs (waits up to `--wait-idle`), caps the run (`--timeout`
+120 s, then SIGTERM; it never sends SIGKILL and reports a process still alive 30 s later), and fails on: no `Result=ORBIS_GEN2_OK` / `@@ DONE` / exit 0, any `@@ ERROR`, fatal line or thread-left / could-not-stop
+warning, a process still alive `--exit-grace` (5 s) after the end, or a crash report newer than the run (in `~/Library/Logs/DiagnosticReports` or `/Library/Logs/DiagnosticReports`). `--sigterm-after S` sends SIGTERM S seconds after the
+guest's `@@ MARK start` (inside the flip loop); then only the shutdown is checked (and the picture, if a
 probe line was printed). macrun sets `SHARPEMU_WINDOW_BACKGROUND=1`: the window opens behind the others, windowed, never
 takes focus, and the cursor is never held.
 
-Picture check (gpuflip): macrun sets `SHARPEMU_PRESENT_PROBE=60x34` (`docs/macos/configuration.md`). The GPU process's
+Picture check (gpuflip): macrun sets `SHARPEMU_PRESENT_PROBE=60x34` (`docs/macos/configuration.md`). The
 presenter then reads back each newly shown guest frame through its screenshot path (the frame drawn again with the present
-pipelines at the drawable's size: after B's tiling decode, format conversion and scaling, without overlays) and, when its
+pipelines at the drawable's size: after the tiling decode, format conversion and scaling, without overlays) and, when its
 window closes, prints `[METAL-V2][INFO] present_probe sequence=S presented=P grid=60x34 ... pixels=RRGGBB,...`: one pixel at
 the centre of each cell of a 60x34 grid over the frame's area. Row 0 (y = 15.9) hits the centre of each 32x32 block of the
 band's first block row: the 16 frame-index bits (white 1, dark grey 0x20 0), the red marker, then black; rows 2-33 sample

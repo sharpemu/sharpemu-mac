@@ -28,6 +28,15 @@ public static unsafe class HostMemory
     /// </remarks>
     public static void OnMappingChanged() => Interlocked.Increment(ref _mappingGeneration);
 
+    /// <summary>
+    /// Raised with an address and a length after guest code there was changed or went away. Translated guest code
+    /// (GuestTranslation) drops what it made of the old code; where the CPU runs guest code itself nobody listens.
+    /// </summary>
+    public static event Action<ulong, ulong>? CodeChanged;
+
+    /// <summary>Raises <see cref="CodeChanged"/>.</summary>
+    public static void OnCodeChanged(ulong address, ulong length) => CodeChanged?.Invoke(address, length);
+
     public const uint MEM_COMMIT = 0x1000;
     public const uint MEM_RESERVE = 0x2000;
     public const uint MEM_RELEASE = 0x8000;
@@ -68,8 +77,16 @@ public static unsafe class HostMemory
         QueryCore(Host.HostMemoryAuthority.Current, address, out info);
 
     /// <inheritdoc cref="Host.IHostMemoryRaw.WriteCode"/>
-    public static bool WriteCode(void* address, ReadOnlySpan<byte> code) =>
-        WriteCodeCore(Host.HostMemoryAuthority.Current, address, code);
+    public static bool WriteCode(void* address, ReadOnlySpan<byte> code)
+    {
+        if (!WriteCodeCore(Host.HostMemoryAuthority.Current, address, code))
+        {
+            return false;
+        }
+
+        OnCodeChanged((ulong)address, (ulong)code.Length);
+        return true;
+    }
 
     public static void FlushInstructionCache(void* address, nuint size) =>
         FlushCore(Host.HostMemoryAuthority.Current, address, size);

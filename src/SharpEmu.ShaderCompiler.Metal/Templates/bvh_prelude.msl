@@ -385,81 +385,173 @@ static inline bool sharpemu_bvh_float_ray(uint3 origin, uint3 inv_dir)
 // A subnormal bound as +-2^-100. The float unit may read it as zero, and its sign decides which way its difference from
 // such an origin is cut; any other tiny value of that sign cuts it the same way. They are common: the PS5's two-child
 // nodes are 64 bytes long, and the test of their absent children takes the next node's pointers for bounds.
-static inline float3 sharpemu_bvh_bound(uint3 bits)
+static inline float4 sharpemu_bvh_bound(uint4 bits)
 {
-    return as_type<float3>(select(bits, bits | 0x0D800000u, (bits << 1u) - 2u < 0xFFFFFDu));
+    return as_type<float4>(select(bits, bits | 0x0D800000u, (bits << 1u) - 2u < 0xFFFFFDu));
 }
 
-// value stepped one unit toward zero where its rounding error says that the nearest result was rounded away from zero:
-// the error is not zero and has the other sign. A NaN error, an infinite operand's, steps nothing.
-static inline float3 sharpemu_bvh_toward_zero(float3 value, float3 lost)
-{
-#pragma METAL fp math_mode(safe)
-    uint3 bits = as_type<uint3>(value);
-    return as_type<float3>(bits - select(uint3(0u), (bits ^ as_type<uint3>(lost)) >> 31u, abs(lost) > 0.0f));
-}
-
-// (bound - origin) * inverse, each operation rounded toward zero, with the float unit: the nearest results and their
-// exact rounding errors (TwoDiff, and a fused multiply-add for the product). The same bits as sharpemu_bvh_box_plane for
-// a ray sharpemu_bvh_float_ray takes and a bound from sharpemu_bvh_bound; an infinite bound gives an infinite plane.
-static inline float3 sharpemu_bvh_float_plane(float3 bound, float3 origin, float3 inverse)
+// (bound - origin) * inverse of four bounds, each operation rounded toward zero, with the float unit: the nearest results,
+// taken back one unit where their exact rounding error (TwoDiff, and a fused multiply-add for the product) is negative.
+// side is the inverse's sign, origin the ray's times side and reach the inverse's magnitude, so that a plane before the ray
+// is a positive difference times a positive number: only there does a negative error mean that the result was rounded
+// away from zero. The same bits as sharpemu_bvh_box_plane for such a plane, for a ray sharpemu_bvh_float_ray takes and a
+// bound from sharpemu_bvh_bound or a widened half; an infinite bound gives an infinite plane, whose NaN error takes
+// nothing back. A plane behind the ray has the right sign but may be a unit off: the box test reads no more of it.
+static inline float4 sharpemu_bvh_float_plane(float4 bound, float origin, float side, float reach)
 {
 #pragma METAL fp math_mode(safe)
 #pragma METAL fp contract(off)
-    float3 difference = bound - origin;
-    float3 origin_part = bound - difference;
-    float3 bound_part = difference + origin_part;
-    difference = sharpemu_bvh_toward_zero(difference, (bound - bound_part) + (origin_part - origin));
-    float3 plane = difference * inverse;
-    return sharpemu_bvh_toward_zero(plane, fma(difference, inverse, -plane));
+    float4 value = bound * side;
+    float4 difference = value - origin;
+    float4 origin_part = value - difference;
+    float4 bound_part = difference + origin_part;
+    float4 lost = (value - bound_part) + (origin_part - origin);
+    difference = as_type<float4>(as_type<uint4>(difference) - select(uint4(0u), uint4(1u), lost < 0.0f));
+    float4 plane = difference * reach;
+    lost = fma(difference, float4(reach), -plane);
+    return as_type<float4>(as_type<uint4>(plane) - select(uint4(0u), uint4(1u), lost < 0.0f));
 }
 
-// Box nodes with the float unit: the same children in the same order as sharpemu_bvh_box_exact.
-static inline uint4 sharpemu_bvh_box(uint4 children, uint4 bound0, uint4 bound1, uint4 bound2, uint4 bound3, uint4 bound4, uint4 bound5, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
+// The extents the float path takes: zero and the positive normal ones, infinity included.
+static inline bool sharpemu_bvh_float_extent(float extent)
 {
-#pragma METAL fp math_mode(safe)
-#pragma METAL fp contract(off)
     uint reach = as_type<uint>(extent);
-    if (!sharpemu_bvh_float_ray(as_type<uint3>(origin), as_type<uint3>(inv_dir)) || !(reach == 0u || (reach >= 0x00800000u && reach <= 0x7F800000u)))
-    {
-        return sharpemu_bvh_box_exact(children, bound0, bound1, bound2, bound3, bound4, bound5, grow, sort, reach, as_type<uint3>(origin), as_type<uint3>(inv_dir));
-    }
-    const uint3 low_bits[4] = { bound0.xyz, uint3(bound1.zw, bound2.x), bound3.xyz, uint3(bound4.zw, bound5.x) };
-    const uint3 high_bits[4] = { uint3(bound0.w, bound1.xy), bound2.yzw, uint3(bound3.w, bound4.xy), bound5.yzw };
-    float factor = 1.0f + float(grow) * 0x1p-24f;
+    return reach == 0u || (reach >= 0x00800000u && reach <= 0x7F800000u);
+}
+
+static inline void sharpemu_bvh_order(thread uint& left, thread float& left_key, thread uint& right, thread float& right_key)
+{
+#pragma METAL fp math_mode(safe)
+    bool exchange = (right != 0xFFFFFFFFu && right_key < left_key) || left == 0xFFFFFFFFu;
+    uint pointer = left;
+    float distance = left_key;
+    left = exchange ? right : pointer;
+    right = exchange ? pointer : right;
+    left_key = exchange ? right_key : distance;
+    right_key = exchange ? distance : right_key;
+}
+
+// Four children with the float unit, their bounds an axis at a time: the same children in the same order as
+// sharpemu_bvh_box_exact. Values, not arrays a loop indexes: those would lie in memory.
+static inline uint4 sharpemu_bvh_float_box(uint4 child, float4 low_x, float4 low_y, float4 low_z, float4 high_x, float4 high_y, float4 high_z, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
     bool3 positive = inv_dir > 0.0f;
-    uint child[4] = { children.x, children.y, children.z, children.w };
-    float key[4];
-    for (uint index = 0u; index < 4u; index++)
-    {
-        float3 low = sharpemu_bvh_bound(low_bits[index]);
-        float3 high = sharpemu_bvh_bound(high_bits[index]);
-        float3 enter = sharpemu_bvh_float_plane(select(high, low, positive), origin, inv_dir);
-        float3 leave = sharpemu_bvh_float_plane(select(low, high, positive), origin, inv_dir);
-        // An individual NaN plane (a NaN bound's) gives way; an interval with no number on one side is empty.
-        float first = fmax(fmax(enter.x, enter.y), enter.z);
-        float last = fmin(fmin(leave.x, leave.y), leave.z);
-        key[index] = fmax(first, 0.0f);
-        bool hit = !isnan(first) && !isnan(last) && key[index] <= fmin(last, extent) * factor;
-        child[index] = hit ? child[index] : 0xFFFFFFFFu;
-    }
+    float3 side = select(float3(-1.0f), float3(1.0f), positive);
+    float3 start = origin * side;
+    float3 reach = fabs(inv_dir);
+    float4 enter_x = sharpemu_bvh_float_plane(select(high_x, low_x, positive.x), start.x, side.x, reach.x);
+    float4 enter_y = sharpemu_bvh_float_plane(select(high_y, low_y, positive.y), start.y, side.y, reach.y);
+    float4 enter_z = sharpemu_bvh_float_plane(select(high_z, low_z, positive.z), start.z, side.z, reach.z);
+    float4 leave_x = sharpemu_bvh_float_plane(select(low_x, high_x, positive.x), start.x, side.x, reach.x);
+    float4 leave_y = sharpemu_bvh_float_plane(select(low_y, high_y, positive.y), start.y, side.y, reach.y);
+    float4 leave_z = sharpemu_bvh_float_plane(select(low_z, high_z, positive.z), start.z, side.z, reach.z);
+    // An individual NaN plane (a NaN bound's) gives way; an interval with no number on one side is empty.
+    float4 first = fmax(fmax(enter_x, enter_y), enter_z);
+    float4 last = fmin(fmin(leave_x, leave_y), leave_z);
+    float4 key = fmax(first, 0.0f);
+    float factor = 1.0f + float(grow) * 0x1p-24f;
+    bool4 hit = !isnan(first) && !isnan(last) && key <= fmin(last, float4(extent)) * factor;
+    child = select(uint4(0xFFFFFFFFu), child, hit);
+    uint child_a = child.x, child_b = child.y, child_c = child.z, child_d = child.w;
     if (sort)
     {
-        const uint2 network[5] = { uint2(0u, 2u), uint2(1u, 3u), uint2(0u, 1u), uint2(2u, 3u), uint2(1u, 2u) };
-        for (uint step = 0u; step < 5u; step++)
-        {
-            uint a = network[step].x;
-            uint b = network[step].y;
-            bool exchange = (child[b] != 0xFFFFFFFFu && key[b] < key[a]) || child[a] == 0xFFFFFFFFu;
-            uint pointer = child[a];
-            float distance = key[a];
-            child[a] = exchange ? child[b] : pointer;
-            child[b] = exchange ? pointer : child[b];
-            key[a] = exchange ? key[b] : distance;
-            key[b] = exchange ? distance : key[b];
-        }
+        float key_a = key.x, key_b = key.y, key_c = key.z, key_d = key.w;
+        sharpemu_bvh_order(child_a, key_a, child_c, key_c);
+        sharpemu_bvh_order(child_b, key_b, child_d, key_d);
+        sharpemu_bvh_order(child_a, key_a, child_b, key_b);
+        sharpemu_bvh_order(child_c, key_c, child_d, key_d);
+        sharpemu_bvh_order(child_b, key_b, child_c, key_c);
     }
-    return uint4(child[0], child[1], child[2], child[3]);
+    return uint4(child_a, child_b, child_c, child_d);
+}
+
+// The test of a node the rounded planes below do not settle. Out of line and by value, as sharpemu_bvh_node_apart.
+__attribute__((noinline)) static uint4 sharpemu_bvh_box_apart(uint4 children, uint4 bound0, uint4 bound1, uint4 bound2, uint4 bound3, uint4 bound4, uint4 bound5, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
+{
+    if (!sharpemu_bvh_float_ray(as_type<uint3>(origin), as_type<uint3>(inv_dir)) || !sharpemu_bvh_float_extent(extent))
+    {
+        return sharpemu_bvh_box_exact(children, bound0, bound1, bound2, bound3, bound4, bound5, grow, sort, as_type<uint>(extent), as_type<uint3>(origin), as_type<uint3>(inv_dir));
+    }
+    return sharpemu_bvh_float_box(children,
+        sharpemu_bvh_bound(uint4(bound0.x, bound1.z, bound3.x, bound4.z)), sharpemu_bvh_bound(uint4(bound0.y, bound1.w, bound3.y, bound4.w)),
+        sharpemu_bvh_bound(uint4(bound0.z, bound2.x, bound3.z, bound5.x)), sharpemu_bvh_bound(uint4(bound0.w, bound2.y, bound3.w, bound5.y)),
+        sharpemu_bvh_bound(uint4(bound1.x, bound2.z, bound4.x, bound5.z)), sharpemu_bvh_bound(uint4(bound1.y, bound2.w, bound4.y, bound5.w)),
+        grow, sort, extent, origin, inv_dir);
+}
+
+// The room the rounded planes leave, 8u with u = 2^-23. For a ray sharpemu_bvh_float_ray takes, a difference or a product
+// rounded to nearest is the one rounded toward zero or one unit more, so a rounded plane P and the exact one p have the same
+// sign, are zero together, and |p| <= |P| < (1 + 3u)|p|: u from the difference, u + u/2 from the product. So for an entry K
+// and an exit R that are not negative, with g the grow factor and each of the products below within u/2:
+//   K <= R * (g * (1 - 8u)) gives k <= K < r * g * (1 + 3u)(1 - 8u)(1 + u/2)^2 < r * g * (1 - u/2), an exact hit;
+//   K >  R * (g * (1 + 8u)) gives k > K / (1 + 3u) > r * g * (1 + 8u)(1 - u/2)^2 / (1 + 3u) > r * g * (1 + u/2), an exact miss;
+//   J <= K * (1 - 8u) gives j < k, the same way.
+// A subnormal bound may be read as zero: next to such an origin that is less than the unit already counted.
+constant float sharpemu_bvh_room = 0x1p-20f;
+
+// Four children with planes rounded to nearest: the result of sharpemu_bvh_box_exact where settled comes back true. It does
+// not where an entry lies within the room above of its exit or of the next child's entry, unless both are zero.
+static inline uint4 sharpemu_bvh_rounded_box(uint4 child, float4 bound0, float4 bound1, float4 bound2, float4 bound3, float4 bound4, float4 bound5, uint grow, bool sort, float extent, float3 origin, float3 inv_dir, thread bool& settled)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    float4 low_x = (float4(bound0.x, bound1.z, bound3.x, bound4.z) - origin.x) * inv_dir.x;
+    float4 low_y = (float4(bound0.y, bound1.w, bound3.y, bound4.w) - origin.y) * inv_dir.y;
+    float4 low_z = (float4(bound0.z, bound2.x, bound3.z, bound5.x) - origin.z) * inv_dir.z;
+    float4 high_x = (float4(bound0.w, bound2.y, bound3.w, bound5.y) - origin.x) * inv_dir.x;
+    float4 high_y = (float4(bound1.x, bound2.z, bound4.x, bound5.z) - origin.y) * inv_dir.y;
+    float4 high_z = (float4(bound1.y, bound2.w, bound4.y, bound5.w) - origin.z) * inv_dir.z;
+    bool3 positive = inv_dir > 0.0f;
+    float4 first = fmax(fmax(select(high_x, low_x, positive.x), select(high_y, low_y, positive.y)), select(high_z, low_z, positive.z));
+    float4 last = fmin(fmin(select(low_x, high_x, positive.x), select(low_y, high_y, positive.y)), select(low_z, high_z, positive.z));
+    float4 key = fmax(first, 0.0f);
+    float4 exit = fmin(last, float4(extent));
+    float factor = 1.0f + float(grow) * 0x1p-24f;
+    bool4 number = !isnan(first) && !isnan(last);
+    // An infinite entry may be a finite one rounded up: it never settles a hit.
+    bool4 hit = number && key <= fmin(exit * (factor * (1.0f - sharpemu_bvh_room)), FLT_MAX);
+    bool4 miss = !number || key > exit * (factor * (1.0f + sharpemu_bvh_room));
+    settled = all(hit || miss);
+    child = select(uint4(0xFFFFFFFFu), child, hit);
+    uint child_a = child.x, child_b = child.y, child_c = child.z, child_d = child.w;
+    if (sort)
+    {
+        float key_a = key.x, key_b = key.y, key_c = key.z, key_d = key.w;
+        sharpemu_bvh_order(child_a, key_a, child_c, key_c);
+        sharpemu_bvh_order(child_b, key_b, child_d, key_d);
+        sharpemu_bvh_order(child_a, key_a, child_b, key_b);
+        sharpemu_bvh_order(child_c, key_c, child_d, key_d);
+        sharpemu_bvh_order(child_b, key_b, child_c, key_c);
+        // Neighbours are enough: the keys ascend, and the children without a hit are last.
+        bool3 apart = float3(key_a, key_b, key_c) <= float3(key_b, key_c, key_d) * (1.0f - sharpemu_bvh_room);
+        settled = settled && all(apart || uint3(child_b, child_c, child_d) == 0xFFFFFFFFu);
+    }
+    return uint4(child_a, child_b, child_c, child_d);
+}
+
+// A float32 box node: four child pointers, then per child min.xyz and max.xyz.
+static inline uint4 sharpemu_bvh_box(uint4 children, uint4 bound0, uint4 bound1, uint4 bound2, uint4 bound3, uint4 bound4, uint4 bound5, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
+{
+    bool settled = false;
+    uint4 result = sharpemu_bvh_rounded_box(children, as_type<float4>(bound0), as_type<float4>(bound1), as_type<float4>(bound2), as_type<float4>(bound3), as_type<float4>(bound4), as_type<float4>(bound5),
+        grow, sort, extent, origin, inv_dir, settled);
+    if (!settled || !sharpemu_bvh_float_ray(as_type<uint3>(origin), as_type<uint3>(inv_dir)) || !sharpemu_bvh_float_extent(extent))
+    {
+        return sharpemu_bvh_box_apart(children, bound0, bound1, bound2, bound3, bound4, bound5, grow, sort, extent, origin, inv_dir);
+    }
+    return result;
+}
+
+// The same with the bounds as halves, packed low half first (GPURT BoxNode1_0, UncompressBBoxFromUint3). They widen in
+// hardware, exact for every half but a NaN, whose payload the test never looks at; a subnormal half is a normal float.
+static inline uint4 sharpemu_bvh_half_box(uint4 children, uint4 row0, uint4 row1, uint4 row2, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
+{
+    float4 bound0 = float4(as_type<half4>(row0.xy)), bound1 = float4(as_type<half4>(row0.zw)), bound2 = float4(as_type<half4>(row1.xy));
+    float4 bound3 = float4(as_type<half4>(row1.zw)), bound4 = float4(as_type<half4>(row2.xy)), bound5 = float4(as_type<half4>(row2.zw));
+    return sharpemu_bvh_box(children, as_type<uint4>(bound0), as_type<uint4>(bound1), as_type<uint4>(bound2), as_type<uint4>(bound3), as_type<uint4>(bound4), as_type<uint4>(bound5),
+        grow, sort, extent, origin, inv_dir);
 }
 
 // Mesa radv_build_intersect_edge and radv_build_intersect_vertex: which of the triangles
@@ -601,9 +693,6 @@ static inline uint4 sharpemu_bvh_intersect_ray(device const Gen5AddressRange* ra
         }
         return sharpemu_bvh_triangle(node.row, type, barycentrics, origin, dir, inv_dir);
     }
-    // Box nodes: four child pointers, then per child min.xyz and max.xyz as halves packed low half first, or as floats
-    // (GPURT BoxNode1_0, UncompressBBoxFromUint3). The halves widen in hardware, exact for every half but a NaN, whose
-    // payload the slab test never looks at (it only asks isnan).
     if (type == 4u && index <= last)
     {
         Gen5BvhNode node = sharpemu_bvh_node(ranges, range_count, faults, fault_words, cache, address, 4u);
@@ -611,13 +700,7 @@ static inline uint4 sharpemu_bvh_intersect_ray(device const Gen5AddressRange* ra
         {
             return uint4(0xFFFFFFFFu);
         }
-        uint4 bound[6];
-        for (uint slot = 0u; slot < 6u; slot++)
-        {
-            uint4 row = node.row[1u + (slot >> 1u)];
-            bound[slot] = as_type<uint4>(float4(as_type<half4>((slot & 1u) == 0u ? row.xy : row.zw)));
-        }
-        return sharpemu_bvh_box(node.row[0], bound[0], bound[1], bound[2], bound[3], bound[4], bound[5], grow, sort, extent, origin, inv_dir);
+        return sharpemu_bvh_half_box(node.row[0], node.row[1], node.row[2], node.row[3], grow, sort, extent, origin, inv_dir);
     }
     if (type == 5u && index < last)
     {

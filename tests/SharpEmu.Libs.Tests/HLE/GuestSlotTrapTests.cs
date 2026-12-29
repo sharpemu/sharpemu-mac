@@ -55,7 +55,8 @@ public sealed class GuestSlotTrapTests
     {
         Assert.Equal(0x9003260000UL, GuestSlotTrap.PageOfSlot(0x9003260000UL, Slot));
         // A slot past the first page moves the watch with it.
-        Assert.Equal(0x9003263000UL, GuestSlotTrap.PageOfSlot(0x9003260000UL, 0x3720));
+        const ulong page = TrackerLayout.PageBytes;
+        Assert.Equal(0x9003260000UL + 3 * page, GuestSlotTrap.PageOfSlot(0x9003260000UL, 3 * page + 0x720));
     }
 
     // A producer that names its destination is tested against every adopted slot as it

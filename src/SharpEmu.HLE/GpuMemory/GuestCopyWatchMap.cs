@@ -11,9 +11,8 @@ namespace SharpEmu.HLE.GpuMemory;
 /// fault on such a page goes to the managed export instead, which reports the whole range once.
 /// </summary>
 /// <remarks>
-/// The map is a hint. A page watched after the test still faults, and the managed copy is right for any range. Under the
-/// GPU process it is the interest summary that process keeps in shared memory; in one process it is
-/// the one its page guard keeps. The stubs are built before the GPU process exists, so they read the map's address from a
+/// The map is a hint. A page watched after the test still faults, and the managed copy is right for any range. It is
+/// the one the page guard keeps (<see cref="ReadOnlyPageMap"/>). The stubs are built first, so they read the map's address from a
 /// cell: 0 means there is no map, and no copy is tested.
 /// </remarks>
 public static unsafe class GuestCopyWatchMap
@@ -32,13 +31,10 @@ public static unsafe class GuestCopyWatchMap
 
     public static void Publish(nint map) => Volatile.Write(ref *Cell, map);
 
-    /// <summary>Ends the tests against <paramref name="map"/>; a map published since stays.</summary>
-    public static void Retract(nint map) => Interlocked.CompareExchange(ref *Cell, 0, map);
-
-    /// <summary>One process: the page guard of this process keeps the map. Under the GPU process the session publishes its own.</summary>
+    /// <summary>The page guard's map.</summary>
     internal static void PublishLocal()
     {
-        if (Enabled && Environment.GetEnvironmentVariable("SHARPEMU_GPU_PROCESS") != "1")
+        if (Enabled)
         {
             Publish(ReadOnlyPageMap.Address);
         }

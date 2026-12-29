@@ -633,13 +633,14 @@ public sealed class GuestGpuMemoryTests
     public void TryResolveFault_ResolvesAccessesToTheLastBytesOfASpan()
     {
         _stores.BufferHandles = true;
-        RegisterQuietly(0x10000, 0x1000, ReadWrite);
+        const ulong page = TrackerLayout.PageBytes, last = 0x10000 + page - 4;
+        RegisterQuietly(0x10000, page, ReadWrite);
 
-        Assert.True(_memory.TryResolveFault(FaultKind.Write, 0x10FFC));
-        Assert.True(_memory.TryResolveFault(FaultKind.Read, 0x10FFC));
-        Assert.Equal(new[] { "buffer.write 10FFC+4", "image.write 10FFC+4", "buffer.pull 10FFC+4" }, _stores.Calls);
+        Assert.True(_memory.TryResolveFault(FaultKind.Write, last));
+        Assert.True(_memory.TryResolveFault(FaultKind.Read, last));
+        Assert.Equal(new[] { $"buffer.write {last:X}+4", $"image.write {last:X}+4", $"buffer.pull {last:X}+4" }, _stores.Calls);
 
-        _memory.Unregister(0x10000, 0x1000);
+        _memory.Unregister(0x10000, page);
         _memory.Dispose();
     }
 
@@ -668,18 +669,19 @@ public sealed class GuestGpuMemoryTests
         var space = new RecordingAddressSpace();
         using var memory = new GuestGpuMemory(space);
         memory.AttachStores(_stores, _stores);
-        memory.Register(0x10000, 0x2000, ReadWrite);
-        Assert.Equal(new[] { (0x10000UL, 0x2000UL, ReadWrite) }, space.Protects);
+        const ulong page = TrackerLayout.PageBytes;
+        memory.Register(0x10000, 2 * page, ReadWrite);
+        Assert.Equal(new[] { (0x10000UL, 2 * page, ReadWrite) }, space.Protects);
 
-        Assert.False(memory.NoteProtected(0x20000, 0x1000, GuestPageProtection.Read));
+        Assert.False(memory.NoteProtected(0x20000, page, GuestPageProtection.Read));
         Assert.Single(space.Protects);
 
-        Assert.True(memory.NoteProtected(0x10000, 0x1000, GuestPageProtection.Read));
-        Assert.Equal((0x10000UL, 0x1000UL, GuestPageProtection.Read), space.Protects[1]);
+        Assert.True(memory.NoteProtected(0x10000, page, GuestPageProtection.Read));
+        Assert.Equal((0x10000UL, page, GuestPageProtection.Read), space.Protects[1]);
         Assert.Equal(GuestPageProtection.Read, memory.Pages.Permissions.Lookup(0x10000));
-        Assert.Equal(ReadWrite, memory.Pages.Permissions.Lookup(0x11000));
+        Assert.Equal(ReadWrite, memory.Pages.Permissions.Lookup(0x10000 + page));
 
-        memory.Unregister(0x10000, 0x2000);
+        memory.Unregister(0x10000, 2 * page);
         Assert.Equal(ReadWrite, memory.Pages.Permissions.Lookup(0x10000));
     }
 

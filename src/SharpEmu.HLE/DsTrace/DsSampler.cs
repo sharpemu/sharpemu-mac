@@ -50,10 +50,10 @@ internal static class DsSampler
 
     // ---- guest layout (runtime addresses) ----
 
-    private const ulong JobSystemRootPtr = 0x8030fd5b0UL;
-    private const ulong RenderThreadPtrPtr = 0x803181450UL;
-    private const ulong RenderContextPtr = 0x8031810c0UL;
-    private const ulong DisplayPtr = 0x803123450UL;
+    private static ulong JobSystemRootPtr => GuestMemoryLayout.ImageBase + 0x30fd5b0;
+    private static ulong RenderThreadPtrPtr => GuestMemoryLayout.ImageBase + 0x3181450;
+    private static ulong RenderContextPtr => GuestMemoryLayout.ImageBase + 0x31810c0;
+    private static ulong DisplayPtr => GuestMemoryLayout.ImageBase + 0x3123450;
     private const int Workers = 13;
     private const int Groups = 8;
     private const ulong GroupStride = 0x9220;

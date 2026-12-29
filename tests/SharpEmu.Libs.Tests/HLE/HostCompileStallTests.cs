@@ -129,21 +129,6 @@ public sealed class HostCompileStallTests
         Assert.False(over.HeldFramesRecently(out _));
     }
 
-    // Under the two-process split the frames wait in the GPU process, and the guest process asks.
-    [Fact]
-    public void FramesTheOtherProcessHoldsCountAsHeld()
-    {
-        var channel = new FakeChannel();
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true) { Remote = channel };
-        Assert.False(stall.HeldFramesRecently(out _));
-
-        var gpuProcess = new HostCompileStall(LongSleep, Grace, enabled: true) { Publisher = channel };
-        using var wait = gpuProcess.BeginWorkerWait();
-        Thread.Sleep(20);
-        Assert.True(stall.HeldFramesRecently(out var elapsed));
-        Assert.True(elapsed >= TimeSpan.FromMilliseconds(10), $"elapsed {elapsed.TotalMilliseconds} ms");
-    }
-
     [Fact]
     public void ADisabledGateHoldsNoFrames()
     {
@@ -212,85 +197,6 @@ public sealed class HostCompileStallTests
         Assert.True(HostCompileStallLog.TryParse(line, out var parsed));
         Assert.Equal(held, parsed);
         Assert.False(HostCompileStallLog.TryParse("[KERNEL][INFO] something else", out _));
-    }
-
-    // The split: the waits are another process's (Remote). A long sleep is held while the remote has a counted wait,
-    // returns promptly once it ended and its grace ran out, and a short sleep is never held; the held lines are this
-    // process's.
-    [Fact]
-    public void ALongSleepIsHeldWhileTheRemoteWaitsAndReturnsWhenItEnds()
-    {
-        var reports = new List<bool>();
-        var remote = new FakeChannel();
-        // A max hold no scheduling delay reaches: a sleep that missed the end returns only after it (or the join gives up).
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held), MinimumWait, maxHold: MissedEndHold) { Remote = remote };
-        remote.Publish(new HostCompileStallState(1, Stopwatch.GetTimestamp(), 0));
-        // A wait counts once it lasted the minimum.
-        Thread.Sleep(MinimumWait + TimeSpan.FromMilliseconds(30));
-
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromMilliseconds(10))) < Prompt);
-        var (sleeper, returned) = StartSleeper(stall);
-        Assert.True(SpinWait.SpinUntil(() => stall.IsHolding, Patience));
-        Thread.Sleep(TimeSpan.FromMilliseconds(250));
-        Assert.Equal(0, returned());
-        Assert.True(stall.IsHolding);
-
-        var pausedBefore = GC.GetTotalPauseDuration();
-        var ended = Stopwatch.GetTimestamp();
-        remote.Publish(new HostCompileStallState(0, 0, ended));
-        var published = Stopwatch.GetElapsedTime(ended);
-        Assert.True(sleeper.Join(MissedEndHold + Patience));
-        var held = Stopwatch.GetElapsedTime(ended, returned());
-        // Not before the grace, and because of the end, not the max hold. The held sleep reads the remote every 4 ms and
-        // returns at the first read past LastEnd + grace, so anything beyond that is the sleeper (or this thread, before
-        // it published) not running: a full Libs run once kept it 2.4 s, so the upper bound is the max hold's, not a
-        // scheduling margin.
-        Assert.True(held >= Grace - TimeSpan.FromMilliseconds(20) && held < MissedEndHold - Patience,
-            $"held {held.TotalMilliseconds:F0} ms after the end (grace {Grace.TotalMilliseconds:F0} ms, max hold " +
-            $"{MissedEndHold.TotalSeconds:F0} s); published {published.TotalMilliseconds:F0} ms after the end; GC pauses " +
-            $"meanwhile {(GC.GetTotalPauseDuration() - pausedBefore).TotalMilliseconds:F0} ms");
-        Assert.False(stall.IsHolding);
-        Assert.Equal([true, false], reports);
-    }
-
-    [Fact]
-    public void ARemoteThatNeverWaitedHoldsNothing()
-    {
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait) { Remote = new FakeChannel() };
-        Assert.True(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))) < Prompt);
-    }
-
-    // The publishing side writes every change of its waits, under its lock, in order.
-    [Fact]
-    public void ThePublisherSeesEveryWaitBeginAndEnd()
-    {
-        var channel = new FakeChannel();
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: TimeSpan.Zero) { Publisher = channel };
-        Assert.Equal(0, channel.Read().Active);
-        using (stall.Begin())
-        {
-            Assert.Equal(1, channel.Read().Active);
-            Assert.NotEqual(0, channel.Read().JoinedStart);
-        }
-
-        Assert.Equal(0, channel.Read().Active);
-        Assert.NotEqual(0, channel.Read().LastEnd);
-    }
-
-    private sealed class FakeChannel : IHostCompileStallChannel
-    {
-        private HostCompileStallState _state;
-        private readonly object _gate = new();
-
-        public void Publish(in HostCompileStallState state)
-        {
-            lock (_gate) _state = state;
-        }
-
-        public HostCompileStallState Read()
-        {
-            lock (_gate) return _state;
-        }
     }
 
     // A thread in a one-second sleep, started once it is about to sleep, and when its sleep returned.
@@ -401,19 +307,6 @@ public sealed class HostCompileStallTests
             // Bounded is the point: a loaded run may wake seconds late, and the fault this is for never woke.
             Assert.InRange(held, HostCompileStall.DefaultMaxHold - Quick, HostCompileStall.DefaultMaxHold + TimeSpan.FromMinutes(1));
         }
-    }
-
-    // The GPU process died (or hung) with a wait open: the remote state says a compile runs forever. Each held sleep still
-    // returns after maxHold.
-    [Fact]
-    public void ARemoteWaitThatNeverEndsIsBoundedByTheLongestHold()
-    {
-        var maxHold = TimeSpan.FromMilliseconds(150);
-        var remote = new FakeChannel();
-        remote.Publish(new HostCompileStallState(1, Stopwatch.GetTimestamp() - Stopwatch.Frequency, 0));
-        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, minimumWait: MinimumWait, maxHold: maxHold) { Remote = remote };
-        // Bounded is the point: a loaded run may wake late, so the upper bound is generous.
-        Assert.InRange(Elapsed(() => stall.HoldLongSleep(TimeSpan.FromSeconds(1))), maxHold - TimeSpan.FromMilliseconds(5), maxHold + TimeSpan.FromSeconds(1));
     }
 
     // A stall of minutes still lets each held sleep return after maxHold, so the guest's own long sleepers move on.

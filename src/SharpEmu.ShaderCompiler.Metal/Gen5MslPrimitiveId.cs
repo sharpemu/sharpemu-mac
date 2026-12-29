@@ -10,6 +10,8 @@ namespace SharpEmu.ShaderCompiler.Metal;
 /// it as <c>[[primitive_id]]</c>. A vertex pipeline's rasterizer counts it over the draw. A mesh pipeline's counts only
 /// inside one mesh threadgroup, so its mesh function has to write it, in a form of the program built when a pipeline
 /// needs one (like the point and rectangle-list forms): every other pipeline keeps the program's own MSL and its caches.
+/// A rectangle list's rasterizer counts the two triangles each rectangle is drawn as (Gen5MslRectangleList), so its pixel
+/// program is built in a form that halves the count.
 /// </summary>
 public static class Gen5MslPrimitiveId
 {
@@ -25,6 +27,24 @@ public static class Gen5MslPrimitiveId
         }
 
         return pixel.Source.Contains($"{FragmentParameter} {Attribute}", StringComparison.Ordinal);
+    }
+
+    /// <summary>The source of a translated pixel program drawn with a rectangle list: the index of the rectangle.</summary>
+    public static string BuildRectanglePixelSource(string pixelSource)
+    {
+        const string Parameter = $"    uint {FragmentParameter} {Attribute}";
+        const string Triangle = "sharpemu_rect_triangle";
+        var lines = pixelSource.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        var parameter = Array.FindIndex(lines, static line => line.StartsWith(Parameter, StringComparison.Ordinal));
+        var body = parameter < 0 ? -1 : Array.IndexOf(lines, "{", parameter);
+        if (body < 0 || Array.FindIndex(lines, parameter + 1, static line => line.StartsWith(Parameter, StringComparison.Ordinal)) >= 0)
+        {
+            throw new InvalidOperationException("The pixel program has no single primitive index parameter to halve.");
+        }
+
+        lines[parameter] = lines[parameter].Replace(FragmentParameter, Triangle, StringComparison.Ordinal);
+        lines[body] = $"{{\n    const uint {FragmentParameter} = {Triangle} >> 1u;";
+        return string.Join('\n', lines);
     }
 
     /// <summary>

@@ -244,7 +244,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private void OrderBarrierAndReleaseNow()
     {
-        if (_renderEncoder != 0 && MetalV2Diagnostics.ElideGlobalBarriers && _translation is { } translation && translation.TryHoldRelease())
+        if (!_renderEncoder.IsNull && MetalV2Diagnostics.ElideGlobalBarriers && _translation is { } translation && translation.TryHoldRelease())
         {
             _globalBarriersElided++;
             return;
@@ -645,7 +645,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // A limit was reached with the first deferred flush this old: whether the commit waits.
     private PassHold HoldForOpenPass(bool coalesce, long wantedTicks)
     {
-        var passOpen = _renderEncoder != 0;
+        var passOpen = !_renderEncoder.IsNull;
         if (!HoldFlushForPass || !coalesce || !passOpen)
         {
             return PassHold.None;
@@ -681,7 +681,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private void FlushStream()
     {
-        if (_commandBuffer == 0)
+        if (_commandBuffer.IsNull)
         {
             // Nothing is open, so there is nothing to commit or to owe.
             return;
@@ -785,7 +785,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         var wanted = now - _commitWantedSince;
         if (wanted < CoalesceMaxTicks)
         {
-            if (WantedCommitGoesToDryGpu(CommitWantedWhenGpuDry, _renderEncoder != 0, _recordedCommands) &&
+            if (WantedCommitGoesToDryGpu(CommitWantedWhenGpuDry, !_renderEncoder.IsNull, _recordedCommands) &&
                 GpuRanDry(now, Volatile.Read(ref _submittedSerial)))
             {
                 CommitStream("stream-dry");
@@ -949,7 +949,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // A draw or dispatch is about to prepare: commits the open buffer if the GPU waits for it.
     private void CommitIfGpuDry()
     {
-        if (!CommitWhenGpuDry || _commandBuffer == 0 || _recordedCommands == 0)
+        if (!CommitWhenGpuDry || _commandBuffer.IsNull || _recordedCommands == 0)
         {
             return;
         }
@@ -968,7 +968,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         var verdict = GpuDryVerdictFor(
-            _recordedCommands, now - _gpuDryRecordSince, _renderEncoder != 0 ? _openPassAttachmentBytes : 0,
+            _recordedCommands, now - _gpuDryRecordSince, !_renderEncoder.IsNull ? _openPassAttachmentBytes : 0,
             GpuDryMinCommands, GpuDryMinTicks, GpuDrySplitTicksPerMb, GpuDrySplitPercent);
         var spell = submitted + 1;
         switch (verdict)
@@ -1737,8 +1737,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
         else if ((sourceIsFinal || deferStableGpuResult) &&
             (LabelsAtCommit ||
-             (MetalV2Diagnostics.DeferLabelWrites && _renderEncoder != 0) ||
-             (DefersCopiesInCompute && _computeEncoder != 0)))
+             (MetalV2Diagnostics.DeferLabelWrites && !_renderEncoder.IsNull) ||
+             (DefersCopiesInCompute && !_computeEncoder.IsNull)))
         {
             // Held to the commit, the copies need a command buffer to land in.
             if (LabelsAtCommit)
@@ -2321,8 +2321,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         var buffer = InFlightBufferFor(serial, out _);
-        if (buffer == 0 || !WaitForBufferFinished(buffer) ||
-            MetalV2Native.SendValue(buffer, SelCommandBufferStatus) != CommandBufferStatusError)
+        if (buffer.IsNull || !WaitForBufferFinished(buffer) ||
+            buffer.Status() != CommandBufferStatusError)
         {
             // Not in the ring: sampled and released, so the event passed it or its failure is recorded. Not finished:
             // the queue is stopping, and the wait after this returns at once. Completed: the event passes it.
@@ -2339,19 +2339,19 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
             var headSerial = _inFlightSerials[_inFlightHead];
             var idleTimes = _inFlightIdleTimes[_inFlightHead];
-            _inFlightBuffers[_inFlightHead] = 0;
+            _inFlightBuffers[_inFlightHead] = default;
             _inFlightHead = (_inFlightHead + 1) % MaxInFlightSubmissions;
             _inFlightCount--;
             SampleSubmission(head, headSerial, in idleTimes);
-            MetalNative.SendVoid(head, SelRelease);
+            head.Release();
         }
     }
 
     // A committed command buffer has completed or failed; false when the completion queue stopped first. The completion
     // queue's wait: woken by every command-buffer completion, and ended by the queue stopping.
-    private bool WaitForBufferFinished(nint buffer)
+    private bool WaitForBufferFinished(MetalCommandBuffer buffer)
     {
-        bool Finished() => MetalV2Native.SendValue(buffer, SelCommandBufferStatus) >= CommandBufferStatusCompleted;
+        bool Finished() => buffer.Status() >= CommandBufferStatusCompleted;
         while (!_completions.WaitUntil(Finished, CompletionStallMilliseconds))
         {
             MetalV2Diagnostics.WarnOnce(
@@ -2859,12 +2859,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private const int MaxOverlayEntriesBeforeRetire = 256;
 
-    internal bool RenderEncoderOpen => _renderEncoder != 0;
+    internal bool RenderEncoderOpen => !_renderEncoder.IsNull;
 
     /// <summary>The open pass's encoder, for a test that encodes a draw of its own into it.</summary>
-    internal nint RenderEncoderForTest => _renderEncoder;
+    internal MetalEncoder RenderEncoderForTest => _renderEncoder;
 
-    internal bool ComputeEncoderOpen => _computeEncoder != 0;
+    internal bool ComputeEncoderOpen => !_computeEncoder.IsNull;
 
     /// <summary>
     /// Whether a copy recorded while a compute encoder is open waits for its end instead of
@@ -3209,7 +3209,6 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     private static readonly bool LabelBarrierShared = LabelBarrierMode != "event";
 
-    private static readonly nint SelEncodeWaitForEvent = MetalNative.Selector("encodeWaitForEvent:value:");
     private static readonly nint SelNewEvent = MetalNative.Selector("newEvent");
 
     private nint _labelBarrierEvent;
@@ -3221,7 +3220,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     // The command buffer the current event belongs to, its serial, and the events of earlier
     // command buffers, released once those are done.
-    private nint _labelBarrierCommandBuffer;
+    private MetalCommandBuffer _labelBarrierCommandBuffer;
     private ulong _labelBarrierSerial;
     private readonly List<(nint Event, ulong Serial, bool Shared, ulong Value)> _retiredLabelBarrierEvents = [];
 
@@ -3327,7 +3326,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // the earlier stores visible first; none landed late in hundreds of tries.
     // cpuOrdered: the copies hold a label that must not reach the CPU before the stores encoded ahead of this barrier
     // (CpuOrderedLabels), so the barrier is the shared event whatever the copies' own cache action.
-    private void EncodeLabelBarrier(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
+    private void EncodeLabelBarrier(MetalCommandBuffer commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered = false)
     {
         if (!LabelBarrierEnabled)
         {
@@ -3369,19 +3368,19 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     private nint _deviceBarrierEvent;
     private ulong _deviceBarrierValue;
     private ulong _deviceBarrierBefore;
-    private nint _deviceBarrierCommandBuffer;
+    private MetalCommandBuffer _deviceBarrierCommandBuffer;
     private ulong _deviceBarrierSerial;
 
     // EncodeEventBarrier's ordering without its visibility: one device-only event per command buffer.
-    private void EncodeDeviceEventBarrier(nint commandBuffer)
+    private void EncodeDeviceEventBarrier(MetalCommandBuffer commandBuffer)
     {
         var value = NextDeviceBarrierValue(commandBuffer);
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, _deviceBarrierEvent, value);
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, _deviceBarrierEvent, value);
+        commandBuffer.SignalEvent(_deviceBarrierEvent, value);
+        commandBuffer.WaitForEvent(_deviceBarrierEvent, value);
     }
 
     // The command buffer's device-only event (made on first use in it) and the next value to signal on it.
-    private ulong NextDeviceBarrierValue(nint commandBuffer)
+    private ulong NextDeviceBarrierValue(MetalCommandBuffer commandBuffer)
     {
         if (_deviceBarrierEvent == 0 || commandBuffer != _deviceBarrierCommandBuffer || _deviceBarrierSerial != _submissionSerial)
         {
@@ -3406,7 +3405,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     // Work encoded after this point starts only when everything encoded before it in the
     // command buffer has finished and its stores are visible.
-    private void EncodeEventBarrier(nint commandBuffer)
+    private void EncodeEventBarrier(MetalCommandBuffer commandBuffer)
     {
         // One event per command buffer. Command buffers overlap on the GPU, and with one event
         // across all of them a later buffer's signal of a lower value could land between an
@@ -3498,7 +3497,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         return counts;
     }
 
-    private nint EnsureDeviceBarrierEvent(nint commandBuffer, out ulong value)
+    private nint EnsureDeviceBarrierEvent(MetalCommandBuffer commandBuffer, out ulong value)
     {
         value = NextDeviceBarrierValue(commandBuffer);
         return _deviceBarrierEvent;
@@ -3511,17 +3510,17 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// <paramref name="deviceEvent"/> with <paramref name="deviceValue"/> instead. Shared with the device race test.
     /// </summary>
     internal static void EncodeCpuVisibleBarrier(
-        nint commandBuffer, nint sharedEvent, ulong sharedValue, nint deviceEvent, ulong deviceValue, bool waitOnDevice)
+        MetalCommandBuffer commandBuffer, nint sharedEvent, ulong sharedValue, nint deviceEvent, ulong deviceValue, bool waitOnDevice)
     {
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, sharedEvent, sharedValue);
+        commandBuffer.SignalEvent(sharedEvent, sharedValue);
         if (!waitOnDevice)
         {
-            MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, sharedEvent, sharedValue);
+            commandBuffer.WaitForEvent(sharedEvent, sharedValue);
             return;
         }
 
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeSignalEvent, deviceEvent, deviceValue);
-        MetalV2Native.SendEventValue(commandBuffer, SelEncodeWaitForEvent, deviceEvent, deviceValue);
+        commandBuffer.SignalEvent(deviceEvent, deviceValue);
+        commandBuffer.WaitForEvent(deviceEvent, deviceValue);
     }
 
     private void ReleaseCompletedLabelBarrierEvents()
@@ -3553,7 +3552,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         });
     }
 
-    private void EncodeLabelCopies(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies)
+    private void EncodeLabelCopies(MetalCommandBuffer commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies)
     {
         using var encodeScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(
             SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.CommandLabelEncode);
@@ -3594,7 +3593,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     internal long CpuOrderedLandings => Interlocked.Read(ref _cpuOrderedLandings);
 
     // One barrier, then the copies in order, in one blit encoder or one scatter dispatch.
-    private void EncodeLabelCopySegment(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
+    private void EncodeLabelCopySegment(MetalCommandBuffer commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
     {
         if (copies.IsEmpty)
         {
@@ -3612,7 +3611,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
     }
 
-    private void EncodeLabelCopySegmentCore(nint commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
+    private void EncodeLabelCopySegmentCore(MetalCommandBuffer commandBuffer, ReadOnlySpan<DeferredLabelCopy> copies, bool cpuOrdered)
     {
         if (TryEncodeLabelScatter(commandBuffer, copies, cpuOrdered))
         {
@@ -3622,9 +3621,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         EncodeLabelBarrier(commandBuffer, copies, cpuOrdered);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(commandBuffer, MetalProfiledEncoder.Blit, $"label-copies n={copies.Length}")
-            : MetalNative.Send(commandBuffer, SelBlitEncoder);
+            : commandBuffer.BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw GpuFatal.Fatal("A Metal blit encoder could not be created for an end-of-pipe label.");
         }
@@ -3634,9 +3633,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             foreach (ref readonly var copy in copies)
             {
-                MetalNative.SendCopyBuffer(
-                    encoder,
-                    SelCopyBuffer,
+                encoder.CopyBuffer(
                     copy.StagingBuffer,
                     (nuint)copy.StagingOffset,
                     copy.DestinationBuffer,
@@ -3647,7 +3644,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         finally
         {
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
     }
 
@@ -3762,7 +3759,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// any work. The read-binding memo refuses a hit exactly where this holds, so a hit never
     /// skips a landing the full path makes.
     /// </summary>
-    internal bool HeldCopiesOrderBeforeBinds => _computeEncoder != 0 || _renderEncoder != 0 || LabelsAtCommit;
+    internal bool HeldCopiesOrderBeforeBinds => !_computeEncoder.IsNull || !_renderEncoder.IsNull || LabelsAtCommit;
 
     /// <summary>
     /// A draw or dispatch about to bind these guest bytes runs after the command-processor
@@ -3792,13 +3789,13 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         // reads or writes them, and must see the copy, or overwrite it, in stream order.
         _landDeferredLabels = true;
         _labelLandCause = cause;
-        if (_computeEncoder != 0 && TryLandHeldCopiesInComputeEncoder())
+        if (!_computeEncoder.IsNull && TryLandHeldCopiesInComputeEncoder())
         {
             // Copies the CPU need not see first land in the open compute encoder (MetalRenderHost.LabelScatter.cs).
             return;
         }
 
-        if (_computeEncoder != 0 || _renderEncoder != 0)
+        if (!_computeEncoder.IsNull || !_renderEncoder.IsNull)
         {
             EndEncoders(PassEndCause.Other);
         }
@@ -4519,6 +4516,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         FlushCommandBuffer(PassEndCause.Present);
         Interlocked.Increment(ref BlankFlipsPresented);
         _flipTarget.PublishGuestFrame(_blankFlipTexture, width, height, requestId: 0, serial, isHdr: false);
+        // The picture before the black one is not what the next flip follows.
+        _interpolator?.Skip();
     }
 
     private unsafe nint CreateBlackTexture(uint width, uint height)
@@ -4571,6 +4570,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     {
         Interlocked.Increment(ref _flipAttempts);
         Interlocked.Increment(ref FlipsCaptured);
+        ManagedHeapRelief.FrameCaptured();
         // The stream reached a guest flip (a no-buffer one too): the frame pacer's next budget starts now.
         _framePacer?.OnGuestFlip();
         NoteFlipForCompilingDraws();
@@ -4648,6 +4648,9 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             presented = FlipFrameForPresenter(texture, gpuQueued, out copied);
         }
 
+        // The frame between the last flip and this one, in the same command buffer (MetalRenderHost.FrameInterpolation.cs).
+        var generated = FrameInterpolation && _flipTarget is not null && texture != 0 ? InterpolateFlip(image, presented, copied) : 0;
+
         // The serial of the command buffer holding the copy: the presenter promotes the frame
         // only once it completed, so it never samples a copy still being written.
         var serial = SubmissionSerial;
@@ -4681,7 +4684,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             Math.Max(displayBuffer.Height, 1),
             requestId,
             serial,
-            VideoOutBackendServices.IsHdrPixelFormat(displayBuffer.PixelFormat));
+            VideoOutBackendServices.IsHdrPixelFormat(displayBuffer.PixelFormat),
+            generated);
         if (MetalV2Diagnostics.FlipAhead)
         {
             // Only GPU flips are published ahead; a CPU flip counts as live, as before the snapshot.
@@ -4747,6 +4751,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         }
 
         view = view with { Mapping = PresentSwizzle(request.Description.Bgra16, image.Description.Bgra16) };
+        image.FlipView = view;
         return _imageCache.AcquirePresentationView(imageIdentifier, in view);
     }
 
@@ -5002,7 +5007,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // one frame every few seconds, every queue parked on another's flag).
     private void CommitRecordedWhileBlocked()
     {
-        if (_commandBuffer != 0 && _encodersInBuffer != 0)
+        if (!_commandBuffer.IsNull && _encodersInBuffer != 0)
         {
             FlushCommandBuffer(MetalFlushCause.WaitUncommitted);
         }
@@ -5033,8 +5038,9 @@ internal interface IMetalFlipTarget
     bool HasFlipSlot(int reserved);
 
     // The texture is presented once the submission serial completes; the presenter
-    // retains it until the frame it belongs to has been shown.
-    void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr);
+    // retains it until the frame it belongs to has been shown. <paramref name="generated"/> is the frame halfway
+    // between the previous flip's and this one, shown first, or zero (SHARPEMU_FRAME_INTERPOLATION).
+    void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0);
 }
 
 /// <summary>When a clock label's value is sampled (see MetalRenderHost.ClockSampling).</summary>

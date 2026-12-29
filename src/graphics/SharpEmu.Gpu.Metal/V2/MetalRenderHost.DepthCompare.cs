@@ -15,8 +15,6 @@ namespace SharpEmu.Gpu.Metal.V2;
 //   compare reads function 0 (NEVER) and the native view;
 // - binds only the view of a pair the shader samples for the bound T#: the native depth view when its format has a
 //   depth equivalent, the colour twin otherwise; the other is bound null (BoundImageWords), as Vulkan does.
-// The GPU process runs the shared engine itself (SplitGpuHost composes the whole backend there), so the program, its
-// layout and the snapshot words this reads are all local to the process that binds.
 internal sealed partial class MetalRenderHost
 {
     private static readonly uint[] NullImageWords = new uint[8];

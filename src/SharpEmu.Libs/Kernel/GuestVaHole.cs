@@ -34,7 +34,10 @@ internal static class GuestVaHole
     // fixed mach_vm_allocate in either fails with KERN_NO_SPACE and an mmap hint there is moved, while
     // 0xF_BFFF_0000 and 0x70_0000_0000 map exactly.
     public const ulong Start = 0xF_C000_0000UL;
-    public const ulong End = 0x70_0000_0000UL;
+    public const ulong End = SharpEmu.HLE.GuestMemoryLayout.HostBlockedWindowEnd;
+
+    // Where a search goes on that has run into the window.
+    public const ulong SearchEnd = SharpEmu.HLE.GuestMemoryLayout.HostPlacementStart;
 
     // Where the PS5 user area's first byte (0x10_0000_0000) moves to; SHARPEMU_VA_HOLE_BASE overrides it
     // (hexadecimal). The shift is anchored there rather than at Start because the load-time patcher moves the
@@ -144,12 +147,26 @@ internal static class GuestVaHole
     public static bool OverlapsShadow(ulong address, ulong length) =>
         OverlapsRange(address, length, unchecked(Start + Shift), unchecked(End + Shift));
 
-    // What kernel-chosen searches avoid while there is room elsewhere: the shadow, and below it the AMM and
-    // multimap areas, which the AMPR library reserves (fixed) at a title's first AMM call.
-    public static ulong SearchExclusionStart => Math.Min(SharpEmu.Libs.Ampr.AmprExports.AmmAreaStart, unchecked(Start + Shift));
+    // What kernel-chosen searches avoid while there is room elsewhere: the AMM and multimap areas, which the AMPR
+    // library reserves (fixed) at a title's first AMM call, and with relocation the shadow above them. Without
+    // relocation only a host avoids them whose placements begin right there (GuestMemoryLayout.HostPlacementStart): on
+    // the others a title has 64 GiB of placements before the first one reaches them.
+    public static bool AvoidsAmmArea =>
+        AvoidsAmmAreaOverride ?? SharpEmu.HLE.GuestMemoryLayout.HostPlacementStart >= SharpEmu.Libs.Ampr.AmprExports.AmmAreaStart;
+
+    internal static bool? AvoidsAmmAreaOverride { get; set; }
+
+    public static bool HasSearchExclusion => Relocates || AvoidsAmmArea;
+
+    private static ulong SearchExclusionStart => Relocates
+        ? Math.Min(SharpEmu.Libs.Ampr.AmprExports.AmmAreaStart, unchecked(Start + Shift))
+        : SharpEmu.Libs.Ampr.AmprExports.AmmAreaStart;
+
+    private static ulong SearchExclusionEnd =>
+        Relocates ? unchecked(End + Shift) : SharpEmu.Libs.Ampr.AmprExports.AmmMultimapAreaEnd;
 
     public static bool OverlapsSearchExclusion(ulong address, ulong length) =>
-        OverlapsRange(address, length, SearchExclusionStart, unchecked(End + Shift));
+        HasSearchExclusion && OverlapsRange(address, length, SearchExclusionStart, SearchExclusionEnd);
 
     private static bool OverlapsRange(ulong address, ulong length, ulong start, ulong end) =>
         length != 0 && start < end && address < end && (address > ulong.MaxValue - length || address + length > start);
@@ -227,10 +244,12 @@ internal static class GuestVaHole
         while (true)
         {
             // The translated window starts a little below the host's guard, and a range across that edge is in two places.
-            if (SkipsSearch && (Overlaps(desired, length) || (desired < End && !GuestAddressWindow.IsContiguous(desired, length))))
-                desired = End;
-            else if (avoidShadow && Relocates && OverlapsSearchExclusion(desired, length))
-                desired = unchecked(End + Shift);
+            if (SkipsSearch && length != 0 &&
+                ((desired < SearchEnd && (desired > ulong.MaxValue - length || desired + length > Start)) ||
+                 (desired < End && !GuestAddressWindow.IsContiguous(desired, length))))
+                desired = SearchEnd;
+            else if (avoidShadow && OverlapsSearchExclusion(desired, length))
+                desired = SearchExclusionEnd;
             else
                 return desired;
         }

@@ -212,7 +212,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // A dispatch whose counts the CPU knows. The pipeline and its bindings are set.
-    private unsafe void SendWaitingGroups(nint encoder, MetalPipelineEntry entry, uint groupsX, uint groupsY, uint groupsZ,
+    private unsafe void SendWaitingGroups(MetalEncoder encoder, MetalPipelineEntry entry, uint groupsX, uint groupsY, uint groupsZ,
         (uint X, uint Y, uint Z) groupBase)
     {
         var (x, y, z) = (Math.Max(groupsX, 1), Math.Max(groupsY, 1), Math.Max(groupsZ, 1));
@@ -229,14 +229,14 @@ internal sealed partial class MetalRenderHost
             var start = plan.Base(index, x, y, z);
             var groups = plan.Groups(index, x, y, z);
             (first[0], first[1], first[2]) = (groupBase.X + start.X, groupBase.Y + start.Y, groupBase.Z + start.Z);
-            MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)first, 3 * sizeof(uint), Gen5MslArgumentLayout.GroupBaseBufferIndex);
-            MetalNative.SendDispatch(encoder, SelDispatchThreadgroups,
+            encoder.SetBytes(MetalStage.Compute, (nint)first, 3 * sizeof(uint), Gen5MslArgumentLayout.GroupBaseBufferIndex);
+            encoder.DispatchThreadgroups(
                 new MtlSize { Width = groups.X, Height = groups.Y, Depth = groups.Z }, entry.ThreadsPerThreadgroup);
         }
     }
 
     // The same where a check may still zero the counts on the GPU (CheckDispatch): as many slots as they need if it does not.
-    private WaitingBatches SplitCheckedGroups(nint encoder, MetalPipelineEntry entry, in MetalGuestRange checkedGroups,
+    private WaitingBatches SplitCheckedGroups(MetalEncoder encoder, MetalPipelineEntry entry, in MetalGuestRange checkedGroups,
         uint groupsX, uint groupsY, uint groupsZ, (uint X, uint Y, uint Z) groupBase)
     {
         if (!entry.GroupsWaitForEachOther || !checkedGroups.IsValid)
@@ -250,12 +250,12 @@ internal sealed partial class MetalRenderHost
 
     // The slots of a dispatch only the GPU knows the counts of, for SendCountedDispatch. Called before the pipeline and its
     // bindings are set.
-    private WaitingBatches SplitCountedGroups(nint encoder, MetalPipelineEntry entry, in MetalGuestRange groups) =>
+    private WaitingBatches SplitCountedGroups(MetalEncoder encoder, MetalPipelineEntry entry, in MetalGuestRange groups) =>
         entry.GroupsWaitForEachOther
             ? EncodeWaitingSplit(encoder, entry, in groups, WaitingGroupsAtOnce == 0 ? 1 : CountedWaitingBatches, CountedWaitingBatches, default)
             : default;
 
-    private unsafe WaitingBatches EncodeWaitingSplit(nint encoder, MetalPipelineEntry entry, in MetalGuestRange groups, uint slots, uint most,
+    private unsafe WaitingBatches EncodeWaitingSplit(MetalEncoder encoder, MetalPipelineEntry entry, in MetalGuestRange groups, uint slots, uint most,
         (uint X, uint Y, uint Z) groupBase)
     {
         ReportCrowdedGroups();
@@ -271,18 +271,18 @@ internal sealed partial class MetalRenderHost
         var split = stackalloc uint[7] { WaitingGroupsAtOnce, most, slots, (uint)entry.VertexHash, groupBase.X, groupBase.Y, groupBase.Z };
         NameSubmissionResidents(encoder, stages: 0, ResidentMarkCompute);
         BeginWordTransfer(encoder, _waitingGroupsPipeline);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, groups.Buffer, (nuint)groups.Offset, 0);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, list.Buffer, (nuint)list.Offset, 1);
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)split, 7 * sizeof(uint), 2);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, _crowdedGroupsBuffer, 0, 3);
-        MetalNative.SendDispatch(encoder, SelDispatchThreadgroups,
+        encoder.SetBuffer(MetalStage.Compute, groups.Buffer, (nuint)groups.Offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, list.Buffer, (nuint)list.Offset, 1);
+        encoder.SetBytes(MetalStage.Compute, (nint)split, 7 * sizeof(uint), 2);
+        encoder.SetBuffer(MetalStage.Compute, _crowdedGroupsBuffer, 0, 3);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = 1, Height = 1, Depth = 1 });
         EndWordTransfer(encoder);
         return new WaitingBatches(list, slots);
     }
 
     // An indirect dispatch, whole or in the batches it was split into.
-    private void SendCountedDispatch(nint encoder, MetalPipelineEntry entry, in MetalGuestRange groups, in WaitingBatches batches)
+    private void SendCountedDispatch(MetalEncoder encoder, MetalPipelineEntry entry, in MetalGuestRange groups, in WaitingBatches batches)
     {
         if (batches.Count != 0)
         {
@@ -290,10 +290,10 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        MetalV2Native.SendDispatchIndirect(encoder, SelDispatchIndirect, groups.Buffer, (nuint)groups.Offset, entry.ThreadsPerThreadgroup);
+        encoder.DispatchIndirect(groups.Buffer, (nuint)groups.Offset, entry.ThreadsPerThreadgroup);
     }
 
-    private void SendWaitingBatches(nint encoder, MetalPipelineEntry entry, in WaitingBatches batches)
+    private void SendWaitingBatches(MetalEncoder encoder, MetalPipelineEntry entry, in WaitingBatches batches)
     {
         var slot = batches.Slots.Offset;
         for (var index = 0u; index < batches.Count; index++, slot += BatchBytes)
@@ -303,14 +303,13 @@ internal sealed partial class MetalRenderHost
                 SendWaitingBarrier(encoder);
             }
 
-            MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, batches.Slots.Buffer, (nuint)slot, Gen5MslArgumentLayout.GroupBaseBufferIndex);
-            MetalV2Native.SendDispatchIndirect(
-                encoder, SelDispatchIndirect, batches.Slots.Buffer, (nuint)(slot + BatchCounts), entry.ThreadsPerThreadgroup);
+            encoder.SetBuffer(MetalStage.Compute, batches.Slots.Buffer, (nuint)slot, Gen5MslArgumentLayout.GroupBaseBufferIndex);
+            encoder.DispatchIndirect(batches.Slots.Buffer, (nuint)(slot + BatchCounts), entry.ThreadsPerThreadgroup);
         }
     }
 
-    private void SendWaitingBarrier(nint encoder) =>
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+    private void SendWaitingBarrier(MetalEncoder encoder) =>
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
 
     private void NoteCrowded(MetalPipelineEntry entry, in WaitingBatchPlan plan, uint x, uint y, uint z)
     {

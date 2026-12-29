@@ -11,12 +11,12 @@
 // buffer, the gap from -commit to kernelStartTime (the driver picking it up) and to
 // the completion, plus how many completions took longer than fifty milliseconds.
 //
-// Build and run (the emulator is x86-64 under Rosetta, so the control is too):
+// Build and run:
 //
-//   clang -arch x86_64 -fobjc-arc -O2 -Wno-gnu-folding-constant \
+//   clang -fobjc-arc -O2 -Wno-gnu-folding-constant \
 //       -framework Foundation -framework AppKit -framework Metal -framework QuartzCore \
 //       -o /tmp/metal-submit-latency scripts/macos/metal-submit-latency.m
-//   arch -x86_64 /tmp/metal-submit-latency [rate|windows|presenter|guard|all]
+//   /tmp/metal-submit-latency [rate|windows|presenter|guard|all]
 //
 // IMPORTANT: nothing else may be using the GPU. A game running in another window
 // turns every case below into 350-960 ms stalls, which is what made this look like a

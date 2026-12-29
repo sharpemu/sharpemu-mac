@@ -190,7 +190,7 @@ public sealed unsafe class MetalEncoderFenceTests(ITestOutputHelper output)
             Assert.True(_residency != 0, MetalNative.DescribeError(error));
             MetalNative.SendVoid(_residency, Selector("addAllocation:"), _texture);
             MetalNative.SendVoid(_residency, Selector("commit"));
-            MetalNative.SendVoid(_rig.Queue, Selector("addResidencySet:"), _residency);
+            Assert.True(_rig.Queue.TryAddResidencySet(_residency));
         }
 
         public MetalRenderHost Host => _rig.Host;
@@ -222,37 +222,36 @@ public sealed unsafe class MetalEncoderFenceTests(ITestOutputHelper output)
         private void Dispatch(nint pipeline, uint steps, uint threads, bool store)
         {
             var encoder = Host.EnsureComputeEncoder();
-            MetalNative.SendVoid(encoder, Selector("setComputePipelineState:"), pipeline);
-            Bind(encoder, string.Empty, steps, store);
-            MetalNative.SendDispatch(encoder, Selector("dispatchThreads:threadsPerThreadgroup:"),
+            encoder.SetComputePipelineState(pipeline);
+            Bind(encoder, MetalStage.Compute, steps, store);
+            encoder.DispatchThreads(
                 new MtlSize { Width = threads, Height = 1, Depth = 1 }, new MtlSize { Width = 8, Height = 1, Depth = 1 });
         }
 
         private void Draw(nint pipeline, uint steps, bool store) => _rig.Draw(_opening, [_target], draw: _ =>
         {
             var encoder = Host.RenderEncoderForTest;
-            Assert.NotEqual(0, encoder);
-            MetalNative.SendVoid(encoder, Selector("setRenderPipelineState:"), pipeline);
-            Bind(encoder, store ? "Vertex" : "Fragment", steps, store);
-            MetalNative.SendDrawPrimitives(encoder, Selector("drawPrimitives:vertexStart:vertexCount:"), 3, 0, 3);
+            Assert.False(encoder.IsNull);
+            encoder.SetRenderPipelineState(pipeline);
+            Bind(encoder, store ? MetalStage.Vertex : MetalStage.Fragment, steps, store);
+            encoder.Draw(3, 0, 3);
         });
 
-        private void Bind(nint encoder, string stage, uint steps, bool store)
+        private void Bind(MetalEncoder encoder, MetalStage stage, uint steps, bool store)
         {
-            string Set(string what, string rest) => stage.Length == 0 ? $"set{what}:{rest}" : $"set{stage}{what}:{rest}";
             if (store)
             {
                 var value = After;
-                MetalNative.SendSetAtIndex(encoder, Selector(Set("Texture", "atIndex:")), _texture, 0);
-                MetalNative.SendSetBytes(encoder, Selector(Set("Bytes", "length:atIndex:")), (nint)(&value), sizeof(float), 3);
+                encoder.SetTexture(stage, _texture, 0);
+                encoder.SetBytes(stage, (nint)(&value), sizeof(float), 3);
             }
             else
             {
-                MetalNative.SendSetBuffer(encoder, Selector(Set("Buffer", "offset:atIndex:")), _heap, 0, 0);
-                MetalNative.SendSetBuffer(encoder, Selector(Set("Buffer", "offset:atIndex:")), _seen, 0, 1);
+                encoder.SetBuffer(stage, _heap, 0, 0);
+                encoder.SetBuffer(stage, _seen, 0, 1);
             }
 
-            MetalNative.SendSetBytes(encoder, Selector(Set("Bytes", "length:atIndex:")), (nint)(&steps), sizeof(uint), 2);
+            encoder.SetBytes(stage, (nint)(&steps), sizeof(uint), 2);
         }
 
         private nint Function(string name) =>
@@ -298,7 +297,6 @@ public sealed unsafe class MetalEncoderFenceTests(ITestOutputHelper output)
 
         public void Dispose()
         {
-            MetalNative.SendVoid(_rig.Queue, Selector("removeResidencySet:"), _residency);
             _rig.Dispose();
             Release(_residency, _seen, _heap, _texture, _writePass, _readPass, _writeKernel, _readKernel, _library);
         }

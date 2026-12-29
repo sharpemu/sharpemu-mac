@@ -7,19 +7,17 @@ Starts `SharpEmu.app/Contents/MacOS/SharpEmu <guest.bin>` (SHARPEMU_SHADER_PREWA
 game window never takes focus from whoever uses the Mac, plus --env, which can override either), output to a log,
 and checks what a correct run must show:
   * the guest's own result: "Result=ORBIS_GEN2_OK", "@@ DONE", exit code 0, no "@@ ERROR" line, no fatal line;
-  * a clean shutdown: no thread left running / could-not-stop warning, the process pair gone within --exit-grace seconds of
+  * a clean shutdown: no thread left running / could-not-stop warning, the process gone within --exit-grace seconds of
     the end (every process seen under the app is tracked), no crash report newer than the run;
-  * gpuflip: the guest's flips all verified, and the GPU process's shutdown summary ("[GPU-SPLIT] GPU host summary")
-    shows every flip it was given presented and every submission completed (see check_gpuflip);
+  * gpuflip: the guest's flips all verified (see check_gpuflip);
   * gpuflip picture: macrun sets SHARPEMU_PRESENT_PROBE=60x34 (--env SHARPEMU_PRESENT_PROBE=0 turns the check off, and the
     result line then says picture=off), so the presenter reads back what it showed through its screenshot path and prints
     one "present_probe" line when its window closes; the samples must be the guest's colour bars under a band that shows
     the index of its last flip, read from the last frame the window drew (see check_gpuflip_picture). No screenshot of the
     screen is taken.
 --sigterm-after S sends SIGTERM to the app S seconds after the guest's "@@ MARK start" line (gpuflip: inside the flip loop),
-or after launch if no such line appears; the guest result is then not required, only a prompt, crash-free exit of both
-processes and a GPU summary in which every flip ended as presented, refused, discarded or cancelled (a clean run needs
-every flip presented). Never starts while another SharpEmu or SharpEmu.GpuHost runs (waits up to --wait-idle).
+or after launch if no such line appears; the guest result is then not required, only a prompt, crash-free exit.
+Never starts while another SharpEmu runs (waits up to --wait-idle).
 Prints one "[macrun] ... ok=True|False" line and the reasons; exit status 0 only when ok.
 """
 import argparse
@@ -34,7 +32,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 DEFAULT_APP = os.path.join(REPO, "artifacts/macos/SharpEmu.app/Contents/MacOS/SharpEmu")
-PROCESS_NAMES = ("SharpEmu", "SharpEmu.GpuHost")
+PROCESS_NAMES = ("SharpEmu",)
 # ReportCrash writes a crashing user process's .ips to /Library/Logs/DiagnosticReports (root-owned) on current macOS, not
 # only under the user's Library: both are searched.
 CRASH_DIRS = (os.path.expanduser("~/Library/Logs/DiagnosticReports"), "/Library/Logs/DiagnosticReports")
@@ -42,7 +40,6 @@ CRASH_DIRS = (os.path.expanduser("~/Library/Logs/DiagnosticReports"), "/Library/
 # Lines that make any run fail: the loader's fatal path and every "a thread / stream did not stop" shutdown warning.
 FATAL_RE = re.compile(r"\[FATAL\]|Unhandled exception")
 SHUTDOWN_WARN_RE = re.compile(r"left running|could not stop|did not stop|did not end within|did not exit", re.IGNORECASE)
-SUMMARY_RE = re.compile(r"\[GPU-SPLIT\] GPU host summary (.*)")
 PROBE_RE = re.compile(r"\[METAL-V2\]\[INFO\] present_probe (sequence=.*)")
 PROBE_MISSING_RE = re.compile(r"\[METAL-V2\]\[WARN\] present_probe (.*)")
 PROBE_ENV = "SHARPEMU_PRESENT_PROBE"
@@ -112,18 +109,8 @@ def check_common(text, rc, expect_result=True):
     return reasons
 
 
-def gpu_summary(text):
-    """The last GPU host summary line's fields, or None."""
-    found = None
-    for line in text.splitlines():
-        m = SUMMARY_RE.search(line)
-        if m:
-            found = parse_kv(m.group(1))
-    return found
-
-
 def check_gpuflip(text, expect_result=True, picture=False):
-    """gpuflip's own verdict plus what B says it did, and with picture, what B showed. Returns (reasons, facts)."""
+    """gpuflip's own verdict, and with picture, what the window showed. Returns (reasons, facts)."""
     reasons, facts = [], {}
     totals = guest_rows(text, "gpuflip.total")
     if picture:
@@ -141,40 +128,10 @@ def check_gpuflip(text, expect_result=True, picture=False):
             reasons.append(f"gpuflip: flips_ok={t.get('flips_ok')} of frames={t.get('frames')} verify_bad={t.get('verify_bad')}")
     elif expect_result:
         reasons.append("gpuflip: no @@ gpuflip.total line")
-    s = gpu_summary(text)
-    if s is None:
-        reasons.append("no GPU host summary line (B did not shut down through its summary, or never started)")
-        return reasons, facts
-    facts.update({f"gpu_{k}": v for k, v in s.items()})
-    flips, presented = s.get("flips"), s.get("flips_presented")
-    if not isinstance(flips, int) or not isinstance(presented, int):
-        reasons.append(f"GPU host summary without flip counters: {s}")
-        return reasons, facts
-    if expect_result:
-        if presented != flips:
-            reasons.append(f"GPU host presented {presented} of {flips} flips")
-    else:
-        # A stop can meet a flip on its way: the GPU process refuses, discards or cancels it and tells the guest process
-        # so. What it may not do is lose one, so every flip it was given has to end in exactly one of the four counters.
-        ended = [s.get(k) for k in ("flips_presented", "flips_refused", "flips_discarded", "flips_cancelled")]
-        if not all(isinstance(v, int) for v in ended):
-            reasons.append(f"GPU host summary without every flip outcome counter: {s}")
-        elif sum(ended) != flips:
-            reasons.append(f"GPU host accounted for {sum(ended)} of {flips} flips "
-                           f"(presented {ended[0]}, refused {ended[1]}, discarded {ended[2]}, cancelled {ended[3]})")
-    if expect_result and totals and flips != totals[-1].get("frames"):
-        reasons.append(f"GPU host was given {flips} flips, the guest submitted {totals[-1].get('frames')}")
-    subs, done = s.get("submissions"), s.get("submissions_completed")
-    if isinstance(subs, int) and isinstance(done, int) and done != subs:
-        reasons.append(f"GPU host completed {done} of {subs} submissions")
-    if isinstance(s.get("submissions_failed"), int) and s["submissions_failed"]:
-        reasons.append(f"GPU host failed {s['submissions_failed']} submissions")
     agc = guest_rows(text, "gpuflip.agc")
     if expect_result and agc:
         a = agc[-1]
         facts.update({f"agc_{k}": v for k, v in a.items()})
-        if isinstance(subs, int) and isinstance(a.get("submits"), int) and subs < a["submits"]:
-            reasons.append(f"GPU host saw {subs} submissions, the guest made {a['submits']}")
     return reasons, facts
 
 
@@ -344,7 +301,7 @@ def main():
     ap.add_argument("--log", default=None, help="log path (default: <guest dir>/<guest>-<time>.log)")
     ap.add_argument("--timeout", type=float, default=120, help="cap in seconds: SIGTERM, never SIGKILL (exit 4 if still alive 30 s later)")
     ap.add_argument("--sigterm-after", type=float, default=None, help="send SIGTERM this many seconds after the guest's @@ MARK start line")
-    ap.add_argument("--exit-grace", type=float, default=5, help="seconds after a SIGTERM (or the end) for both processes to be gone")
+    ap.add_argument("--exit-grace", type=float, default=5, help="seconds after a SIGTERM (or the end) for the process to be gone")
     ap.add_argument("--wait-idle", type=float, default=600, help="seconds to wait for another SharpEmu to finish first")
     args = ap.parse_args()
 
@@ -384,7 +341,7 @@ def main():
         if now >= args.timeout and not timed_out:
             timed_out, term_at = True, time.time()
             proc.send_signal(signal.SIGTERM)
-        # Never SIGKILL: killing a process pair doing GPU work has been linked to GPU-driver kernel panics on macOS. A pair
+        # Never SIGKILL: killing a process doing GPU work has been linked to GPU-driver kernel panics on macOS. A process
         # that ignores SIGTERM for 30 s is reported (and left running) instead.
         if term_at is not None and time.time() - term_at > 30:
             print(f"[macrun] the app (pid {proc.pid}) did not exit within 30 s of SIGTERM; left running, not killed", file=sys.stderr)
@@ -393,7 +350,7 @@ def main():
     rc = proc.returncode
     ended = time.time()
     exit_s = ended - term_at if term_at else None
-    # The rest of the pair must be gone within the grace too (B exits on its own when A goes).
+    # Any process it started must be gone within the grace too.
     while any(alive(p) for p in seen) and time.time() - ended < args.exit_grace:
         time.sleep(0.05)
     left = sorted(p for p in seen if alive(p))

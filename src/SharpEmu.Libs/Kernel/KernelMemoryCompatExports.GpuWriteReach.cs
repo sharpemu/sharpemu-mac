@@ -111,35 +111,31 @@ public static partial class KernelMemoryCompatExports
     /// store out held all along. A GPU store recorded after <paramref name="version"/> with no known destination
     /// therefore cannot have changed these bytes; on hardware it would have faulted.
     /// Also true while another thread holds the mapping table: the caller is the GPU worker, which a guest thread that
-    /// unmaps waits for with the table held (RemoteImageStore.SpanUnregister, MetalRenderHost.BeforeGuestUnmap).
+    /// unmaps waits for with the table held (MetalRenderHost.BeforeGuestUnmap).
     /// </summary>
-    public static bool MayGpuWriteSince(ulong address, ulong size, long version) =>
-        GpuWriteReachSince(address, size, version) != GpuWriteReach.None;
-
-    /// <summary><see cref="MayGpuWriteSince"/>, telling a table nobody could look at from a store that may have landed.</summary>
-    public static GpuWriteReach GpuWriteReachSince(ulong address, ulong size, long version)
+    public static bool MayGpuWriteSince(ulong address, ulong size, long version)
     {
         if (size == 0)
         {
-            return GpuWriteReach.None;
+            return false;
         }
 
         if (!Monitor.TryEnter(_memoryGate, MappingTableWaitMilliseconds))
         {
-            return GpuWriteReach.Unknown;
+            return true;
         }
 
         try
         {
             if (MayGpuWriteLocked(address, size))
             {
-                return GpuWriteReach.MayHave;
+                return true;
             }
 
             var end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
             if (RegionChangedSinceLocked(version, address, end, direct: false))
             {
-                return GpuWriteReach.MayHave;
+                return true;
             }
 
             // A direct alias elsewhere that granted GPU write and is gone now was journalled by its direct range.
@@ -161,11 +157,11 @@ public static partial class KernelMemoryCompatExports
                 var directStart = region.DirectStart + (first - region.Address);
                 if (RegionChangedSinceLocked(version, directStart, directStart + (last - first), direct: true))
                 {
-                    return GpuWriteReach.MayHave;
+                    return true;
                 }
             }
 
-            return GpuWriteReach.None;
+            return false;
         }
         finally
         {

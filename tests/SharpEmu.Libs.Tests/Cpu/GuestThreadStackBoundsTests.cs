@@ -11,7 +11,7 @@ namespace SharpEmu.Libs.Tests.Cpu;
 
 public sealed class GuestThreadStackBoundsTests
 {
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void SchedulerReturnsAuthoritativeBoundsAcrossTheFullSlotWindow()
     {
         const BindingFlags privateInstance = BindingFlags.NonPublic | BindingFlags.Instance;

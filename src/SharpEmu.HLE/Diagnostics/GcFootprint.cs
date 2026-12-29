@@ -19,8 +19,7 @@ public static class GcFootprint
         memory.AvailablePhysicalBytes is >= 0 and <= LowAvailableBytes;
 
     // Windows: GlobalMemoryStatusEx. macOS: hw.memsize and host_statistics64 free + file-backed pages
-    // (HostSystemInfo). Only the decision reads it there; ChildDefaults stays unused on macOS, whose GC settings come
-    // from the bundle's LSEnvironment and GpuProcessLauncher (the gen0 cap of Defaults is set in both).
+    // (HostSystemInfo).
     public static HostMemoryAvailability ReadMemory()
     {
         if (!OperatingSystem.IsLinux()) return HostSystemInfo.GetMemoryAvailability();
@@ -44,10 +43,11 @@ public static class GcFootprint
         catch (UnauthorizedAccessException) { return new(-1, -1, -1); }
     }
 
-    // Install only missing defaults before child creation. The GUI restores exactly these names.
+    // Install only missing defaults before child creation. The GUI restores exactly these names. On macOS the app bundle
+    // (Info.plist) sets the same budgets, and these reach a game whose launcher was started without it.
     public static IEnumerable<KeyValuePair<string, string>> ChildDefaults()
     {
-        var compact = Constrained(ReadMemory());
+        var compact = !OperatingSystem.IsMacOS() && Constrained(ReadMemory());
         return MissingDefaults(compact, Environment.GetEnvironmentVariable);
     }
 
@@ -67,7 +67,8 @@ public static class GcFootprint
         // case-sensitively outside Windows: the runtime reads GCgen0size but GCGen0MaxBudget (GCgen0MaxBudget is ignored).
         yield return ("GCgen0size", "4000000");
         yield return ("GCGen0MaxBudget", "4000000");
-        yield return ("GCGen1MaxBudget", "8000000");
+        // Without GC regions (macOS) a heap keeps this budget too committed behind its last object after a compaction.
+        yield return ("GCGen1MaxBudget", "4000000");
         if (compact) yield return ("GCConserveMemory", "5");
     }
 }

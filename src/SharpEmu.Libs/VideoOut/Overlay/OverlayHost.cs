@@ -133,19 +133,6 @@ public sealed class OverlayHost : IDisposable
         _wake.Set();
     }
 
-    public void SetFontFactory(IFontFactory? factory)
-    {
-        lock (Controller.Gate)
-        {
-            _fonts = factory;
-            _renderer?.Dispose();
-            _renderer = null;
-            Controller.Dirty = true;
-        }
-
-        _wake.Set();
-    }
-
     // ------------------------------------------------------------------ backend side
 
     /// <summary>

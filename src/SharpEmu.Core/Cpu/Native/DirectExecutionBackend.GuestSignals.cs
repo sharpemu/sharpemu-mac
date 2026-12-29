@@ -172,11 +172,6 @@ public sealed unsafe partial class DirectExecutionBackend
 			return false;
 		}
 
-		if (FindWindowTrampoline(rip) is { } trampoline && !TryLeaveWindowTrampoline(trampoline, contextRecord, ref rip, ref rsp))
-		{
-			return false;
-		}
-
 		var accessType = exceptionRecord->ExceptionInformation[0];
 		var faultAddress = exceptionRecord->ExceptionInformation[1];
 		var mapped = VirtualQuery((void*)faultAddress, out var region, (nuint)sizeof(MEMORY_BASIC_INFORMATION64)) != 0 &&
@@ -305,6 +300,12 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	private bool IsGuestStackFault(ulong rsp)
 	{
+		if (_translation is not null)
+		{
+			// Only faults of translated guest code come here (RecoverTranslated), whatever its stack pointer is.
+			return true;
+		}
+
 		var state = TlsGetValue(_hostRspSlotTlsIndex);
 		if (state == 0)
 		{

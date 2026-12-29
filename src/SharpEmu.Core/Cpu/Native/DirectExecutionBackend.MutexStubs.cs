@@ -58,7 +58,7 @@ public sealed unsafe partial class DirectExecutionBackend
 		var threadBlockSlots = (capabilities & DirectExecutionCapabilities.EmittedThreadBlockTlsSlots) != 0;
 		var gsIndexedKeys = !threadBlockSlots && (capabilities & DirectExecutionCapabilities.EmittedTlsFastPath) != 0;
 		if ((!threadBlockSlots && !gsIndexedKeys) ||
-			RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
+			!RunsEmittedGuestCode ||
 			_logAllImports ||
 			!string.IsNullOrEmpty(_importFilter))
 		{

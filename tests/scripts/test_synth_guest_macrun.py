@@ -12,11 +12,7 @@ SPEC = importlib.util.spec_from_file_location("macrun", SCRIPT)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
-SUMMARY = ("[GPU-SPLIT] GPU host summary records=900 submissions={subs} flips={flips} flips_refused=0 "
-           "flips_presented={presented} flips_discarded=0 flips_cancelled=0 flips_completed_on_gpu=0")
-
-
-def good_log(frames=120, flips=120, presented=120, subs=0, agc_submits=None, extra=""):
+def good_log(frames=120, agc_submits=None, extra=""):
     lines = [
         "@@ gpuflip.cfg frames=120 width=1920 height=1080",
         f"@@ gpuflip.total frames={frames} flips_ok={frames} events={frames} verify_bad=0 elapsed_us=2000000",
@@ -26,7 +22,6 @@ def good_log(frames=120, flips=120, presented=120, subs=0, agc_submits=None, ext
     lines += [
         "@@ DONE guest=gpuflip",
         "[INFO][SharpEmu.CLI] Program.cs:631 SharpEmu execution completed. Result=ORBIS_GEN2_OK (0x00000000)",
-        SUMMARY.format(subs=subs, flips=flips, presented=presented),
     ]
     return "\n".join(lines) + extra
 
@@ -56,25 +51,11 @@ class CommonChecks(unittest.TestCase):
 
 
 class GpuflipChecks(unittest.TestCase):
-    def test_every_flip_presented_passes(self):
-        reasons, facts = MODULE.check_gpuflip(good_log())
+    def test_verified_flips_pass(self):
+        reasons, facts = MODULE.check_gpuflip(good_log(agc_submits=120))
         self.assertEqual(reasons, [])
-        self.assertEqual(facts["gpu_flips_presented"], 120)
         self.assertEqual(facts["guest_flips_ok"], 120)
-
-    def test_flips_that_never_reached_the_screen_fail(self):
-        reasons, _ = MODULE.check_gpuflip(good_log(presented=0))
-        self.assertEqual(reasons, ["GPU host presented 0 of 120 flips"])
-
-    def test_the_gpu_host_must_have_been_given_every_flip(self):
-        reasons, _ = MODULE.check_gpuflip(good_log(flips=100, presented=100))
-        self.assertEqual(reasons, ["GPU host was given 100 flips, the guest submitted 120"])
-
-    def test_a_missing_summary_fails(self):
-        text = good_log().replace("[GPU-SPLIT] GPU host summary", "[GPU-SPLIT] something else")
-        reasons, _ = MODULE.check_gpuflip(text)
-        self.assertEqual(len(reasons), 1)
-        self.assertIn("no GPU host summary", reasons[0])
+        self.assertEqual(facts["agc_submits"], 120)
 
     def test_the_guests_own_verdict_is_required(self):
         text = good_log().replace("flips_ok=120", "flips_ok=119")
@@ -82,33 +63,8 @@ class GpuflipChecks(unittest.TestCase):
         self.assertEqual(len(reasons), 1)
         self.assertIn("flips_ok=119", reasons[0])
 
-    def test_agc_submissions_must_reach_the_gpu_host(self):
-        self.assertEqual(MODULE.check_gpuflip(good_log(subs=120, agc_submits=120))[0], [])
-        reasons, _ = MODULE.check_gpuflip(good_log(subs=3, agc_submits=120))
-        self.assertEqual(reasons, ["GPU host saw 3 submissions, the guest made 120"])
-
-    def test_a_sigterm_run_only_checks_what_the_gpu_host_did(self):
-        text = SUMMARY.format(subs=5, flips=40, presented=40)
-        self.assertEqual(MODULE.check_gpuflip(text, expect_result=False)[0], [])
-        text = SUMMARY.format(subs=5, flips=40, presented=39)
-        self.assertEqual(MODULE.check_gpuflip(text, expect_result=False)[0],
-                         ["GPU host accounted for 39 of 40 flips (presented 39, refused 0, discarded 0, cancelled 0)"])
-
-    def test_a_sigterm_run_accepts_a_flip_the_stop_refused_discarded_or_cancelled(self):
-        for outcome in ("flips_refused", "flips_discarded", "flips_cancelled"):
-            text = SUMMARY.format(subs=5, flips=40, presented=39).replace(f"{outcome}=0", f"{outcome}=1")
-            self.assertEqual(MODULE.check_gpuflip(text, expect_result=False)[0], [], outcome)
-
-    def test_a_clean_run_does_not_accept_a_refused_flip(self):
-        text = good_log(presented=119).replace("flips_refused=0", "flips_refused=1")
-        self.assertEqual(MODULE.check_gpuflip(text)[0], ["GPU host presented 119 of 120 flips"])
-
-    def test_a_sigterm_summary_without_an_outcome_counter_fails(self):
-        text = SUMMARY.format(subs=5, flips=40, presented=40).replace(" flips_cancelled=0", "")
-        reasons = MODULE.check_gpuflip(text, expect_result=False)[0]
-        self.assertEqual(len(reasons), 1)
-        self.assertIn("without every flip outcome counter", reasons[0])
-
+    def test_a_sigterm_run_needs_no_total(self):
+        self.assertEqual(MODULE.check_gpuflip("partial", expect_result=False)[0], [])
 
 
 BARS = [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)]
@@ -252,7 +208,7 @@ class GpuflipPictureChecks(unittest.TestCase):
         self.assertIsNone(MODULE.gpuflip_cell(0, 1, 1, 3))             # x = 960: the edge between bars 3 and 4
 
     def test_a_sigterm_run_is_judged_on_the_picture_only(self):
-        summary = "\n" + SUMMARY.format(subs=5, flips=40, presented=40)
+        summary = "partial"
         reasons, facts = self.check(summary, expect_result=False)
         self.assertEqual((reasons, facts["picture"]), ([], "absent"))
         warn = "\n[METAL-V2][WARN] present_probe no guest frame was read back (presented=0)."

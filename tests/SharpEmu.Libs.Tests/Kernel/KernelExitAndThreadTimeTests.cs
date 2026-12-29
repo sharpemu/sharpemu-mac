@@ -135,9 +135,9 @@ public sealed class KernelExitAndThreadTimeTests
         HostSessionControl.ResetShutdownRequest();
         try
         {
-            HostSessionControl.ReportFailure("the GPU process ended");
+            HostSessionControl.ReportFailure("the GPU device was lost");
             HostSessionControl.ReportGameAbort("abort()");
-            Assert.Equal("the GPU process ended", HostSessionControl.FailureReason);
+            Assert.Equal("the GPU device was lost", HostSessionControl.FailureReason);
             Assert.False(HostSessionControl.GameStoppedItself);
         }
         finally

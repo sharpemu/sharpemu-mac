@@ -14,10 +14,7 @@ public enum SandboxExitReason
     /// <summary>Exit 3: macOS refused the Seatbelt profile (<c>sandbox_init_with_parameters</c>).</summary>
     ProfileRefused,
 
-    /// <summary>Exit 5: <c>SHARPEMU_SANDBOX=1</c> with <c>SHARPEMU_GPU_PROCESS=0</c>; the game refused to run unconfined.</summary>
-    NeedsGpuProcess,
-
-    /// <summary>Exit 5 (the sandbox plan could not be set up) or exit 3 (the GPU host was not running at confinement).</summary>
+    /// <summary>Exit 5: the sandbox plan could not be set up.</summary>
     SetupFailed,
 }
 
@@ -52,15 +49,12 @@ public static class SandboxFeedback
     public const string BlockedAccessMarker = "[SANDBOX][WARN] blocked access to ";
     public const string BlockedProcessMarker = "[SANDBOX][WARN] blocked process start: ";
     public const string ErrorMarker = "[SANDBOX][ERROR]";
-    public const string NeedsGpuProcessText = "needs the GPU in its own process";
     public const string ProfileRefusedText = "sandbox_init_with_parameters refused the profile";
-    public const string GpuHostMissingText = "the sandbox cannot start it later";
 
     /// <summary>The language key of the launcher's message for a sandbox exit reason, or null for none.</summary>
     public static string? MessageKey(SandboxExitReason reason) => reason switch
     {
         SandboxExitReason.ProfileRefused => "Sandbox.Exit.ProfileRefused",
-        SandboxExitReason.NeedsGpuProcess => "Sandbox.Exit.NeedsGpuProcess",
         SandboxExitReason.SetupFailed => "Sandbox.Exit.SetupFailed",
         _ => null,
     };
@@ -164,10 +158,8 @@ public sealed class SandboxRunTracker
 
     private readonly HashSet<(SandboxViolationKind, string)> _listed = [];
     private readonly HashSet<SandboxViolationKind> _notified = [];
-    private bool _needsGpuProcess;
     private bool _setupError;
     private bool _profileRefused;
-    private bool _gpuHostMissing;
 
     /// <summary>Every file or program violation seen, listed or not (other operations are not counted).</summary>
     public int BlockedCount { get; private set; }
@@ -179,30 +171,17 @@ public sealed class SandboxRunTracker
         {
             _profileRefused = true;
         }
-        else if (line.Contains(SandboxFeedback.GpuHostMissingText, StringComparison.Ordinal))
-        {
-            _gpuHostMissing = true;
-        }
         else if (line.Contains(SandboxFeedback.ErrorMarker, StringComparison.Ordinal))
         {
-            if (line.Contains(SandboxFeedback.NeedsGpuProcessText, StringComparison.Ordinal))
-            {
-                _needsGpuProcess = true;
-            }
-            else
-            {
-                _setupError = true;
-            }
+            _setupError = true;
         }
     }
 
     /// <summary>The sandbox failure an exit code means, given the lines this run printed.</summary>
     public SandboxExitReason ExitReason(int exitCode) => exitCode switch
     {
-        5 when _needsGpuProcess => SandboxExitReason.NeedsGpuProcess,
         5 when _setupError => SandboxExitReason.SetupFailed,
         3 when _profileRefused => SandboxExitReason.ProfileRefused,
-        3 when _gpuHostMissing => SandboxExitReason.SetupFailed,
         _ => SandboxExitReason.None,
     };
 

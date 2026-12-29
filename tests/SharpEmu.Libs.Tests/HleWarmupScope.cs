@@ -12,8 +12,8 @@ using SharpEmu.Libs.Kernel;
     typeof(ModuleManager),
     typeof(DirectExecutionBackend),
     typeof(SharpEmu.Logging.MemoryTelemetry),
-#if SHARPEMU_CPU_MACOS_X64
-    typeof(SharpEmu.Cpu.DirectExecution.MacOS.X64.MacOSExecutionPlatform),
+#if SHARPEMU_CPU_MACOS_ARM64
+    typeof(SharpEmu.Cpu.DirectExecution.MacOS.Arm64.MacOSTranslatedExecutionPlatform),
 #elif SHARPEMU_CPU_LINUX_X64
     typeof(SharpEmu.Cpu.DirectExecution.Linux.X64.LinuxExecutionPlatform),
 #elif SHARPEMU_CPU_WINDOWS_X64

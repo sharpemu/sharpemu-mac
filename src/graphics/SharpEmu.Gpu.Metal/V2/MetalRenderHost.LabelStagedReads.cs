@@ -457,7 +457,7 @@ internal sealed partial class MetalRenderHost
     /// Right before a dispatch, in its compute encoder: fills the views its bindings got (or finds them still fresh).
     /// Returns the encoder the dispatch encodes into, which =verify replaces after landing the copies.
     /// </summary>
-    internal nint EncodeStagedLabelReads(nint encoder)
+    internal MetalEncoder EncodeStagedLabelReads(MetalEncoder encoder)
     {
         if (_labelStagedPending.Count == 0 && _labelStagedChecks.Count == 0)
         {
@@ -499,7 +499,7 @@ internal sealed partial class MetalRenderHost
         return encoder;
     }
 
-    private unsafe void FillLabelStagedRead(nint encoder, LabelStagedRead entry)
+    private unsafe void FillLabelStagedRead(MetalEncoder encoder, LabelStagedRead entry)
     {
         var refusal = HeldCopiesOver(entry.Address - entry.Lead, in entry.Window, build: true, entry.Staging.GpuAddress);
         if (refusal != LabelStagedRefusal.Count)
@@ -511,7 +511,7 @@ internal sealed partial class MetalRenderHost
         }
 
         NoteRecordedWork();
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         EncodeLabelStagedCopy(encoder, entry.Window.Buffer, entry.Window.Offset, entry.Staging.Buffer, entry.Staging.Offset, entry.Span);
         var count = _labelStagedWords.Count;
         if (count != 0)
@@ -540,23 +540,23 @@ internal sealed partial class MetalRenderHost
                 _labelStagedResources[used++] = entry.Staging.Buffer;
             }
 
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
-            MetalNative.SendVoid(encoder, SelOcclusionPipeline, LabelScatterPipeline());
-            MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, list.Buffer, (nuint)list.Offset, 0);
+            encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+            encoder.SetComputePipelineState(LabelScatterPipeline());
+            encoder.SetBuffer(MetalStage.Compute, list.Buffer, (nuint)list.Offset, 0);
             var words = (uint)count;
-            MetalNative.SendSetBytes(encoder, SelOcclusionBytes, (nint)(&words), sizeof(uint), 1);
+            encoder.SetBytes(MetalStage.Compute, (nint)(&words), sizeof(uint), 1);
             fixed (nint* pointers = _labelStagedResources)
             {
-                MetalNative.SendUseResources(encoder, SelUseResourcesUsage, pointers, (nuint)used,
+                encoder.UseResources(pointers, (nuint)used,
                     Mtl.ResourceUsageRead | Mtl.ResourceUsageWrite);
             }
 
-            MetalNative.SendDispatch(encoder, SelOcclusionDispatch,
+            encoder.DispatchThreadgroups(
                 new MtlSize { Width = (nuint)((count + LabelScatterThreads - 1) / LabelScatterThreads), Height = 1, Depth = 1 },
                 new MtlSize { Width = LabelScatterThreads, Height = 1, Depth = 1 });
         }
 
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         // The guest dispatch binds its own pipeline again; its buffers are bound per dispatch.
         _boundComputePipeline = 0;
         _labelStagedFills++;
@@ -568,14 +568,14 @@ internal sealed partial class MetalRenderHost
     }
 
     // Words from source to destination by the word-copy kernel, between barriers the caller places.
-    private unsafe void EncodeLabelStagedCopy(nint encoder, nint source, ulong sourceOffset, nint destination, ulong destinationOffset, ulong size)
+    private unsafe void EncodeLabelStagedCopy(MetalEncoder encoder, nint source, ulong sourceOffset, nint destination, ulong destinationOffset, ulong size)
     {
         var count = (uint)(size / sizeof(uint));
-        MetalNative.SendVoid(encoder, SelOcclusionPipeline, CopyWordsPipeline());
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, source, (nuint)sourceOffset, 0);
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, destination, (nuint)destinationOffset, 1);
-        MetalNative.SendSetBytes(encoder, SelOcclusionBytes, (nint)(&count), sizeof(uint), 2);
-        MetalNative.SendDispatch(encoder, SelOcclusionDispatch,
+        encoder.SetComputePipelineState(CopyWordsPipeline());
+        encoder.SetBuffer(MetalStage.Compute, source, (nuint)sourceOffset, 0);
+        encoder.SetBuffer(MetalStage.Compute, destination, (nuint)destinationOffset, 1);
+        encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 2);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = (nuint)((count + FillThreads - 1) / FillThreads), Height = 1, Depth = 1 },
             new MtlSize { Width = FillThreads, Height = 1, Depth = 1 });
     }
@@ -584,13 +584,13 @@ internal sealed partial class MetalRenderHost
     // bytes after it, copied out too. Each view found fresh with nothing held over it any more (_labelStagedChecks) is
     // copied out next to its window bytes at this dispatch, with no landing: the reuse rule says they are equal. At
     // completion each pair must be equal.
-    private unsafe nint VerifyLabelStagedReads(nint encoder)
+    private unsafe MetalEncoder VerifyLabelStagedReads(MetalEncoder encoder)
     {
         // A view something wrote over since its binding is filled again before its next reuse; only a fresh one is checked.
         _labelStagedChecks.RemoveAll(entry => !entry.Fresh || !entry.Listed || entry.Serial != _submissionSerial);
         var filled = _labelStagedPending.Count;
         var checks = new (LabelStagedRead Entry, nint Buffer)[filled + _labelStagedChecks.Count];
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         for (var index = 0; index < checks.Length; index++)
         {
             var entry = index < filled ? _labelStagedPending[index] : _labelStagedChecks[index - filled];
@@ -604,7 +604,7 @@ internal sealed partial class MetalRenderHost
             EncodeLabelStagedCopy(encoder, entry.Staging.Buffer, entry.Staging.Offset, buffer, 0, entry.Span);
         }
 
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         _boundComputePipeline = 0;
         for (var index = 0; index < filled; index++)
         {
@@ -612,13 +612,13 @@ internal sealed partial class MetalRenderHost
         }
 
         encoder = EnsureComputeEncoder();
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         foreach (var (entry, buffer) in checks)
         {
             EncodeLabelStagedCopy(encoder, entry.Window.Buffer, entry.Window.Offset, buffer, entry.Span, entry.Span);
         }
 
-        MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
+        encoder.MemoryBarrier(Mtl.BarrierScopeBuffers | Mtl.BarrierScopeTextures);
         _boundComputePipeline = 0;
         NoteRecordedWork();
         _labelStagedChecks.Clear();

@@ -458,7 +458,7 @@ internal sealed partial class MetalRenderHost
         _constantsAhead.Count != 0 || (_constantChecks.Count != 0 && _checkedSubmission == (_streamQueue, _streamSubmission));
 
     // For a dispatch with counts of its own: the slot it takes them from. Not valid when there is nothing to check.
-    private MetalGuestRange CheckDispatch(nint encoder, uint groupsX, uint groupsY, uint groupsZ)
+    private MetalGuestRange CheckDispatch(MetalEncoder encoder, uint groupsX, uint groupsY, uint groupsZ)
     {
         if (!ChecksThisDispatch)
         {
@@ -475,7 +475,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // For a dispatch whose slot the GPU writes: behind that write, so it needs a check of its own.
-    private void CheckGuardedDispatch(nint encoder, in MetalGuestRange groups)
+    private void CheckGuardedDispatch(MetalEncoder encoder, in MetalGuestRange groups)
     {
         if (ChecksThisDispatch)
         {
@@ -483,7 +483,7 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private void CheckDispatch(nint encoder, in MetalGuestRange groups, bool joins)
+    private void CheckDispatch(MetalEncoder encoder, in MetalGuestRange groups, bool joins)
     {
         var submission = (_streamQueue, _streamSubmission);
         // The late words are read by the GPU once the submission is committed, in every encoder that reads late guard records.
@@ -514,7 +514,7 @@ internal sealed partial class MetalRenderHost
         ForgetConstantsAhead();
     }
 
-    private ConstantCheck EncodeConstantCheck(nint encoder, (int Queue, ulong Submission) submission)
+    private ConstantCheck EncodeConstantCheck(MetalEncoder encoder, (int Queue, ulong Submission) submission)
     {
         if (_constantCheckPipeline == 0)
         {
@@ -542,9 +542,9 @@ internal sealed partial class MetalRenderHost
         };
         NameSubmissionResidents(encoder, stages: 0, ResidentMarkCompute);
         BeginWordTransfer(encoder, _constantCheckPipeline);
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, list.Buffer, (nuint)list.Offset, 0);
-        MetalNative.SendSetBuffer(encoder, SelOcclusionBuffer, _constantCheckResults, 0, 1);
-        MetalNative.SendDispatch(encoder, SelOcclusionDispatch,
+        encoder.SetBuffer(MetalStage.Compute, list.Buffer, (nuint)list.Offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, _constantCheckResults, 0, 1);
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 }, new MtlSize { Width = ConstantCheckThreads, Height = 1, Depth = 1 });
         EndWordTransfer(encoder);
         _constantChecks.Enqueue(check);

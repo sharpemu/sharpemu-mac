@@ -192,29 +192,6 @@ public sealed class GpuWriteRingTests
         }
     }
 
-    [Fact]
-    public void FaultRangesLeftByOneProcessAreAnsweredAndRemovedByTheOther()
-    {
-        var was = GpuWriteRing.Enabled;
-        GpuWriteRing.Enabled = true;
-        var path = GpuWriteRing.FaultRangesPath(Environment.ProcessId);
-        try
-        {
-            GpuWriteRing.Record(Base + 0x5000, 0x400, 3, "gpu:image-texels", "image");
-            GpuWriteRing.ReportFaultRanges([(Base + 0x4F00, 0x200UL, "e0a=[[rbp]]")]);
-            Assert.True(File.Exists(path));
-            Assert.StartsWith($"{Base + 0x4F00:X} 200 e0a=[[rbp]]", File.ReadAllText(path));
-
-            GpuWriteRing.ReportFaultRangesOf(Environment.ProcessId);
-            Assert.False(File.Exists(path));
-        }
-        finally
-        {
-            GpuWriteRing.Enabled = was;
-            File.Delete(path);
-        }
-    }
-
     // A store of a few bytes keeps its value and its thread, whatever the ring's smallest GPU write is.
     [Fact]
     public void AHostStoreIsKeptWithItsValue()

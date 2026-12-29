@@ -94,10 +94,6 @@ public sealed class SpawnedProcessTests
         }
     }
 
-    // The in-process forced-GC stress that used to be here could freeze the whole x64 run when
-    // Rosetta stalled a collection; it moved to RosettaSafeFlushTests, which runs it in a child
-    // process under a watchdog.
-
     private static bool IsGoneSoon(int pid)
     {
         var clock = Stopwatch.StartNew();

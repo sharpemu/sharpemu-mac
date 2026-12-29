@@ -43,57 +43,6 @@ public sealed class VideoOutFlipRequestTests : IDisposable
     public void AgcWaitTracksOlderReleasesAndTheFlipKeepsItsRecordedRequest(int nextBuffer) =>
         RunAgcWaitSequence(nextBuffer, check: null);
 
-    // The two-process split's GPU process answers the same waits from the holds the guest process publishes
-    // (AgcBufferStateTable): after every step of the sequence above the table agrees with the flip requests for every
-    // buffer and every pair of thresholds around the live ids and release orders.
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public unsafe void ThePublishedBufferStateAnswersEveryAgcWaitAsTheFlipRequestsDo(int nextBuffer)
-    {
-        var memory = System.Runtime.InteropServices.NativeMemory.AlignedAlloc(AgcBufferStateTable.Bytes, 64);
-        try
-        {
-            System.Runtime.InteropServices.NativeMemory.Clear(memory, AgcBufferStateTable.Bytes);
-            var table = new AgcBufferStateTable(memory);
-            VideoOutExports.AttachAgcBufferState(table);
-            var checks = 0;
-            RunAgcWaitSequence(nextBuffer, () =>
-            {
-                checks++;
-                var nextId = VideoOutExports.NextFlipRequestId;
-                var order = VideoOutExports.CurrentEopOrder;
-                Assert.Equal(order, table.CurrentEopOrder);
-                ulong[] befores = [0, 1, nextId > 2 ? nextId - 2 : 0, nextId - 1, nextId, nextId + 1, ulong.MaxValue];
-                ulong[] orders = [0, 1, order > 0 ? order - 1 : 0, order, order + 1, ulong.MaxValue];
-                for (var index = 0; index < 16; index++)
-                {
-                    foreach (var before in befores)
-                    {
-                        foreach (var at in orders)
-                        {
-                            Assert.True(VideoOutExports.IsAgcBufferSafe(_handle, index, before, at) ==
-                                table.IsBufferSafe(_handle, index, before, at),
-                                $"step {checks}: buffer {index} before={before} order={at}");
-                        }
-                    }
-                }
-            });
-            Assert.True(checks >= 10);
-            _context[CpuRegister.Rdi] = unchecked((ulong)_handle);
-            _ = VideoOutExports.VideoOutClose(_context);
-            for (var index = 0; index < 16; index++)
-            {
-                Assert.True(table.IsBufferSafe(_handle, index, ulong.MaxValue, ulong.MaxValue));
-            }
-        }
-        finally
-        {
-            VideoOutExports.AttachAgcBufferState(null);
-            System.Runtime.InteropServices.NativeMemory.AlignedFree(memory);
-        }
-    }
-
     private void RunAgcWaitSequence(int nextBuffer, Action? check)
     {
         // Register two slots without starting a window. Packet recording and playback use the guest entry points.
@@ -997,37 +946,5 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         VideoOutExports.CompleteFlipOnGpu(request);
         Assert.NotEqual(long.MaxValue, VideoOutExports.NextFlipPresentTimestamp(request, Stopwatch.GetTimestamp()));
         VideoOutExports.MarkFlipPresented(request);
-    }
-
-    // The writer is the guest process's managed code: the scheduler or a GC may stop it inside a write for far longer
-    // than a spin. The GPU process's reader waits that out, and refuses only a write that never ends.
-    [Fact]
-    public unsafe void AnAgcStateReaderWaitsOutAStalledWriteAndRefusesOneThatNeverEnds()
-    {
-        var memory = (long*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)AgcBufferStateTable.Bytes, 8);
-        try
-        {
-            System.Runtime.InteropServices.NativeMemory.Clear(memory, (nuint)AgcBufferStateTable.Bytes);
-            var table = new AgcBufferStateTable(memory);
-            table.PublishEopOrder(5);
-            var sequence = Volatile.Read(ref memory[0]);
-            Volatile.Write(ref memory[0], sequence + 1);
-            var finisher = Task.Run(() =>
-            {
-                Thread.Sleep(200);
-                Volatile.Write(ref memory[0], sequence + 2);
-            });
-            Assert.Equal(5UL, table.CurrentEopOrder);
-            finisher.Wait();
-
-            var stuck = new AgcBufferStateTable(memory, giveUpMilliseconds: 50);
-            Volatile.Write(ref memory[0], sequence + 3);
-            Assert.Throws<InvalidOperationException>(() => stuck.CurrentEopOrder);
-            Assert.Throws<InvalidOperationException>(() => stuck.IsBufferSafe(1, 0, 0, 0));
-        }
-        finally
-        {
-            System.Runtime.InteropServices.NativeMemory.AlignedFree(memory);
-        }
     }
 }

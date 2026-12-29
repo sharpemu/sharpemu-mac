@@ -39,9 +39,12 @@ public sealed class GuestStallWatchdogTests
             var modules = new ModuleManager();
             modules.Freeze();
             Backend = new DirectExecutionBackend(modules, installFaultHandling: false) { GpuProgress = Progress };
-            _log = TextWriter.Synchronized(new StringWriter(_text));
+            _log = TextWriter.Synchronized(new LineWriter(_text, this));
             Console.SetError(_log);
         }
+
+        /// <summary>Called for each line of the log, on the thread that writes it.</summary>
+        public Action<string>? OnLine { get; set; }
 
         public GuestGpuProgress Progress { get; } = new();
 
@@ -75,12 +78,21 @@ public sealed class GuestStallWatchdogTests
             Backend.Dispose();
             Console.SetError(_previousError);
         }
+
+        private sealed class LineWriter(StringBuilder text, Watched watched) : StringWriter(text)
+        {
+            public override void WriteLine(string? value)
+            {
+                base.WriteLine(value);
+                watched.OnLine?.Invoke(value ?? string.Empty);
+            }
+        }
     }
 
     // The reported run, without the game: the first frame's dispatch waits on the worker for a compile of several watchdog
     // periods, the pacer holds the guest clock, the guest's render thread waits for its frame boundary and its audio
     // thread for the clock. None of them makes an import call, and all of them go on once the compile is done.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AFirstFrameThatCompilesForSeveralPeriodsEndsNothing()
     {
         using var watched = new Watched();
@@ -117,7 +129,7 @@ public sealed class GuestStallWatchdogTests
 
     // The same frame with the worker stuck: the command thread waits for it and the clock is held just the same, and
     // neither the wait nor the hold may pass for work. The report says what hangs.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void AFrameThatWaitsForAStuckWorkerEndsTheRun()
     {
         using var watched = new Watched();
@@ -151,30 +163,16 @@ public sealed class GuestStallWatchdogTests
         Assert.Contains("stream=[waiting for a call to the worker]", gpu.DescribedWhileStuck);
     }
 
-    // The two-process split with a GPU process that was stopped while it compiled: its last state stays in the shared block.
-    [NativeX64Fact]
-    public void AGpuProcessThatStoppedWhileItCompiledEndsTheRun()
-    {
-        using var watched = new Watched();
-        var stopped = Stopwatch.GetTimestamp();
-        watched.Progress.Remote = () => new GuestGpuProgressState(stopped, stopped, 1, stopped);
-        watched.Start();
-        watched.WaitForEnd();
-        Assert.Contains("the GPU side did nothing for the period either (shader compiles running or waited for: 1, for ", watched.Backend.LastError);
-    }
-
     // The report may take seconds, and a run that is closed meanwhile ends as a closed one.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ARunThatIsClosedDuringTheReportIsNotEnded()
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         using var watched = new Watched();
         var stop = typeof(DirectExecutionBackend).GetField("_stallWatchdogStop", flags)!;
-        // The report asks for the GPU side's state after the line about the guest clock.
-        watched.Progress.Remote = () =>
+        watched.OnLine = line =>
         {
-            if (watched.Log.Contains("Stall guest clock", StringComparison.Ordinal)) stop.SetValue(watched.Backend, true);
-            return default;
+            if (line.Contains("Stall guest clock", StringComparison.Ordinal)) stop.SetValue(watched.Backend, true);
         };
         watched.Start();
         var watchdog = (Thread)typeof(DirectExecutionBackend).GetField("_stallWatchdogThread", flags)!.GetValue(watched.Backend)!;
@@ -184,7 +182,7 @@ public sealed class GuestStallWatchdogTests
     }
 
     // Draws, dispatches and slices that keep finishing count as well, and the period starts at the last of them.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void GpuWorkThatKeepsFinishingEndsNothingUntilItStops()
     {
         using var watched = new Watched();
@@ -203,7 +201,7 @@ public sealed class GuestStallWatchdogTests
         Assert.True(Stopwatch.GetElapsedTime(stopped) >= TimeSpan.FromSeconds(Period - 0.3), "the period did not start at the last GPU work");
     }
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void ASilentGuestWithNoGpuWorkEndsTheRunAfterItsPeriod()
     {
         using var watched = new Watched();
@@ -214,7 +212,7 @@ public sealed class GuestStallWatchdogTests
     }
 
     // The executing thread's live registers show the host wait it sits in; the import it entered says what it waits for.
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void TheReportNamesTheImportTheGuestIsIn()
     {
         const ulong stub = 0x7000_0000_5100;

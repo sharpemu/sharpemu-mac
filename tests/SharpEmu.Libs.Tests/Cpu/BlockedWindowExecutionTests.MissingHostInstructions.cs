@@ -10,9 +10,8 @@ using static Iced.Intel.AssemblerRegisters;
 
 namespace SharpEmu.Libs.Tests.Cpu;
 
-// Instructions the console's Zen 2 has and Rosetta 2 raises #UD for, run for real with the fault handler. The code is
-// placed after loading, so the loader's rewrites do not see it: each instruction takes the fault path, as one does that
-// the loader finds no span for.
+// Instructions the console's Zen 2 has and not every host does. The code is placed after loading, so the loader's rewrites
+// do not see it.
 public sealed partial class BlockedWindowExecutionTests
 {
     [Fact]

@@ -8,7 +8,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 // How many command buffers the worker puts on the main queue, and its wait once there are that many.
 //
-// Metal's own limit is a wait inside -commandBuffer that nothing can end but the GPU: the worker in it sees no stop and
+// The classic queue's own limit is a wait inside -commandBuffer that nothing can end but the GPU: the worker in it sees no stop and
 // no failure, and no counter or report says it is there. A game that fills the queue spends its time in that call, so
 // when the GPU stopped, all the log had was a worker "in" whatever asked for the next buffer. The worker now waits
 // itself, a few buffers below Metal's limit: the wait ends with the worker's other waits, is counted (cb_limit on the
@@ -59,15 +59,15 @@ internal sealed partial class MetalRenderHost
             : limit == 0 ? 0 : Math.Clamp(limit, 2, DefaultCommandBufferLimit);
 
     // The one place a command buffer of the main queue is made. extra: beside the one being recorded, from the reserve.
-    private nint NewCommandBuffer(bool extra = false)
+    private MetalCommandBuffer NewCommandBuffer(bool extra = false)
     {
         Volatile.Write(ref _commandBufferWantedSince, Stopwatch.GetTimestamp());
         try
         {
             WaitForCommandBufferRoom(extra);
             return EncoderStatusEnabled
-                ? MetalNative.Send(RecordQueue, SelCommandBufferWithDescriptor, EncoderStatusDescriptor.Value)
-                : MetalNative.Send(RecordQueue, SelCommandBuffer);
+                ? RecordQueue.NewCommandBuffer(EncoderStatusDescriptor.Value)
+                : RecordQueue.NewCommandBuffer();
         }
         finally
         {
@@ -81,7 +81,7 @@ internal sealed partial class MetalRenderHost
     private void WaitForCommandBufferRoom(bool extra)
     {
         var limit = CommandBufferLimit;
-        var allowed = limit + (extra ? MetalCommandBufferSlots.Reserve : 0) - 1 - (_commandBuffer != 0 ? 1 : 0);
+        var allowed = limit + (extra ? MetalCommandBufferSlots.Reserve : 0) - 1 - (_commandBuffer.IsNull ? 0 : 1);
         var unfinished = _commandBufferSlots.CountUnfinished();
         if (unfinished + 1 > _commandBufferPeak)
         {
@@ -151,7 +151,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // A buffer of this host about to be committed to the main queue, with what the stall report says about it.
-    private void TrackSubmission(nint buffer, ulong serial, (ulong Allocations, ulong Bytes) residency) =>
+    private void TrackSubmission(MetalCommandBuffer buffer, ulong serial, (ulong Allocations, ulong Bytes) residency) =>
         _commandBufferSlots.Track(buffer, serial, MetalCommandBufferKind.Submission, BarrierMarksOf(serial), residency,
             _lastWorkKind, _lastWorkLabel);
 

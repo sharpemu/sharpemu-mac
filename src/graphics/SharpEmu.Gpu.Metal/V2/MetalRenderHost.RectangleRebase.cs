@@ -12,28 +12,27 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// </summary>
 /// <remarks>
 /// <para>
-/// A rectangle list draws one three-control-point patch per rectangle (DrawRectangles), so its
-/// patch count is the index count divided by three, which Metal cannot read from the guest's
-/// argument record (indexCount, instanceCount, firstIndex, vertexOffset, firstInstance); and a
-/// patch draw has no base vertex, so the vertex offset has to reach the control-point indices.
+/// A rectangle list draws two triangles per rectangle (DrawRectangles), so its vertex count is
+/// twice the index count's whole rectangles, which Metal cannot read from the guest's argument
+/// record (indexCount, instanceCount, firstIndex, vertexOffset, firstInstance), and the program
+/// takes the record's first index and vertex offset from a block the CPU writes.
 /// Reading the record on the CPU waits for the queue to drain: Black Myth: Wukong draws ~50 of
 /// these a frame from counts a compute pass has just written, mostly empty, and its GPU worker
 /// spent ~24% of its time in that one wait a frame.
 /// </para>
 /// <para>
-/// So the pass builds the patch draw itself. A vertex function with rasterization off is
+/// So the pass builds the draw itself. A vertex function with rasterization off is
 /// launched as a point draw from the record: Metal reads it as (vertexCount, instanceCount,
 /// vertexStart, baseInstance), so there is one invocation per index from vertex firstIndex,
 /// with the vertex offset for the base instance. Each writes its index plus the vertex offset
-/// as a 32-bit control-point index, and the first writes MTLDrawPatchIndirectArguments
-/// (indexCount / 3, instanceCount, 0, firstInstance). After a vertex-to-vertex buffer barrier,
-/// the patch draw reads both: indices, per-vertex buffers at their bound offsets and the first
-/// instance come out as DrawRectangles makes them. A draw the GPU gave no indices or instances
+/// as a 32-bit index, and the first writes MTLDrawPrimitivesIndirectArguments
+/// (6 * (indexCount / 3), instanceCount, 0, firstInstance). After a vertex-to-vertex buffer barrier,
+/// the rectangle draw reads both. A draw the GPU gave no indices or instances
 /// leaves the arguments as the CPU cleared them, so it draws nothing. Nothing ends the pass.
 /// </para>
 /// <para>
 /// Measured on an M5 Pro: inside one pass, with and without multisampling and under the Metal
-/// validation layer, the patch draw's indirect arguments and control-point fetch see the
+/// validation layer, the second draw's indirect arguments and index reads see the
 /// rasterization-off draw's stores behind the barrier, over 1500 draws of random counts,
 /// first indices, vertex offsets and instance counts. The pipeline names no attachment, and
 /// the validation layer accepts it in any pass.
@@ -45,23 +44,23 @@ internal sealed partial class MetalRenderHost
     internal static readonly bool IndexedRectanglesOnGpu =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_RECT_INDIRECT_GPU") != "0";
 
-    // The vertex-stage slots the rebase draw uses: record, guest indices, control points,
-    // patch arguments and its block. The patch draw rebinds the last two as its own index
+    // The vertex-stage slots the rebase draw uses: record, guest indices, rebased indices,
+    // draw arguments and its block. The rectangle draw rebinds the last two as its own index
     // and draw-block slots; a rectangle list's vertex buffers stay below the first.
     internal const int RectangleRebaseFirstSlot = 26;
     private const int RebaseRecordSlot = 26;
     private const int RebaseIndexSlot = 27;
-    private const int RebaseControlPointSlot = 28;
+    private const int RebaseIndicesOutSlot = 28;
     private const int RebaseArgumentsSlot = 29;
     private const int RebaseBlockSlot = 30;
 
-    // Control points are made for at most this many indices (4 MiB of ring a draw); a draw
+    // Indices are made for at most this many of the guest's (4 MiB of ring a draw); a draw
     // whose bound index range is larger, or unbounded, is read on the CPU.
     private const uint MaxRectangleRebaseIndices = 1u << 20;
 
     private const string RectangleRebaseFunction = "sharpemu_rect_rebase";
 
-    // The patch draw's Gen5RectDraw follows the patch arguments in the same allocation, at
+    // The rectangle draw's Gen5RectDraw follows its arguments in the same allocation, at
     // this dword, where the rebase draw writes its base vertex.
     private const uint RebaseRectDrawWord = 8;
 
@@ -75,6 +74,7 @@ internal sealed partial class MetalRenderHost
         {
             uint index_limit;
             uint index_type;
+            uint index_start;
         };
 
         vertex void sharpemu_rect_rebase(
@@ -83,8 +83,8 @@ internal sealed partial class MetalRenderHost
             uint base_instance [[base_instance]],
             device const uint* record [[buffer(26)]],
             device const uint* indices [[buffer(27)]],
-            device uint* control_points [[buffer(28)]],
-            device uint* patch_arguments [[buffer(29)]],
+            device uint* rebased_indices [[buffer(28)]],
+            device uint* draw_arguments [[buffer(29)]],
             constant SharpEmuRectRebase& draw [[buffer(30)]])
         {
             if (instance_id != base_instance)
@@ -99,26 +99,24 @@ internal sealed partial class MetalRenderHost
                 return;
             }
 
+            const uint at = vertex_id + draw.index_start;
             const uint index = draw.index_type == 1u
-                ? (indices[vertex_id >> 1u] >> ((vertex_id & 1u) * 16u)) & 0xFFFFu
-                : indices[vertex_id];
-            control_points[local] = index + base_instance;
+                ? (indices[at >> 1u] >> ((at & 1u) * 16u)) & 0xFFFFu
+                : indices[at];
+            rebased_indices[local] = index + base_instance;
             if (local == 0u)
             {
-                patch_arguments[0] = count / 3u;
-                patch_arguments[1] = record[1];
-                patch_arguments[2] = 0u;
-                patch_arguments[3] = record[4];
-                // Gen5RectDraw's base_vertex: the control points carry the vertex offset, so
-                // the patch draw's block has none, and the program's base vertex comes here.
-                patch_arguments[RectDrawWord + 4u] = base_instance;
+                draw_arguments[0] = (count / 3u) * 6u;
+                draw_arguments[1] = record[1];
+                draw_arguments[2] = 0u;
+                draw_arguments[3] = record[4];
+                // Gen5RectDraw's base_vertex: the rebased indices carry the vertex offset, so
+                // the rectangle draw's block has none, and the program's base vertex comes here.
+                draw_arguments[RectDrawWord + 4u] = base_instance;
             }
         }
         """;
 
-    private static readonly nint SelDrawIndexedPatchesIndirect = MetalNative.Selector(
-        "drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:" +
-        "controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:");
 
     private nint _rectangleRebasePipeline;
     private uint _rectangleRebaseLimit;
@@ -141,36 +139,34 @@ internal sealed partial class MetalRenderHost
             throw Fatal($"An indirect rectangle list reached the rebase with an index range too large for it: limit={limit}.");
         }
 
-        var controlPoints = _guestMemory.Allocate(Math.Max(limit, 1u) * (ulong)sizeof(uint), 256, out _);
-        var patchArguments = _guestMemory.Allocate(
-            (RebaseRectDrawWord * 4u) + Gen5MslRectangleList.DrawInfoByteSize, 256, out var patchArgumentBytes);
-        if (!controlPoints.IsValid || !patchArguments.IsValid)
+        var rebasedIndices = _guestMemory.Allocate(Math.Max(limit, 1u) * (ulong)sizeof(uint), 256, out _);
+        var drawArguments = _guestMemory.Allocate(
+            (RebaseRectDrawWord * 4u) + Gen5MslRectangleList.DrawInfoByteSize, 256, out var drawArgumentBytes);
+        if (!rebasedIndices.IsValid || !drawArguments.IsValid)
         {
-            throw Fatal($"An indirect rectangle list has no ring space for its control points: limit={limit}.");
+            throw Fatal($"An indirect rectangle list has no ring space for its indices: limit={limit}.");
         }
 
-        patchArgumentBytes.Clear();
-        // The patch draw's block: a 32-bit indexed draw from index 0 with no vertex offset
-        // (the control points carry it); the rebase draw fills in base_vertex.
-        var rectDraw = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(patchArgumentBytes)
+        drawArgumentBytes.Clear();
+        // The rectangle draw's block: a 32-bit indexed draw from index 0 with no vertex offset
+        // (the rebased indices carry it); the rebase draw fills in base_vertex.
+        var rectDraw = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(drawArgumentBytes)
             .Slice((int)RebaseRectDrawWord, (int)(Gen5MslRectangleList.DrawInfoByteSize / sizeof(uint)));
         rectDraw[2] = 2;
         var rebase = RectangleRebasePipeline();
-        MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, rebase);
+        _renderEncoder.SetRenderPipelineState(rebase);
         _boundRenderState = rebase;
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, (nint)arguments.Handle, (nuint)arguments.Offset, RebaseRecordSlot);
-        MetalNative.SendSetBuffer(_renderEncoder, SelSetVertexBuffer, _indexBuffer, (nuint)_indexOffset, RebaseIndexSlot);
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, controlPoints.Buffer, (nuint)controlPoints.Offset, RebaseControlPointSlot);
-        MetalNative.SendSetBuffer(
-            _renderEncoder, SelSetVertexBuffer, patchArguments.Buffer, (nuint)patchArguments.Offset, RebaseArgumentsSlot);
-        Span<uint> block = [limit, _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u];
+        _renderEncoder.SetBuffer(MetalStage.Vertex, (nint)arguments.Handle, (nuint)arguments.Offset, RebaseRecordSlot);
+        var stream = IndexStream();
+        _renderEncoder.SetBuffer(MetalStage.Vertex, _indexBuffer, stream.Offset, RebaseIndexSlot);
+        _renderEncoder.SetBuffer(MetalStage.Vertex, rebasedIndices.Buffer, (nuint)rebasedIndices.Offset, RebaseIndicesOutSlot);
+        _renderEncoder.SetBuffer(MetalStage.Vertex, drawArguments.Buffer, (nuint)drawArguments.Offset, RebaseArgumentsSlot);
+        Span<uint> block = [limit, _indexType == Mtl.IndexTypeUInt32 ? 2u : 1u, stream.Start];
         unsafe
         {
             fixed (uint* words = block)
             {
-                MetalV2Native.SendSetBytes(_renderEncoder, SelSetVertexBytes, (nint)words, (nuint)(block.Length * sizeof(uint)), RebaseBlockSlot);
+                _renderEncoder.SetBytes(MetalStage.Vertex, (nint)words, (nuint)(block.Length * sizeof(uint)), RebaseBlockSlot);
             }
         }
 
@@ -179,42 +175,21 @@ internal sealed partial class MetalRenderHost
             _boundVertexBuffers[slot - VertexBufferSlotBase] = -1;
         }
 
-        MetalV2Native.SendDrawIndirect(
-            _renderEncoder, SelDrawIndirect, Mtl.PrimitivePoint, (nint)arguments.Handle, (nuint)arguments.Offset);
-        MetalV2Native.SendMemoryBarrierStages(
-            _renderEncoder, SelRenderMemoryBarrier, Mtl.BarrierScopeBuffers, Mtl.RenderStageVertex, Mtl.RenderStageVertex);
+        _renderEncoder.DrawIndirect(Mtl.PrimitivePoint, (nint)arguments.Handle, (nuint)arguments.Offset);
+        _renderEncoder.MemoryBarrier(Mtl.BarrierScopeBuffers, Mtl.RenderStageVertex, Mtl.RenderStageVertex);
 
-        // The patch draw: DrawRectangles' bindings for a 32-bit indexed draw from index 0 with
-        // no vertex offset, the control points as its index buffer.
-        var state = RectangleState(entry, 2);
-        MetalNative.SendVoid(_renderEncoder, SelSetRenderPipelineState, state);
-        _boundRenderState = state;
-        MetalNative.SendSetBuffer(
-            _renderEncoder,
-            SelSetVertexBuffer,
-            patchArguments.Buffer,
-            (nuint)patchArguments.Offset + (RebaseRectDrawWord * 4u),
+        // The rectangle draw: DrawRectangles' bindings for a 32-bit indexed draw from index 0
+        // with no vertex offset, the rebased indices as its index buffer.
+        _renderEncoder.SetRenderPipelineState(entry.State);
+        _boundRenderState = entry.State;
+        _renderEncoder.SetBuffer(MetalStage.Vertex, drawArguments.Buffer,
+            (nuint)drawArguments.Offset + (RebaseRectDrawWord * 4u),
             Gen5MslRectangleList.DrawInfoBufferIndex);
 
-        MetalNative.SendSetBuffer(
-            _renderEncoder,
-            SelSetVertexBuffer,
-            controlPoints.Buffer,
-            (nuint)controlPoints.Offset,
+        _renderEncoder.SetBuffer(MetalStage.Vertex, rebasedIndices.Buffer,
+            (nuint)rebasedIndices.Offset,
             Gen5MslRectangleList.IndexBufferIndex);
-        var factors = _guestMemory.Allocate(6 * sizeof(ushort), 256, out var factorBytes);
-        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(factorBytes).Fill(0x3C00);
-        MetalNative.SendSetBuffer(_renderEncoder, SelSetTessellationFactorBuffer, factors.Buffer, (nuint)factors.Offset, 0);
-        MetalV2Native.SendDrawIndexedPatchesIndirect(
-            _renderEncoder,
-            SelDrawIndexedPatchesIndirect,
-            Gen5MslRectangleList.VerticesPerRectangle,
-            0,
-            0,
-            controlPoints.Buffer,
-            (nuint)controlPoints.Offset,
-            patchArguments.Buffer,
-            (nuint)patchArguments.Offset);
+        _renderEncoder.DrawIndirect(Mtl.PrimitiveTriangle, drawArguments.Buffer, (nuint)drawArguments.Offset);
         Interlocked.Increment(ref _indirectGpuDraws);
         Interlocked.Increment(ref _indirectRectangleDraws);
     }

@@ -265,8 +265,16 @@ public static class LiveSwitches
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
 
+    // Memory the title has given back is cut out of the guest windows that stay wired (MetalGuestMemory.DeadPieces.cs). Read as a
+    // command buffer begins; the windows follow within seconds, a few at a time.
+    public static readonly LiveSwitch DeadPieces = Add(Verified("SHARPEMU_METAL_V2_DEAD_PIECES"));
+
     // Under memory pressure a full collection runs in the background earlier than the runtime's own (ManagedHeapRelief.WantsSweep).
     public static readonly LiveSwitch HeapSweep = Add(Flag("SHARPEMU_HEAP_SWEEP"));
+
+    // Under memory pressure the managed heap is compacted while a frame stands still for long, once it is well above what is
+    // live (ManagedHeapRelief.LongStall). Read at each look at the pressure.
+    public static readonly LiveSwitch HeapReliefStalls = Add(Flag("SHARPEMU_HEAP_RELIEF_STALLS"));
 
     // A materialization no cache keeps takes its specialization from an earlier one of the same descriptor words
     // (ResourceMaterializer.MaterializeUnkept). This switch and the next two are read by the resolving threads too; each

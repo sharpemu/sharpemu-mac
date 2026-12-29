@@ -10,25 +10,27 @@ namespace SharpEmu.Libs.Tests.Memory.GpuMemory;
 [Collection(GpuMemoryStateCollection.Name)]
 public sealed class GuestGpuMemoryHookTests
 {
+    private const ulong Page = TrackerLayout.PageBytes;
+
     [Fact]
     public void AutomaticTraceSelectionKeepsTheFirstValidPage()
     {
         long selectedPage = 0;
         Assert.False(GuestGpuMemoryHook.TrySelectTracePage(ref selectedPage, 0));
         Assert.True(GuestGpuMemoryHook.TrySelectTracePage(ref selectedPage, 0x12345));
-        Assert.Equal(0x12000L, selectedPage);
+        Assert.Equal(0x12345L & ~((long)TrackerLayout.PageBytes - 1), selectedPage);
         Assert.False(GuestGpuMemoryHook.TrySelectTracePage(ref selectedPage, 0x56000));
-        Assert.Equal(0x12000L, selectedPage);
+        Assert.Equal(0x12345L & ~((long)TrackerLayout.PageBytes - 1), selectedPage);
     }
 
     [Theory]
-    [InlineData(0UL, 0x1000UL, 0x1000UL, false)]
-    [InlineData(0x2000UL, 0x2000UL, 0UL, false)]
-    [InlineData(0x2000UL, 0x1000UL, 0x1000UL, false)]
-    [InlineData(0x2000UL, 0x1000UL, 0x1001UL, true)]
-    [InlineData(0x2000UL, 0x2FFFUL, 1UL, true)]
-    [InlineData(0x2000UL, 0x3000UL, 1UL, false)]
-    [InlineData(0x2000UL, ulong.MaxValue - 1, 8UL, false)]
+    [InlineData(0UL, Page, Page, false)]
+    [InlineData(2 * Page, 2 * Page, 0UL, false)]
+    [InlineData(2 * Page, Page, Page, false)]
+    [InlineData(2 * Page, Page, Page + 1, true)]
+    [InlineData(2 * Page, 3 * Page - 1, 1UL, true)]
+    [InlineData(2 * Page, 3 * Page, 1UL, false)]
+    [InlineData(2 * Page, ulong.MaxValue - 1, 8UL, false)]
     public void TraceFilter_SelectsOnlyOverlappingPage(ulong page, ulong address, ulong size, bool expected)
     {
         Assert.Equal(expected, GuestGpuMemoryHook.OverlapsTracePage(page, address, size));

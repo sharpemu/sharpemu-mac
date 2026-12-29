@@ -35,8 +35,7 @@ public sealed class LiveInputSettingsTests : IDisposable
         return (launcher, game, output);
     }
 
-    // Reads through HostPlatform.Current, which the macOS host creates only in an x64 process (MacOSHost.Create).
-    [NativeX64Fact]
+    [Fact]
     public void ALauncherChangeReachesTheNextPadReadOfTheRunningGame()
     {
         const int m = 0x4D;

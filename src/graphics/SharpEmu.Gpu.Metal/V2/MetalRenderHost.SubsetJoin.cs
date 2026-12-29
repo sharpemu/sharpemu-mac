@@ -4,6 +4,7 @@
 using System.Text.RegularExpressions;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler.Metal;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -77,7 +78,7 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private bool TryJoinColorSubset(in RenderingState state, MetalPipelineEntry? upcoming)
     {
-        if (!MetalV2Diagnostics.JoinColorSubsets || upcoming is null || !_renderingActive || _renderEncoder == 0)
+        if (!MetalV2Diagnostics.JoinColorSubsets || upcoming is null || !_renderingActive || _renderEncoder.IsNull)
         {
             return RefuseSubsetJoin("inactive");
         }
@@ -144,7 +145,7 @@ internal sealed partial class MetalRenderHost
 
         // A mesh draw joins only with its outputs where they are (no remapped library) and only
         // with union passes on, which is what it was allowed for.
-        if ((upcoming.Mesh is not null && !(UnionPasses && inOrder)) || upcoming.RectangleStates is not null ||
+        if ((upcoming.Mesh is not null && !(UnionPasses && inOrder)) || upcoming.RectangleList ||
             upcoming.GraphicsDescription is not { } description || description.Rendering.ColorCount != count ||
             description.StaticParameters.Samples != open.Samples || description.ColorRemap != 0)
         {
@@ -342,14 +343,16 @@ internal sealed partial class MetalRenderHost
     }
 
     // The pixel function with every [[color(n)]] moved where the remap sends output n, with its LOD
-    // statistics counters in or out as PixelFunctionOf would choose them.
-    private (nint Function, UInt128 ArchiveKey) RequireRemappedPixelFunction(MetalShaderModule module, uint remap, bool lodStatistics)
+    // statistics counters in or out as PixelFunctionOf would choose them; and, for a rectangle list, with the primitive
+    // index counting rectangles (Gen5MslPrimitiveId).
+    private (nint Function, UInt128 ArchiveKey) RequireRemappedPixelFunction(
+        MetalShaderModule module, uint remap, bool lodStatistics, bool rectangles = false)
     {
         lock (module)
         {
             module.RemappedFunctions ??= new();
             var counters = lodStatistics && module.Shader.UsesMipStatisticsConstant;
-            if (module.RemappedFunctions.TryGetValue((remap, counters), out var known))
+            if (module.RemappedFunctions.TryGetValue((remap, counters, rectangles), out var known))
             {
                 return (known.Function, known.ArchiveKey);
             }
@@ -361,6 +364,11 @@ internal sealed partial class MetalRenderHost
                 var slot = output < 8 ? (int)((remap >> (output * 4)) & 0xF) - 1 : -1;
                 return slot < 0 ? match.Value : $"[[color({slot})";
             });
+            if (rectangles)
+            {
+                source = Gen5MslPrimitiveId.BuildRectanglePixelSource(source);
+            }
+
             var library = CompileLibrary(source, module.Hash, shader.UsesPerVertexInputs, prewarmable: true, out var archiveKey, out _, out _);
             // Its buffer words stay generic (MetalRenderHost.BufferWordVariants).
             var function = NewTranslatedFunction(library, shader, mipStatistics: counters, out var error);
@@ -378,7 +386,7 @@ internal sealed partial class MetalRenderHost
                 Volatile.Write(ref _lodStatsCompiledOut, true);
             }
 
-            module.RemappedFunctions[(remap, counters)] = (library, function, archiveKey);
+            module.RemappedFunctions[(remap, counters, rectangles)] = (library, function, archiveKey);
             return (function, archiveKey);
         }
     }

@@ -46,7 +46,7 @@ public sealed record LaunchConfiguration(EffectiveLaunchSettings Settings, IRead
 
     // Defaults stay sparse in the settings file, but are explicit at launch so a launcher's
     // inherited shell variables cannot silently change a game's switches. Null restores an
-    // automatic choice that is computed by the emulator (for example GPU-process availability).
+    // automatic choice that is computed by the emulator (for example the image memory budget).
     public IReadOnlyDictionary<string, string?> BuildEnvironment(bool macOS)
     {
         var entries = Settings.EnvironmentToggles;

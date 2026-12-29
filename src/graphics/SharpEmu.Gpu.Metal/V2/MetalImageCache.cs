@@ -19,6 +19,9 @@ internal interface IMetalImageCacheOwner
 {
     nint Device { get; }
 
+    // Whether transfers are recorded for a Metal 4 queue, which takes another kind of sparse texture.
+    bool UsesMetal4 { get; }
+
     // The serial of the command buffer being recorded, without touching its
     // encoders: noting that an image is GPU-written must not end the render pass.
     ulong CurrentSerial { get; }
@@ -288,11 +291,6 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         MetalBlockCubeDump.Peek ??= guestMemory.TryPeek;
         _pages = pages;
         _backing = backing;
-        if (backing is IPendingWritebackSource { PendingWritebacks: { } pendingWritebacks })
-        {
-            PendingWritebacks = pendingWritebacks;
-        }
-
         InitializeLossy();
         ConfigureMemoryPolicy(
             MetalImageBudgetSettings.FromEnvironment(MetalHostMemory.Physical),
@@ -2224,6 +2222,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         {
             // A colour twin sampled through the depth texture: a same-format view, whose
             // swizzle needs no usage the depth texture lacks.
+            EnsureSparseViewLocked(image, in depthView);
             return image.GetOrCreateView(depthView, out resourceId);
         }
 
@@ -2442,6 +2441,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var sliceSize = description.DccSliceSize;
         var view = request.View;
         var layers = description.TransferLayers;
+        WatchOpenedMetadataLocked(metadataAddress, sliceSize * layers);
         for (var layer = view.BaseLayer; layer < view.BaseLayer + view.LayerCount && layer < layers; layer++)
         {
             // A tracked clear only counts when it was a clear to zero: every other code
@@ -3705,7 +3705,6 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         NoteRecreatedLocked(in admitted);
 
         image.Epochs = Epochs;
-        image.PendingWritebacks = _pendingWritebacks;
         var imageIdentifier = _slots.Insert(image);
         NoteImageSetChanged(image.Description.Data);
         Epochs.NoteBindingChanged();

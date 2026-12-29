@@ -24,8 +24,8 @@ internal sealed partial class MetalRenderHost
     private bool _repeatSealed;
     private long _repeatItem;
     private ulong _repeatSerial;
-    private nint _repeatCommandBuffer;
-    private nint _repeatEncoder;
+    private MetalCommandBuffer _repeatCommandBuffer;
+    private MetalEncoder _repeatEncoder;
     private long _repeatPassSerial;
     private long _repeatBindingEpoch;
     private long _repeatImageSet;
@@ -49,8 +49,8 @@ internal sealed partial class MetalRenderHost
         _repeatArmed = _repeatSealed = false;
         var entry = _boundGraphicsPipeline;
         // The plain branch of IRenderHost.DrawIndexed, drawn once (no face passes, no pass-profile repeats).
-        if (DrawRepeatItem == 0 || _commandBuffer == 0 || _renderEncoder == 0 || !_renderingActive || entry is null ||
-            !ReferenceEquals(_pendingGraphicsPipeline, entry) || entry.Mesh is not null || entry.RectangleStates is not null ||
+        if (DrawRepeatItem == 0 || _commandBuffer.IsNull || _renderEncoder.IsNull || !_renderingActive || entry is null ||
+            !ReferenceEquals(_pendingGraphicsPipeline, entry) || entry.Mesh is not null || entry.RectangleList ||
             RewritesDraw(entry) || FacePassCount(entry) != 1 || _tinyPass || _indexBuffer == 0)
         {
             return false;
@@ -171,9 +171,7 @@ internal sealed partial class MetalRenderHost
         var entry = _repeatEntry!;
         OcclusionAuditPrepareDraw();
         var indexType = MetalV2Formats.IndexType(type);
-        MetalV2Native.SendDrawIndexedBaseVertex(
-            _renderEncoder,
-            SelDrawIndexedPrimitives,
+        _renderEncoder.DrawIndexed(
             entry.PrimitiveType,
             indexCount,
             indexType,

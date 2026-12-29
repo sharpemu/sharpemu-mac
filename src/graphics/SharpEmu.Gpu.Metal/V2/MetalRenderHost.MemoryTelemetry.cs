@@ -26,6 +26,7 @@ internal sealed partial class MetalRenderHost
         MemoryTelemetry.Register("metal", DescribeMetalMemory);
         MemoryTelemetry.Register("windows", () => MetalMemoryTelemetry.TakeWindowReport(_guestMemory));
         MemoryTelemetry.Register("gpu-refs", MetalGpuReferenceCensus.TakeReport);
+        MemoryTelemetry.Register("reach", DescribeReachCensus);
         if (_singleCopy is { } singleCopy)
         {
             MemoryTelemetry.Register("singlecopy", () => singleCopy.Describe() + DescribeSingleCopyDeviceAddresses());
@@ -88,6 +89,43 @@ internal sealed partial class MetalRenderHost
         }
 
         MetalMemoryTelemetry.NoteCommit(_guestMemory, _commandBufferReachWindows);
+        NoteReachCensus();
         _commandBufferReachWindows.Clear();
+    }
+
+    // What the windows of the device-address reach hold, looked at once in ReachCensusSeconds by the reporting thread: a pass
+    // over every mapped page of up to 10 GB.
+    private const double ReachCensusSeconds = 60;
+    private MetalReachCensus? _reachCensus;
+    private long _reachCensusAt;
+
+    // The command thread owns the windows and the table, so it takes the copy the reporting thread reads. The windows are those
+    // this command buffer named: the set of the last table outlives its programs, and its ids are given to other windows.
+    private void NoteReachCensus()
+    {
+        if (Volatile.Read(ref _reachCensus) is not null || _commandBufferReachWindows.IsEmpty ||
+            (_reachCensusAt != 0 && System.Diagnostics.Stopwatch.GetElapsedTime(_reachCensusAt).TotalSeconds < ReachCensusSeconds))
+        {
+            return;
+        }
+
+        _reachCensusAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        var census = new MetalReachCensus();
+        _guestMemory.ForEachWindow(_commandBufferReachWindows, (offset, size) => census.Windows.Add((offset, size)));
+        _deviceAddressTableBuilder.AddBackingRuns(census.Mapped);
+        Volatile.Write(ref _reachCensus, census);
+    }
+
+    private string DescribeReachCensus()
+    {
+        if (Volatile.Read(ref _reachCensus) is not { } census)
+        {
+            return "none";
+        }
+
+        // Without the pin a scan that outlasts the title would read a backing that is being unmapped.
+        var text = _guestMemory.TryReadAlias(census.Describe, out var described) ? described : "closed";
+        Volatile.Write(ref _reachCensus, null);
+        return text;
     }
 }

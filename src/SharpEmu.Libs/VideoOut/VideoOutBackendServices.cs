@@ -9,15 +9,12 @@ namespace SharpEmu.Libs.VideoOut;
 
 /// <summary>Guest display and flip services consumed by a graphics backend.
 /// Export registration and mutable guest state remain private to VideoOutExports.</summary>
-/// <remarks>In the two-process split's GPU process the guest state lives in the other process:
-/// there <see cref="Bridge"/> answers every call that reads or changes it.</remarks>
 public static class VideoOutBackendServices
 {
     private static IVideoOutBackendBridge? _bridge;
 
     /// <summary>
-    /// Where the calls go instead of this process's video-out state (the split's GPU process);
-    /// null, the default, keeps them local.
+    /// Where the calls go instead of the video-out state; null, the default, keeps them there. Tests put a recorder here.
     /// </summary>
     public static IVideoOutBackendBridge? Bridge
     {
@@ -67,7 +64,6 @@ public static class VideoOutBackendServices
     // flip count and event follow MarkFlipPresented or DiscardFlip.
     public static void CompleteFlipOnGpu(ulong requestId)
     {
-        SplitCrossingStats.Count(SplitCrossing.FlipComplete);
         if (Bridge is { } bridge)
             bridge.CompleteFlipOnGpu(requestId);
         else
@@ -107,7 +103,6 @@ public static class VideoOutBackendServices
     public static bool IsFlipPresentationPending(ulong requestId) =>
         Bridge is { } bridge ? bridge.IsFlipPresentationPending(requestId) : VideoOutExports.IsFlipPresentationPending(requestId);
 
-    // A property of the pixel format alone: answered here in either process.
     public static bool IsHdrPixelFormat(ulong pixelFormat) =>
         VideoOutExports.IsHdrPixelFormat(pixelFormat);
 
@@ -157,13 +152,6 @@ public static class VideoOutBackendServices
             ? bridge.IsAgcBufferSafe(handle, index, before, order)
             : VideoOutExports.IsAgcBufferSafe(handle, index, before, order);
 
-    /// <summary>
-    /// Guest process of the split: publishes the display buffers' holds and the release order into
-    /// <paramref name="table"/> (read in place by the GPU process's <see cref="IsAgcBufferSafe"/>) and keeps it current;
-    /// null stops publishing.
-    /// </summary>
-    public static void PublishAgcBufferState(AgcBufferStateTable? table) => VideoOutExports.AttachAgcBufferState(table);
-
     public static bool ReleaseNoBufferFlip(int bufferIndex, ulong requestId) =>
         Bridge is { } bridge ? bridge.ReleaseNoBufferFlip(bufferIndex, requestId) : VideoOutExports.ReleaseNoBufferFlip(bufferIndex, requestId);
 
@@ -183,9 +171,6 @@ public static class VideoOutBackendServices
             VideoOutExports.SetSelectedGpuName(gpuName);
     }
 
-    // Takes the request id rather than its event count: under the split the count is a round trip
-    // into the guest process, and the remote bridge traces nothing, so only the in-process path
-    // reads it (a local lookup).
     public static void TraceGpuFlip(ICpuMemory memory, int handle, int bufferIndex, int flipMode, long flipArg, ulong address, ulong requestId)
     {
         if (Bridge is { } bridge)
@@ -245,7 +230,7 @@ public static class VideoOutBackendServices
 }
 
 /// <summary>
-/// The video-out state a graphics backend reads and changes, when it lives in another process
+/// The video-out state a graphics backend reads and changes, answered by something other than VideoOutExports
 /// (<see cref="VideoOutBackendServices.Bridge"/>). Each member does what the
 /// <see cref="VideoOutBackendServices"/> member of the same name does locally.
 /// </summary>
@@ -289,7 +274,6 @@ public interface IVideoOutBackendBridge
 
     bool ReleaseAgcFlip(ulong requestId, out VideoOutExports.FlipRequestInfo info);
 
-    // Polled by display waits: answered without a round trip (AgcBufferStateTable).
     ulong CurrentEopOrder { get; }
 
     bool IsAgcBufferSafe(int handle, int index, ulong before, ulong order);
@@ -298,8 +282,6 @@ public interface IVideoOutBackendBridge
 
     void SetSelectedGpuName(string gpuName);
 
-    // The trace reads guest memory through the caller's memory in one process; across the
-    // split it gets the flip's numbers only.
     void TraceGpuFlip(int handle, int bufferIndex, int flipMode, long flipArg, ulong address, ulong requestId);
 
     bool TryGetDisplayBufferInfo(int handle, int bufferIndex, out DisplayBufferInfo info);

@@ -25,7 +25,6 @@ public sealed class PvmMappedCopyNativeTests(ITestOutputHelper output)
         Assert.Equal("1", Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_PVM_MAPPED_COPY_NATIVE"));
         var architecture = Environment.GetEnvironmentVariable("SHARPEMU_TEST_EXPECT_ARCH");
         Assert.Equal(RuntimeInformation.ProcessArchitecture.ToString(), architecture);
-        Assert.Equal(RuntimeInformation.FrameworkDescription, Environment.GetEnvironmentVariable("SHARPEMU_TEST_EXPECT_FRAMEWORK"));
         Assert.True(ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_TEST_EXPECT_KERNEL_PAGE"), out var kernelPage));
         Assert.True(kernelPage is 4096 or 16384);
         var runtime = new DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory());
@@ -33,6 +32,8 @@ public sealed class PvmMappedCopyNativeTests(ITestOutputHelper output)
         { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
         start.ArgumentList.Add(typeof(PvmMappedCopyNativeTests).Assembly.Location);
         start.ArgumentList.Add("--pvm-mapped-copy=" + scenario);
+        // The worker refuses another runtime than the one these tests run on.
+        start.Environment["SHARPEMU_TEST_EXPECT_FRAMEWORK"] = RuntimeInformation.FrameworkDescription;
         using var child = Process.Start(start) ?? throw new IOException("Fresh PVM worker failed to start.");
         var stdout = child.StandardOutput.ReadToEndAsync();
         var stderr = child.StandardError.ReadToEndAsync();

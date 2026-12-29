@@ -121,12 +121,10 @@ internal static class Mtl
     // MTLVertexStepFunction.
     public const nint StepFunctionPerVertex = 1;
     public const nint StepFunctionPerInstance = 2;
-    public const nint StepFunctionPerPatchControlPoint = 4;
 
     // Tessellation, which a rectangle list (see Gen5MslRectangleList) and a tessellated draw draw through:
     // MTLTessellationFactorStepFunction, MTLTessellationPartitionMode and
     // MTLTessellationControlPointIndexType.
-    public const nuint TessellationFactorStepFunctionConstant = 0;
     public const nuint TessellationFactorStepFunctionPerPatch = 1;
     public const nuint TessellationFactorStepFunctionPerPatchAndPerInstance = 3;
     public const nuint TessellationPartitionModePow2 = 0;
@@ -134,8 +132,6 @@ internal static class Mtl
     public const nuint TessellationPartitionModeFractionalOdd = 2;
     public const nuint TessellationPartitionModeFractionalEven = 3;
     public const nuint ControlPointIndexTypeNone = 0;
-    public const nuint ControlPointIndexTypeUInt16 = 1;
-    public const nuint ControlPointIndexTypeUInt32 = 2;
 
     // MTLMutability, for pipeline buffer arguments the shader only reads.
     public const nuint MutabilityImmutable = 1;
@@ -264,9 +260,15 @@ internal static partial class MetalV2Native
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_setAssociatedObject")]
     public static partial void SetAssociatedObject(nint obj, nint key, nint value, nuint policy);
 
+    [LibraryImport(ObjCLibrary, EntryPoint = "objc_getAssociatedObject")]
+    public static partial nint GetAssociatedObject(nint obj, nint key);
+
     // A selector taking one NSRange, which the ABI passes as its two words.
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial nint SendRange(nint receiver, nint selector, nuint location, nuint length);
+
+    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
+    public static partial void SendVoidRange(nint receiver, nint selector, nuint location, nuint length);
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial void SendVoidValue(nint receiver, nint selector, nuint value);
@@ -279,6 +281,9 @@ internal static partial class MetalV2Native
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial nuint SendValue(nint receiver, nint selector);
+
+    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
+    public static partial nuint SendValueOf(nint receiver, nint selector, nuint argument);
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial nint SendWithError(nint receiver, nint selector, nint argument, ref nint error);
@@ -353,22 +358,6 @@ internal static partial class MetalV2Native
         nuint instanceCount,
         nuint baseInstance);
 
-    // -drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:
-    //  controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:
-    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
-    public static partial void SendDrawIndexedPatches(
-        nint receiver,
-        nint selector,
-        nuint numberOfPatchControlPoints,
-        nuint patchStart,
-        nuint patchCount,
-        nint patchIndexBuffer,
-        nuint patchIndexBufferOffset,
-        nint controlPointIndexBuffer,
-        nuint controlPointIndexBufferOffset,
-        nuint instanceCount,
-        nuint baseInstance);
-
     // -drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:
     //  threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
@@ -379,31 +368,6 @@ internal static partial class MetalV2Native
         nuint indirectBufferOffset,
         MtlSize threadsPerObjectThreadgroup,
         MtlSize threadsPerMeshThreadgroup);
-
-    // -drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:
-    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
-    public static partial void SendDrawPatchesIndirect(
-        nint receiver,
-        nint selector,
-        nuint numberOfPatchControlPoints,
-        nint patchIndexBuffer,
-        nuint patchIndexBufferOffset,
-        nint indirectBuffer,
-        nuint indirectBufferOffset);
-
-    // -drawIndexedPatches:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:
-    //  controlPointIndexBufferOffset:indirectBuffer:indirectBufferOffset:
-    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
-    public static partial void SendDrawIndexedPatchesIndirect(
-        nint receiver,
-        nint selector,
-        nuint numberOfPatchControlPoints,
-        nint patchIndexBuffer,
-        nuint patchIndexBufferOffset,
-        nint controlPointIndexBuffer,
-        nuint controlPointIndexBufferOffset,
-        nint indirectBuffer,
-        nuint indirectBufferOffset);
 
     // -waitForFence:beforeStages:
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]

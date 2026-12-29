@@ -4,7 +4,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 -->
 
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- macOS host services (BSD syscalls, Mach VM, pthread/TLS, dispatch).
+  <!-- macOS host services (BSD syscalls, Mach VM, pthread/TLS).
        Referenced only by osx-* builds; see the conditional ProjectReference in
        SharpEmu.CLI.csproj. Deliberately does not reference SDL: macOS audio is
        a native CoreAudio output, and the DualSense's own audio goes through
@@ -28,10 +28,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <PackageReference Include="Concentus" />
   </ItemGroup>
 
-  <ItemGroup>
-    <!-- Shared by source, not by a Host.Posix assembly: only the parts that
-         carry no OS-specific declaration, constant or ABI detail. -->
-    <Compile Include="..\..\shared\Posix\PosixStubEmitter.cs"
-             Link="Threading\Shared\PosixStubEmitter.cs" />
-  </ItemGroup>
+  <Import Project="Native\native.targets" />
+
 </Project>

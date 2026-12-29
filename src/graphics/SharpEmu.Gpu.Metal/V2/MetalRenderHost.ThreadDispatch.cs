@@ -156,21 +156,16 @@ internal sealed partial class MetalRenderHost
         // ordering (a concurrent encoder runs nothing in order unless a barrier says so). The
         // recorder passes no overlap hint for this path, so a barrier still owed is recorded.
         OrderGuestDispatch(encoder);
-        MetalNative.SendVoid(encoder, SelSetComputePipelineState, ThreadDispatchPipeline());
+        encoder.SetComputePipelineState(ThreadDispatchPipeline());
         _boundComputePipeline = _threadDispatchPipeline;
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, range.Buffer, (nuint)range.Offset, 0);
-        MetalNative.SendSetBuffer(encoder, SelSetComputeBuffer, groups.Buffer, (nuint)groups.Offset, 1);
-        MetalNative.SendSetBuffer(
-            encoder,
-            SelSetComputeBuffer,
-            limits.IsValid ? limits.Buffer : groups.Buffer,
+        encoder.SetBuffer(MetalStage.Compute, range.Buffer, (nuint)range.Offset, 0);
+        encoder.SetBuffer(MetalStage.Compute, groups.Buffer, (nuint)groups.Offset, 1);
+        encoder.SetBuffer(MetalStage.Compute, limits.IsValid ? limits.Buffer : groups.Buffer,
             (nuint)(limits.IsValid ? limits.Offset : groups.Offset),
             2);
-        MetalNative.SendSetBytes(encoder, SelHullSetBytes, (nint)parameters, 10 * sizeof(uint), 3);
+        encoder.SetBytes(MetalStage.Compute, (nint)parameters, 10 * sizeof(uint), 3);
         BindRefusedGroups(encoder, 4);
-        MetalNative.SendDispatch(
-            encoder,
-            SelDispatchThreadgroups,
+        encoder.DispatchThreadgroups(
             new MtlSize { Width = 1, Height = 1, Depth = 1 },
             new MtlSize { Width = 1, Height = 1, Depth = 1 });
 
@@ -179,7 +174,7 @@ internal sealed partial class MetalRenderHost
         // past a barrier. Its slots are rebound by the stage bindings.
         if (_computeEncoderConcurrent)
         {
-            MetalV2Native.SendMemoryBarrierScope(encoder, SelComputeMemoryBarrier, Mtl.BarrierScopeBuffers);
+            encoder.MemoryBarrier(Mtl.BarrierScopeBuffers);
         }
 
         CheckGuardedDispatch(encoder, in groups);
@@ -216,7 +211,7 @@ internal sealed partial class MetalRenderHost
 
     // The dispatch as DispatchIndirect encodes one, its groups and thread limits written by the guard: the recorder decided
     // whether it runs beside the ones before it.
-    private void DispatchGuardedThreads(nint encoder, MetalPipelineEntry entry, in MetalGuestRange record, ulong argumentsAddress,
+    private void DispatchGuardedThreads(MetalEncoder encoder, MetalPipelineEntry entry, in MetalGuestRange record, ulong argumentsAddress,
         in ThreadCounts threads, ReadOnlySpan<int> axisOrder)
     {
         var groups = EncodeDispatchGuard(encoder, in record, argumentsAddress, axisOrder, threads);

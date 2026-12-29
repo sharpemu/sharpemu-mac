@@ -20,10 +20,6 @@ public interface IGuestBackedSpace
         return false;
     }
 
-    // Moves with every change of what an address maps, before the change can be seen, when another process makes the changes
-    // (GuestViewTable.MappingGeneration). 0 where this process makes them: GuestGpuMemory.SpanVersion then moves after each.
-    long MappingGeneration => 0;
-
     bool TryHoldRange(ulong address, ulong size);
     bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address);
     bool TryHoldAvailableRange(ulong searchStart, ulong size, ulong alignment, out ulong address) =>

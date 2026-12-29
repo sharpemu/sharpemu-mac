@@ -28,9 +28,9 @@ public sealed partial class AmprAmmTests
     [InlineData(3, true, true)]
     [InlineData(4, true, true)]
     [InlineData(5, true, false)]
-    public void ABlockStaysMappedFromItsCommitToItsRelease(int seed, bool gpuSideElsewhere, bool resetsWithACall)
+    public void ABlockStaysMappedFromItsCommitToItsRelease(int seed, bool withGpuMemory, bool resetsWithACall)
     {
-        if (gpuSideElsewhere && Environment.SystemPageSize != 4096)
+        if (withGpuMemory && Environment.SystemPageSize != 4096)
         {
             throw new AmmAreaUnavailableException("The GPU memory manager needs native 4 KiB page protection.");
         }
@@ -38,13 +38,12 @@ public sealed partial class AmprAmmTests
         using var amm = new AmmHarness();
         amm.RequireArea();
         using var reads = new ReadBuffers(amm, asyncReads: true);
-        using var gpu = gpuSideElsewhere ? new GuestGpuMemory(amm.Kernel.Memory) : null;
+        using var gpu = withGpuMemory ? new GuestGpuMemory(amm.Kernel.Memory) : null;
         var previous = GuestGpuMemoryHook.Current;
         if (gpu is not null)
         {
             GuestGpuMemoryHook.Attach(gpu);
             gpu.AttachGpuQueue(new SerialRelay(seed), null);
-            gpu.AttachSpanObserver(new SilentSpanObserver());
         }
 
         try
@@ -60,7 +59,6 @@ public sealed partial class AmprAmmTests
         {
             if (gpu is not null)
             {
-                gpu.AttachSpanObserver(null);
                 gpu.AttachGpuQueue(null, null);
                 GuestGpuMemoryHook.Attach(previous);
             }

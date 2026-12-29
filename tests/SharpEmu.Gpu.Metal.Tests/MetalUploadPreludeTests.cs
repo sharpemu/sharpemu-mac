@@ -509,15 +509,11 @@ public sealed class MetalUploadPreludeTests(ITestOutputHelper output)
         var size = BlockRowBytes * (height / 4);
         var buffer = harness.Buffer(size);
         harness.Begin();
-        var blit = MetalNative.Send(harness.CommandBuffer, MetalNative.Selector("blitCommandEncoder"));
-        MetalNative.SendCopyTextureToBufferOptions(
-            blit,
-            MetalNative.Selector(
-                "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-                "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:"),
+        var blit = harness.CommandBuffer.BlitEncoder();
+        blit.CopyTextureToBuffer(
             texture, 0, 0, default, new MtlSize { Width = Width, Height = height, Depth = 1 },
             buffer, 0, (nuint)BlockRowBytes, (nuint)size, 0);
-        MetalNative.SendVoid(blit, MetalNative.Selector("endEncoding"));
+        blit.EndEncoding();
         harness.Submit();
         return harness.Read(buffer, 0, size);
     }

@@ -29,7 +29,7 @@ internal sealed partial class MetalRenderHost
 
         var gds = _guestMemory.GdsBuffer;
         if (CopiesShareCompute && (size & 3) == 0 && (offset & 3) == 0 && size / sizeof(uint) is > 0 and <= uint.MaxValue &&
-            ComputeEncoderForTransfer() is var shared and not 0)
+            ComputeEncoderForTransfer() is { IsNull: false } shared)
         {
             _transferCauses[(int)MetalTransferCause.GuestFill]++;
             EncodeFillWords(shared, gds, offset, size, value);
@@ -40,9 +40,9 @@ internal sealed partial class MetalRenderHost
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.GuestFill);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(context.CommandBuffer, MetalProfiledEncoder.Blit, "gds-fill")
-            : MetalNative.Send(context.CommandBuffer, SelBlitEncoder);
+            : context.CommandBuffer.BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw GpuFatal.Fatal("A Metal blit encoder could not be created for a GDS fill.");
         }
@@ -53,8 +53,7 @@ internal sealed partial class MetalRenderHost
             var bytes = (byte)value;
             if (value == bytes * 0x01010101u)
             {
-                MetalNative.SendFillBuffer(
-                    encoder, SelFillBuffer, gds, new NsRange { Location = (nuint)offset, Length = (nuint)size }, bytes);
+                encoder.FillBuffer(gds, new NsRange { Location = (nuint)offset, Length = (nuint)size }, bytes);
             }
             else
             {
@@ -63,8 +62,7 @@ internal sealed partial class MetalRenderHost
                 for (var written = 0UL; written < size;)
                 {
                     var chunk = Math.Min(pattern.Size, size - written);
-                    MetalNative.SendCopyBuffer(
-                        encoder, SelCopyBuffer, pattern.Buffer, (nuint)pattern.Offset, gds, (nuint)(offset + written), (nuint)chunk);
+                    encoder.CopyBuffer(pattern.Buffer, (nuint)pattern.Offset, gds, (nuint)(offset + written), (nuint)chunk);
                     written += chunk;
                 }
             }
@@ -72,7 +70,7 @@ internal sealed partial class MetalRenderHost
         finally
         {
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
 
         if (context.WantsEncodedLabels)
@@ -126,7 +124,7 @@ internal sealed partial class MetalRenderHost
         if (CopiesShareCompute && WordCopyFits(destinationBuffer, destinationOffset, sourceBuffer, sourceOffset, size) &&
             !DeferredLabelCopiesTouch(guestAddress, size) &&
             !(_stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(guestAddress, size)) &&
-            ComputeEncoderForTransfer() is var shared and not 0)
+            ComputeEncoderForTransfer() is { IsNull: false } shared)
         {
             _transferCauses[(int)MetalTransferCause.GuestCopy]++;
             EncodeCopyWords(shared, sourceBuffer, sourceOffset, destinationBuffer, destinationOffset, size);
@@ -143,9 +141,9 @@ internal sealed partial class MetalRenderHost
         var context = ((IMetalImageCacheOwner)this).BeginTransfer(MetalTransferCause.GuestCopy);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(context.CommandBuffer, MetalProfiledEncoder.Blit, "gds-copy")
-            : MetalNative.Send(context.CommandBuffer, SelBlitEncoder);
+            : context.CommandBuffer.BlitEncoder();
         MetalMemoryTelemetry.BlitEncoders.Add();
-        if (encoder == 0)
+        if (encoder.IsNull)
         {
             throw GpuFatal.Fatal("A Metal blit encoder could not be created for a GDS copy.");
         }
@@ -153,13 +151,12 @@ internal sealed partial class MetalRenderHost
         WaitForPreviousEncoder(encoder, render: false);
         try
         {
-            MetalNative.SendCopyBuffer(
-                encoder, SelCopyBuffer, sourceBuffer, (nuint)sourceOffset, destinationBuffer, (nuint)destinationOffset, (nuint)size);
+            encoder.CopyBuffer(sourceBuffer, (nuint)sourceOffset, destinationBuffer, (nuint)destinationOffset, (nuint)size);
         }
         finally
         {
             UpdateEncoderFence(encoder, render: false);
-            MetalNative.SendVoid(encoder, SelEndEncoding);
+            encoder.EndEncoding();
         }
 
         if (context.WantsEncodedLabels)

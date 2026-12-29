@@ -425,8 +425,8 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS=0 keeps such groups as simdgroup waves.</summary>
     public bool BridgePartialComputeGroups { get; init; } = true;
 
-    /// <summary>IMAGE_BVH_INTERSECT_RAY's box nodes on the float unit, each plane corrected to the hardware's rounding
-    /// toward zero, for every ray but axis-parallel ones and those that start on a coordinate plane
+    /// <summary>IMAGE_BVH_INTERSECT_RAY's box nodes on the float unit, with planes rounded to nearest where their error
+    /// cannot change the result and corrected to the hardware's rounding toward zero elsewhere, for every ray but axis-parallel ones and those that start on a coordinate plane
     /// (sharpemu_bvh_float_ray in Templates/bvh_prelude.msl). The same result as the integer planes.
     /// SHARPEMU_MSL_BVH_FLOAT_BOXES=0 computes every plane with integers.</summary>
     public bool FloatBvhBoxes { get; init; } = true;

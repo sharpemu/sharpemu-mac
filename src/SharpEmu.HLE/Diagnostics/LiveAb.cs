@@ -10,16 +10,14 @@ namespace SharpEmu.HLE.Diagnostics;
 /// <summary>
 /// Live A/B windows (docs/macos/configuration.md, "Live switches, in-run A/B and the delay probe"): a schedule given at start
 /// (SHARPEMU_LIVE_AB) and a command file polled every 100 ms (SHARPEMU_LIVE_CONTROL) flip live switches
-/// (<see cref="LiveSwitches"/>) while the game runs and measure each window. Both processes of the split run the same
-/// schedule against one clock, the guest process's start (SHARPEMU_LIVE_AB_EPOCH_UNIX_MS, set by the guest process
-/// for the GPU host it launches): the GPU host's worker commits and acknowledges the switches it owns at its frame
-/// boundary, and each process writes one window line with what it measured.
+/// (<see cref="LiveSwitches"/>) while the game runs and measure each window. The schedule
+/// runs against the process's start: the GPU worker commits and acknowledges the switches it owns at its frame
+/// boundary, and each window ends in one line with what was measured.
 /// </summary>
 public static class LiveAb
 {
     public const string ScheduleVariable = "SHARPEMU_LIVE_AB";
     public const string ControlVariable = "SHARPEMU_LIVE_CONTROL";
-    public const string EpochVariable = "SHARPEMU_LIVE_AB_EPOCH_UNIX_MS";
     public const string SettleVariable = "SHARPEMU_LIVE_AB_SETTLE_S";
 
     /// <summary>AppContext switch a test assembly sets to arm the frame hooks and every delay site.</summary>
@@ -34,6 +32,9 @@ public static class LiveAb
     private static LiveAbController? _controller;
     private static int _started;
 
+    /// <summary>The Unix time in milliseconds schedules and captures count from: the process's start; 0 before <see cref="Start"/>.</summary>
+    internal static long EpochUnixMs { get; private set; }
+
     /// <summary>The process's controller, or null when none runs.</summary>
     public static LiveAbController? Controller
     {
@@ -43,7 +44,7 @@ public static class LiveAb
 
     /// <summary>
     /// The render host's cumulative counters, read on the worker at each of its frames: draws, worker idle ticks and
-    /// GPU busy milliseconds since the start (MetalRenderHost.LiveCounters). Null outside a render host's process.
+    /// GPU busy milliseconds since the start (MetalRenderHost.LiveCounters). Null without a render host.
     /// </summary>
     public static Func<(long Draws, long IdleTicks, double GpuMs)>? HostCounters { get; set; }
 
@@ -51,9 +52,8 @@ public static class LiveAb
     public static Action<string>? MarkSink { get; set; }
 
     /// <summary>
-    /// Checks the delay probe and the schedule and starts this process's controller. Called once by each process
-    /// before the game runs (the guest process before it launches the GPU host). A setting it refuses is fatal: it
-    /// writes the reason and throws.
+    /// Checks the delay probe and the schedule and starts the controller. Called once before the game runs.
+    /// A setting it refuses is fatal: it writes the reason and throws.
     /// </summary>
     public static void Start(string process)
     {
@@ -80,18 +80,8 @@ public static class LiveAb
                 return;
             }
 
-            var epochText = Environment.GetEnvironmentVariable(EpochVariable);
-            long epochUnixMs;
-            if (string.IsNullOrWhiteSpace(epochText))
-            {
-                epochUnixMs = new DateTimeOffset(Process.GetCurrentProcess().StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
-                // The GPU host inherits it and runs the schedule against the same clock.
-                Environment.SetEnvironmentVariable(EpochVariable, epochUnixMs.ToString(CultureInfo.InvariantCulture));
-            }
-            else if (!long.TryParse(epochText, NumberStyles.None, CultureInfo.InvariantCulture, out epochUnixMs))
-            {
-                throw new InvalidOperationException($"{EpochVariable}={epochText} is not a Unix time in milliseconds.");
-            }
+            var epochUnixMs = new DateTimeOffset(Process.GetCurrentProcess().StartTime.ToUniversalTime()).ToUnixTimeMilliseconds();
+            EpochUnixMs = epochUnixMs;
 
             var nowTicks = Stopwatch.GetTimestamp();
             var nowUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -145,7 +135,7 @@ public sealed record LiveAssignment(LiveSwitch Switch, int[] Values);
 /// SHARPEMU_LIVE_AB=&lt;start_s&gt;:&lt;window_s&gt;:&lt;rounds&gt;:&lt;assignments&gt;, assignments separated by ';'.
 /// Pair form <c>NAME=a|b</c>: each round is four windows A B B A. Sequence form <c>NAME=v0/v1/.../vk</c>: each round is
 /// one window per value in that order. All assignments of a schedule have the same form and length; they switch
-/// together. Seconds count from the guest process's start.
+/// together. Seconds count from the process's start.
 /// </summary>
 public sealed class LiveSchedule
 {
@@ -375,7 +365,7 @@ public sealed class LiveAbController
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                // Once, loudly: a sandbox applied after the start (the GPU host's, the guest's) hides a file outside the
+                // Once, loudly: a sandbox applied after the start hides a file outside the
                 // logs folder. The schedule keeps running; the file's commands do not.
                 _controlFailed = true;
                 Log($"[LIVE-AB][ERROR] proc={_process} {LiveAb.ControlVariable}={_controlPath} can no longer be read " +
@@ -462,7 +452,7 @@ public sealed class LiveAbController
             return;
         }
 
-        // A process without a worker (the guest process of the split) never commits these: the GPU host does.
+        // Without a worker (before its first frame) nothing commits these yet.
         if (_sawWorker && _pendingFor.TryGetValue(live, out var replaced))
         {
             Log($"[LIVE-AB][ERROR] proc={_process} w={replaced} {live.Name} was never committed (no worker frame before " +
@@ -645,7 +635,7 @@ public sealed class LiveAbController
         }
         else
         {
-            // No worker runs in this process: the GPU host's line acknowledges the worker's switches.
+            // No worker has run a frame: nothing acknowledged its switches.
             acked = "-";
         }
 

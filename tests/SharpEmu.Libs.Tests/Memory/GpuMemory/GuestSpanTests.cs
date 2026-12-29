@@ -23,19 +23,17 @@ public sealed class GuestSpanTests
 
     // On a host that blocks the start of the application area a title's reservation, and the frame
     // buffers and PRT aperture inside it, end past the console's 0xFC_0000_0000 (and past 1 TiB): the
-    // GPU memory trackers and the GPU process's replica of guest memory reach that far, and the
-    // guest allocator arena starts above them.
+    // GPU memory trackers reach that far.
     [Fact]
     public void TheTrackedSpaceCoversTheApplicationAreaOfAHostThatBlocksItsStart()
     {
-        Assert.Equal(0x15C_0000_0000UL, GuestMemoryLayout.ShiftedUserAreaEnd);
+        // 0x15C_0000_0000 on x64.
+        Assert.Equal(GuestMemoryLayout.HostPlacementStart + 0xEC_0000_0000UL, GuestMemoryLayout.ShiftedUserAreaEnd);
         Assert.True(GuestMemoryLayout.UserAreaEnd < GuestMemoryLayout.ShiftedUserAreaEnd);
         Assert.True(GuestMemoryLayout.HostUserAreaEnd <= GuestMemoryLayout.ShiftedUserAreaEnd);
         Assert.True(GuestMemoryLayout.ShiftedUserAreaEnd <= TrackerLayout.SpaceBytes);
         Assert.True(new GuestSpan(GuestMemoryLayout.ShiftedUserAreaEnd - 0x4000, 0x4000).IsValid);
         Assert.True(GuestGpuMemoryHook.IsWithinGpuAddressSpace(GuestMemoryLayout.ShiftedUserAreaEnd - 0x4000, 0x4000));
-        Assert.Equal(TrackerLayout.SpaceBytes, GuestReplica.DefaultWindowEnd);
-        Assert.True(SplitBackingLayout.ArenaAddressFloor >= GuestMemoryLayout.ShiftedUserAreaEnd);
     }
 
     [Fact]

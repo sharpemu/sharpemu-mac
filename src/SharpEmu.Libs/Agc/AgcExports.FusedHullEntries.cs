@@ -63,9 +63,6 @@ public static partial class AgcExports
                 return false;
             }
             _shaderHeadersByCode[entryCode] = snapshot;
-            // Registered like any created shader, so the split's GPU process gets it too: the hull kernel of a
-            // tessellated draw is looked up there by this entry (GTA V's palm trunks died on "no registered header").
-            ShaderHeaderObserver?.Invoke(entryCode, entryHeader);
             Gpu.Pipelines.ShaderHeaderRegistry.NoteRegistration();
             return true;
         }

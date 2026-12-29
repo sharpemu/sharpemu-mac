@@ -235,8 +235,7 @@ internal static class MetalV2Formats
         // executor draws every fan as a triangle list and none may reach a pipeline.
         GpuPrimitiveTopology.TriangleFan => throw new InvalidOperationException(
             "A triangle-fan pipeline reached Metal, which has no fan primitive; the executor converts fans to triangle lists."),
-        // A guest rectangle list draws as tessellated patches, whose output is triangles;
-        // see MetalRenderHost.DrawRectangles.
+        // A guest rectangle list draws as two triangles a rectangle; see MetalRenderHost.DrawRectangles.
         GpuPrimitiveTopology.PatchList => Mtl.PrimitiveTriangle,
         _ => Mtl.PrimitiveTriangle,
     };
@@ -244,7 +243,7 @@ internal static class MetalV2Formats
     // The rectangles a rectangle-list draw of this many vertices (or indices) makes:
     // every complete group of three is one rectangle, and a trailing incomplete group
     // draws nothing, as the hardware's primitive assembly discards it.
-    public static uint RectanglePatchCount(uint vertexCount) =>
+    public static uint RectangleCount(uint vertexCount) =>
         vertexCount / Gen5MslRectangleList.VerticesPerRectangle;
 
     // MTLPrimitiveTopologyClass of the primitive type Topology picks.
@@ -470,6 +469,11 @@ internal static class MetalV2Formats
             _ => format,
         };
     }
+
+    // The levels a guest sampler is clamped to: a largest level below the smallest leaves the smallest, where Metal does not
+    // define what it samples.
+    public static (float Min, float Max) SamplerLodRange(in SamplerDescriptorWords words) =>
+        (words.MinLod / 256.0f, Math.Max(words.MinLod, words.MaxLod) / 256.0f);
 
     // Guest sampler clamp codes to MTLSamplerAddressMode. MIRROR_ONCE_BORDER (7) samples
     // mirror-once-to-edge and the shader substitutes the border past the mirrored copy; the

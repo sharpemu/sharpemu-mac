@@ -59,34 +59,30 @@ public sealed class BundledDemoTests
         }
     }
 
-    // SharpEmu.app: the GUI host runs from Contents/MacOS/arm64, the demo ships in Contents/MacOS/demo next to the
-    // x64 emulator; a build tree has osx-arm64 next to osx-x64.
     [Theory]
-    [InlineData("SharpEmu.app/Contents/MacOS/arm64", "SharpEmu.app/Contents/MacOS")]
-    [InlineData("bin/osx-arm64", "bin/osx-x64")]
-    public void FindPackageLooksInTheEmulatorFolderOfTheMacGuiHost(string guiHost, string emulator)
+    [InlineData("SharpEmu.app/Contents/MacOS", "SharpEmu.app/Contents/MacOS")]
+    [InlineData("bin", "bin/win-x64")]
+    public void FindPackageLooksInTheEmulatorFolder(string baseFolder, string emulator)
     {
         var directory = Directory.CreateTempSubdirectory("bundled-demo-test-");
         try
         {
-            var guiDirectory = Directory.CreateDirectory(Path.Combine(directory.FullName, guiHost)).FullName;
+            var baseDirectory = Directory.CreateDirectory(Path.Combine(directory.FullName, baseFolder)).FullName;
             var demo = Directory.CreateDirectory(Path.Combine(directory.FullName, emulator, BundledDemo.FolderName)).FullName;
             var package = Path.Combine(demo, BundledDemo.PackageName);
             File.WriteAllBytes(package, [0x7F, 0x46, 0x49, 0x48]);
 
             File.WriteAllBytes(Path.Combine(directory.FullName, emulator, EmulatorLocator.ExecutableName), [0]);
 
-            // One code path: the GUI host's folder resolves to the emulator's, and Core's checks use that folder.
-            var emulatorDirectory = EmulatorLocator.DirectoryFor(guiDirectory);
+            var emulatorDirectory = EmulatorLocator.DirectoryFor(baseDirectory);
             Assert.Equal(Path.GetFullPath(Path.Combine(directory.FullName, emulator)), emulatorDirectory);
-            Assert.Equal(package, BundledDemo.FindPackage(guiDirectory));
+            Assert.Equal(package, BundledDemo.FindPackage(baseDirectory));
             Assert.True(HomebrewSupport.IsBundledDemo(package, emulatorDirectory));
-            Assert.False(HomebrewSupport.IsBundledDemo(package, guiDirectory));
+            Assert.Equal(baseFolder == emulator, HomebrewSupport.IsBundledDemo(package, baseDirectory));
             Assert.False(HomebrewSupport.IsBundledDemo(Path.Combine(directory.FullName, "other.pkg"), emulatorDirectory));
             Assert.False(HomebrewSupport.RequiresSharedLibc(true, package, emulatorDirectory));
-            Assert.True(HomebrewSupport.RequiresSharedLibc(true, package, guiDirectory));
-            // The data root of a portable install is the emulator's folder, so the module folder is the same one the
-            // x64 process reads, whichever process asks.
+            Assert.Equal(baseFolder != emulator, HomebrewSupport.RequiresSharedLibc(true, package, baseDirectory));
+            // The data root of a portable install is the emulator's folder.
             Assert.Equal(
                 Path.Combine(emulatorDirectory, "user", "modules"),
                 HomebrewSupport.ModulesDirectoryFor(emulatorDirectory, emulatorDirectory));

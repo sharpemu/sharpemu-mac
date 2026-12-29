@@ -149,7 +149,7 @@ public sealed class MetalPresentProbeTests(ITestOutputHelper output) : IDisposab
         MetalV2Presenter.ConfigurePresentForTests(device, 2 * Width, Height, layerHdr: false);
         MetalPresentProbe.ConfigureForTests(new PresentProbeGrid(2, 1));
         var texture = MetalV2Presenter.CreateBgraTexture(device, Width, Height, Mtl.TextureUsageShaderRead, shared: true);
-        var queue = Native.Send(device, Native.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         try
         {
             UploadHalves(texture, Width, Height);
@@ -169,7 +169,7 @@ public sealed class MetalPresentProbeTests(ITestOutputHelper output) : IDisposab
                 Assert.True(MetalV2Presenter.ReadbackIdleForTests);
             }
 
-            var command = Native.Send(queue, Native.Selector("commandBuffer"));
+            var command = queue.NewCommandBuffer();
             MetalV2Presenter.StartProbeReadbackForTests(command, texture, Width, Height, sequence: 42, forRequests);
             Assert.False(MetalV2Presenter.ReadbackIdleForTests);
             Assert.False(MetalPresentProbe.Wants(42));
@@ -179,7 +179,7 @@ public sealed class MetalPresentProbeTests(ITestOutputHelper output) : IDisposab
                 MetalV2Presenter.RequestFrameCapture(late);
             }
 
-            Native.SendVoid(command, Native.Selector("commit"));
+            command.Commit();
             Assert.True(MetalV2Presenter.DeliverFrameReadbackForTests(TimeSpan.FromSeconds(10)));
             var latest = MetalPresentProbe.Latest;
             Assert.NotNull(latest);
@@ -199,7 +199,7 @@ public sealed class MetalPresentProbeTests(ITestOutputHelper output) : IDisposab
         finally
         {
             Native.SendVoid(texture, Native.Selector("release"));
-            Native.SendVoid(queue, Native.Selector("release"));
+            queue.Release();
         }
     }
 

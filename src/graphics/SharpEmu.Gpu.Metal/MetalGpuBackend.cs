@@ -35,8 +35,6 @@ public static class MetalGpuBackend
         // A target without DCC that is cleared through its tile mask (MetalImageCache.CmaskClears.cs).
         SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.CmaskClearMetadata = true;
         // The image cache takes textures described from their first resident level (MetalImageCache.ResidentLevels.cs).
-        // This is the process that runs the request builders and the cache alike: the guest process with one process,
-        // the GPU host with two (GpuHostMain.ComposeMetal), which reads the same environment.
         SharpEmu.Libs.Gpu.Images.ImageRequestBuilders.PartialMipChains = V2.MetalImageCache.PartialMipChains;
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CompiledTransactions = CompiledTransactionsDefault();
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.SpecializationGuards = false;

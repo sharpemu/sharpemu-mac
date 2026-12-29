@@ -10,32 +10,19 @@ namespace SharpEmu.Libs.VideoOut;
 internal readonly record struct ProcessUsage(double CpuSeconds, ulong FootprintBytes);
 
 /// <summary>
-/// CPU and memory of the whole emulator over one sample window.
+/// CPU and memory of the emulator over one sample window.
 /// </summary>
 /// <remarks>
-/// CPU convention: every percentage is the share of the machine's total capacity, that is
+/// CPU convention: the percentage is the share of the machine's total capacity, that is
 /// CPU-seconds used / wall seconds / logical cores. 100% means every core was busy for the whole
-/// window, so one core spinning on a 10-core machine reads 10%. The guest and GPU figures use the
-/// same scale, so Total is their sum. Memory is each process's physical footprint (the figure
-/// Activity Monitor shows). Unavailable values are NaN (CPU) or null (memory).
+/// window, so one core spinning on a 10-core machine reads 10%. Memory is the process's physical
+/// footprint (the figure Activity Monitor shows). Unavailable values are NaN (CPU) or null (memory).
 /// </remarks>
-internal readonly record struct ResourceSample(
-    bool Split,
-    double TotalCpuPercent,
-    double GuestCpuPercent,
-    double GpuProcessCpuPercent,
-    ulong? GuestFootprintBytes,
-    ulong? GpuProcessFootprintBytes)
-{
-    /// <summary>Both processes' footprint together; null when either could not be read.</summary>
-    public ulong? TotalFootprintBytes => Split
-        ? GuestFootprintBytes is { } guest && GpuProcessFootprintBytes is { } gpu ? guest + gpu : null
-        : GpuProcessFootprintBytes;
-}
+internal readonly record struct ResourceSample(double CpuPercent, ulong? FootprintBytes);
 
 /// <summary>
-/// Samples the guest process and the GPU process (this one) and turns CPU-time deltas into
-/// machine-capacity percentages. Process readings are injected so the math is testable.
+/// Samples this process and turns CPU-time deltas into machine-capacity percentages. The reading is
+/// injected so the math is testable.
 /// </summary>
 internal sealed class OverlayResourceSampler
 {
@@ -43,26 +30,15 @@ internal sealed class OverlayResourceSampler
     public static string FootprintKind =>
         OperatingSystem.IsMacOS() ? "footprint" : OperatingSystem.IsLinux() ? "RSS" : OperatingSystem.IsWindows() ? "commit" : "private";
 
-    private readonly int _guestProcessId;
-    private readonly int _selfProcessId;
     private readonly int _logicalCores;
-    private readonly Func<int, ProcessUsage?> _read;
-    private double _guestCpuBaseline = double.NaN;
-    private double _selfCpuBaseline = double.NaN;
+    private readonly Func<ProcessUsage?> _read;
+    private double _cpuBaseline;
 
-    /// <param name="guestProcessId">The guest process in the GPU/guest split, or 0 when one process does both.</param>
-    public OverlayResourceSampler(
-        int guestProcessId,
-        int selfProcessId,
-        int logicalCores,
-        Func<int, ProcessUsage?> read)
+    public OverlayResourceSampler(int logicalCores, Func<ProcessUsage?> read)
     {
-        _guestProcessId = guestProcessId > 0 && guestProcessId != selfProcessId ? guestProcessId : 0;
-        _selfProcessId = selfProcessId;
         _logicalCores = Math.Max(1, logicalCores);
         _read = read;
-        _guestCpuBaseline = _guestProcessId != 0 ? _read(_guestProcessId)?.CpuSeconds ?? double.NaN : double.NaN;
-        _selfCpuBaseline = _read(_selfProcessId)?.CpuSeconds ?? double.NaN;
+        _cpuBaseline = _read()?.CpuSeconds ?? double.NaN;
     }
 
     /// <summary>Machine-capacity percent (0 to 100) for CPU-seconds used over wall seconds on a given core count.</summary>
@@ -71,37 +47,23 @@ internal sealed class OverlayResourceSampler
             ? Math.Min(100.0, cpuSecondsDelta / wallSeconds / Math.Max(1, logicalCores) * 100.0)
             : 0.0;
 
-    /// <summary>Reads both processes and returns their usage since the previous call (or construction).</summary>
+    /// <summary>The usage since the previous call (or construction).</summary>
     public ResourceSample Sample(double wallSeconds)
     {
-        var self = _read(_selfProcessId);
-        var selfPercent = Delta(ref _selfCpuBaseline, self, wallSeconds);
-        if (_guestProcessId == 0)
+        if (_read() is not { } reading)
         {
-            return new ResourceSample(false, selfPercent, double.NaN, selfPercent, null, self?.FootprintBytes);
+            return new ResourceSample(double.NaN, null);
         }
 
-        var guest = _read(_guestProcessId);
-        var guestPercent = Delta(ref _guestCpuBaseline, guest, wallSeconds);
-        var total = double.IsNaN(guestPercent) || double.IsNaN(selfPercent) ? double.NaN : guestPercent + selfPercent;
-        return new ResourceSample(true, total, guestPercent, selfPercent, guest?.FootprintBytes, self?.FootprintBytes);
+        var previous = _cpuBaseline;
+        _cpuBaseline = reading.CpuSeconds;
+        var percent = double.IsNaN(previous) ? double.NaN : CpuPercentOfMachine(reading.CpuSeconds - previous, wallSeconds, _logicalCores);
+        return new ResourceSample(percent, reading.FootprintBytes);
     }
 
-    private double Delta(ref double baseline, ProcessUsage? usage, double wallSeconds)
-    {
-        if (usage is not { } reading)
-        {
-            return double.NaN;
-        }
-
-        var previous = baseline;
-        baseline = reading.CpuSeconds;
-        return double.IsNaN(previous) ? double.NaN : CpuPercentOfMachine(reading.CpuSeconds - previous, wallSeconds, _logicalCores);
-    }
-
-    /// <summary>Creates a sampler that reads real processes.</summary>
-    public static OverlayResourceSampler CreateForCurrentProcess(int guestProcessId) =>
-        new(guestProcessId, Environment.ProcessId, Environment.ProcessorCount, ProcessUsageReader.TryRead);
+    /// <summary>Creates a sampler that reads this process.</summary>
+    public static OverlayResourceSampler CreateForCurrentProcess() =>
+        new(Environment.ProcessorCount, static () => ProcessUsageReader.TryRead(Environment.ProcessId));
 }
 
 /// <summary>Reads a process's CPU time and physical footprint from the operating system.</summary>
@@ -111,8 +73,7 @@ internal static class ProcessUsageReader
         OperatingSystem.IsMacOS() ? ReadMac(processId) : ReadGeneric(processId);
 
     // proc_pid_rusage(RUSAGE_INFO_V4): CPU times in mach absolute-time ticks and ri_phys_footprint
-    // (the footprint Activity Monitor shows). The GPU process is native arm64, so its timebase
-    // is the one the kernel reports every process's ticks in, translated guest included.
+    // (the footprint Activity Monitor shows).
     private static ProcessUsage? ReadMac(int processId)
     {
         // rusage_info_v4: ri_uuid[16], then ri_user_time at word 2, ri_system_time at 3, and

@@ -161,7 +161,7 @@ internal sealed partial class MetalRenderHost
     /// temporaries of the depth sample count holding their content. Called with no encoder open, after the
     /// attachment arrays describe the pass.
     /// </summary>
-    private void BeginMixedColor(nint commandBuffer, in RenderingState opening)
+    private void BeginMixedColor(MetalCommandBuffer commandBuffer, in RenderingState opening)
     {
         _mixedColorCount = 0;
         var samples = opening.Samples;
@@ -296,9 +296,7 @@ internal sealed partial class MetalRenderHost
 
     private nint NewMixedColorPass(out nint slot)
     {
-        var descriptor = MetalNative.Send(
-            MetalNative.Send(MetalNative.Class("MTLRenderPassDescriptor"), MetalNative.Selector("alloc")),
-            MetalNative.Selector("init"));
+        var descriptor = _queue.NewRenderPass();
         if (descriptor == 0)
         {
             throw Fatal("A mixed-sample colour pass descriptor could not be created.");
@@ -308,10 +306,10 @@ internal sealed partial class MetalRenderHost
         return descriptor;
     }
 
-    private nint OpenMixedColorEncoder(nint commandBuffer, nint descriptor, string label)
+    private MetalEncoder OpenMixedColorEncoder(MetalCommandBuffer commandBuffer, nint descriptor, string label)
     {
-        var encoder = RetainEncoder(MetalNative.Send(commandBuffer, SelRenderEncoder, descriptor));
-        if (encoder == 0)
+        var encoder = RetainEncoder(commandBuffer.RenderEncoder(descriptor));
+        if (encoder.IsNull)
         {
             throw Fatal($"A mixed-sample colour encoder ({label}) could not be created.");
         }
@@ -321,7 +319,7 @@ internal sealed partial class MetalRenderHost
         return encoder;
     }
 
-    private void EncodeMixedColorClear(nint commandBuffer, nint real, uint level, uint slice, MtlClearColor color)
+    private void EncodeMixedColorClear(MetalCommandBuffer commandBuffer, nint real, uint level, uint slice, MtlClearColor color)
     {
         var descriptor = NewMixedColorPass(out var slot);
         try
@@ -340,7 +338,7 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private unsafe void EncodeMixedColorBroadcast(nint commandBuffer, nint real, bool realIsArray, ulong format, uint level,
+    private unsafe void EncodeMixedColorBroadcast(MetalCommandBuffer commandBuffer, nint real, bool realIsArray, ulong format, uint level,
         uint slice, nint temporary, uint layer, uint samples, uint width, uint height)
     {
         var descriptor = NewMixedColorPass(out var slot);
@@ -352,13 +350,12 @@ internal sealed partial class MetalRenderHost
             MetalV2Native.SendVoidValue(slot, SelSetStoreAction, Mtl.StoreActionStore);
             var encoder = OpenMixedColorEncoder(commandBuffer, descriptor, "mixed-sample colour in");
             var function = $"sharpemu_mixed_color_in_{(realIsArray ? "array" : "2d")}_{MixedColorClass(format)}";
-            MetalNative.SendVoid(encoder, SelSetRenderPipelineState, MixedColorPipeline(format, samples, function));
+            encoder.SetRenderPipelineState(MixedColorPipeline(format, samples, function));
             var args = new MixedColorArgs { Level = level, Slice = slice, Layer = layer, Samples = samples };
-            MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setFragmentTexture:atIndex:"), real, 0);
-            MetalNative.SendSetBytes(encoder, MetalNative.Selector("setFragmentBytes:length:atIndex:"), (nint)(&args),
+            encoder.SetTexture(MetalStage.Fragment, real, 0);
+            encoder.SetBytes(MetalStage.Fragment, (nint)(&args),
                 (nuint)sizeof(MixedColorArgs), 0);
-            MetalNative.SendDrawPrimitives(
-                encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:"), Mtl.PrimitiveTriangle, 0, 3);
+            encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
             EndAndReleaseEncoder(encoder, render: true);
         }
         finally
@@ -367,7 +364,7 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    private unsafe void EncodeMixedColorResolve(nint commandBuffer, int index, uint layer)
+    private unsafe void EncodeMixedColorResolve(MetalCommandBuffer commandBuffer, int index, uint layer)
     {
         var descriptor = NewMixedColorPass(out var slot);
         try
@@ -380,16 +377,15 @@ internal sealed partial class MetalRenderHost
             var encoder = OpenMixedColorEncoder(commandBuffer, descriptor, "mixed-sample colour out");
             var format = _mixedColorFormat[index];
             var function = $"sharpemu_mixed_color_out_{(_mixedColorArray[index] ? "msarray" : "ms")}_{MixedColorClass(format)}";
-            MetalNative.SendVoid(encoder, SelSetRenderPipelineState, MixedColorPipeline(format, 1, function));
+            encoder.SetRenderPipelineState(MixedColorPipeline(format, 1, function));
             // The temporary covers the pass's area only; the real level may be larger.
-            MetalNative.SendVoidScissor(encoder, MetalNative.Selector("setScissorRect:"),
+            encoder.SetScissorRect(
                 new MtlScissorRect { X = 0, Y = 0, Width = _mixedColorWidth, Height = _mixedColorHeight });
             var args = new MixedColorArgs { Level = 0, Slice = 0, Layer = layer, Samples = _mixedColorSamples };
-            MetalNative.SendSetAtIndex(encoder, MetalNative.Selector("setFragmentTexture:atIndex:"), _mixedColorTemporary[index], 0);
-            MetalNative.SendSetBytes(encoder, MetalNative.Selector("setFragmentBytes:length:atIndex:"), (nint)(&args),
+            encoder.SetTexture(MetalStage.Fragment, _mixedColorTemporary[index], 0);
+            encoder.SetBytes(MetalStage.Fragment, (nint)(&args),
                 (nuint)sizeof(MixedColorArgs), 0);
-            MetalNative.SendDrawPrimitives(
-                encoder, MetalNative.Selector("drawPrimitives:vertexStart:vertexCount:"), Mtl.PrimitiveTriangle, 0, 3);
+            encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
             EndAndReleaseEncoder(encoder, render: true);
         }
         finally

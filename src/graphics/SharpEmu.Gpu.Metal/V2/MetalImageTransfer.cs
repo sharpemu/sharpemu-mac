@@ -62,17 +62,8 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
 
     private const ulong StagingAlignment = 16;
 
-    private static readonly nint SelCopyBufferToTexture = MetalNative.Selector(
-        "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:" +
-        "toTexture:destinationSlice:destinationLevel:destinationOrigin:options:");
 
-    private static readonly nint SelCopyTextureToBuffer = MetalNative.Selector(
-        "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:" +
-        "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:");
 
-    private static readonly nint SelCopyWholeTexture = MetalNative.Selector("copyFromTexture:toTexture:");
-    private static readonly nint SelCopyBufferToBuffer =
-        MetalNative.Selector("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:");
 
     // Everything about one description that changes the staged bytes. Two images that
     // agree on all of it share a plan, so a steady-state frame builds none.
@@ -183,14 +174,14 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     /// </summary>
     public void EncodeWholeTextureCopy(IMetalSubmissionContext context, nint sourceTexture, nint targetTexture)
     {
-        if (_disposed || context.CommandBuffer == 0 || sourceTexture == 0 || targetTexture == 0)
+        if (_disposed || context.CommandBuffer.IsNull || sourceTexture == 0 || targetTexture == 0)
         {
             throw GpuFatal.Fatal(
                 $"A whole-texture copy has nothing to copy with: source=0x{sourceTexture:X} target=0x{targetTexture:X}.");
         }
 
         var blit = _tiler.BeginBlit(context);
-        MetalNative.SendVoid(blit, SelCopyWholeTexture, sourceTexture, targetTexture);
+        blit.CopyTexture(sourceTexture, targetTexture);
         MetalTiler.EndEncoding(context, blit);
     }
 
@@ -201,7 +192,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         in ImageDescription targetDescription,
         nint targetTexture)
     {
-        if (_disposed || context.CommandBuffer == 0 || sourceTexture == 0 || targetTexture == 0 ||
+        if (_disposed || context.CommandBuffer.IsNull || sourceTexture == 0 || targetTexture == 0 ||
             sourceTexture == targetTexture)
         {
             return false;
@@ -278,10 +269,10 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         for (uint layer = 0; layer < layers; layer++)
         {
             var offset = staging.Offset + (sliceBytes * layer);
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 sourceTexture, layer, 0, default, size,
                 staging.Buffer, (nuint)offset, (nuint)rowBytes, (nuint)sliceBytes, (nuint)readOption);
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 staging.Buffer, (nuint)offset, (nuint)rowBytes, (nuint)sliceBytes,
                 size, targetTexture, layer, 0, default, (nuint)writeOption);
         }
@@ -339,7 +330,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         in ImageDescription depthDescription,
         nint depthTexture)
     {
-        if (_disposed || context.CommandBuffer == 0 || colorTexture == 0 || depthTexture == 0 ||
+        if (_disposed || context.CommandBuffer.IsNull || colorTexture == 0 || depthTexture == 0 ||
             colorDescription.IsBlock || colorDescription.BytesPerBlock != 1 ||
             colorDescription.Extent.Width != depthDescription.Extent.Width ||
             colorDescription.Extent.Height != depthDescription.Extent.Height ||
@@ -363,10 +354,10 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         }
 
         var blit = _tiler.BeginBlit(context);
-        MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+        blit.CopyTextureToBuffer(
             colorTexture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 },
             staging.Buffer, (nuint)staging.Offset, (nuint)rowBytes, (nuint)sliceBytes, (nuint)MtlBlitOption.None);
-        MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+        blit.CopyBufferToTexture(
             staging.Buffer, (nuint)staging.Offset, (nuint)rowBytes, (nuint)sliceBytes,
             new MtlSize { Width = width, Height = height, Depth = 1 },
             depthTexture, 0, 0, default, (nuint)MtlBlitOption.StencilFromDepthStencil);
@@ -384,7 +375,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         in ImageDescription colorDescription,
         nint colorTexture)
     {
-        if (_disposed || context.CommandBuffer == 0 || colorTexture == 0 || depthTexture == 0 ||
+        if (_disposed || context.CommandBuffer.IsNull || colorTexture == 0 || depthTexture == 0 ||
             colorDescription.IsBlock || colorDescription.BytesPerBlock != 1 ||
             colorDescription.Extent.Width != depthDescription.Extent.Width ||
             colorDescription.Extent.Height != depthDescription.Extent.Height ||
@@ -408,10 +399,10 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         }
 
         var blit = _tiler.BeginBlit(context);
-        MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+        blit.CopyTextureToBuffer(
             depthTexture, 0, 0, default, new MtlSize { Width = width, Height = height, Depth = 1 },
             staging.Buffer, (nuint)staging.Offset, (nuint)rowBytes, (nuint)sliceBytes, (nuint)MtlBlitOption.StencilFromDepthStencil);
-        MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+        blit.CopyBufferToTexture(
             staging.Buffer, (nuint)staging.Offset, (nuint)rowBytes, (nuint)sliceBytes,
             new MtlSize { Width = width, Height = height, Depth = 1 },
             colorTexture, 0, 0, default, (nuint)MtlBlitOption.None);
@@ -552,10 +543,10 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         for (uint layer = 0; layer < layers; layer++)
         {
             var offset = staging.Offset + (sliceBytes * layer);
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 sourceTexture, layer, 0, default, sourceSize,
                 staging.Buffer, (nuint)offset, (nuint)rowBytes, (nuint)sliceBytes, (nuint)MtlBlitOption.None);
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 staging.Buffer, (nuint)offset, (nuint)rowBytes, (nuint)sliceBytes,
                 targetSize, targetTexture, layer, 0, default, (nuint)MtlBlitOption.None);
         }
@@ -843,7 +834,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         {
             var copy = _copies[index];
             var (offset, rowBytes, rows) = BlitRegion(plan, index, linear, tight);
-            MetalNative.SendCopyBufferToTextureOptions(encoder, SelCopyBufferToTexture,
+            encoder.CopyBufferToTexture(
                 linear.Buffer, (nuint)offset, rowBytes, (nuint)((ulong)rowBytes * rows),
                 new MtlSize { Width = copy.Width, Height = copy.Height, Depth = copy.Depth },
                 texture, copy.Slice, copy.Level,
@@ -880,7 +871,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     public void EncodeBufferCopies(
         IMetalSubmissionContext context, ReadOnlySpan<(MetalGuestRange From, MetalGuestRange To)> copies)
     {
-        if (_disposed || context.CommandBuffer == 0 || copies.IsEmpty)
+        if (_disposed || context.CommandBuffer.IsNull || copies.IsEmpty)
         {
             return;
         }
@@ -890,7 +881,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         {
             foreach (var (from, to) in copies)
             {
-                MetalNative.SendCopyBuffer(blit, SelCopyBufferToBuffer,
+                blit.CopyBuffer(
                     from.Buffer, (nuint)from.Offset, to.Buffer, (nuint)to.Offset, (nuint)Math.Min(from.Size, to.Size));
             }
         }
@@ -970,7 +961,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         {
             var copy = _copies[index];
             var (offset, rowBytes, rows) = BlitRegion(plan, index, linear, tight);
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, copy.Slice, copy.Level,
                 new MtlOrigin { X = 0, Y = copy.OriginY, Z = copy.OriginZ },
                 new MtlSize { Width = copy.Width, Height = copy.Height, Depth = copy.Depth },
@@ -1123,9 +1114,9 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             // Nothing but dispatches: the open compute encoder takes them when the host
             // leaves it to this transfer, which saves the encoder boundary.
             var shared = context.TryShareComputeEncoder(guestAddress, guest.Size);
-            var compute = shared != 0 ? shared : _tiler.BeginCompute(context, concurrent: true);
+            var compute = !shared.IsNull ? shared : _tiler.BeginCompute(context, concurrent: true);
             _tiler.EncodeTextureBlockCopies(compute, guest, view, _tiles, direction);
-            if (shared != 0)
+            if (!shared.IsNull)
             {
                 context.EndSharedCompute();
             }
@@ -1185,7 +1176,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         IMetalSubmissionContext context, in ImageDescription description, in MetalGuestRange guest, nint texture,
         ulong guestBase, ulong pieceSize)
     {
-        if (_disposed || context.CommandBuffer == 0 || texture == 0 || !guest.IsValid ||
+        if (_disposed || context.CommandBuffer.IsNull || texture == 0 || !guest.IsValid ||
             ImageDescription.IsEmptyRange(description.Data) || description.Samples != 1 ||
             description.PixelFormat == GpuFormat.Undefined)
         {
@@ -1295,7 +1286,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         return (size + StagingAlignment - 1) & ~(StagingAlignment - 1);
     }
 
-    private void RepackSubresources(nint encoder, TransferPlan plan, MetalBufferSpan guest, MetalBufferSpan staging, bool toGuest)
+    private void RepackSubresources(MetalEncoder encoder, TransferPlan plan, MetalBufferSpan guest, MetalBufferSpan staging, bool toGuest)
     {
         for (var index = 0; index < _copies.Count; index++)
         {
@@ -2144,7 +2135,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     public bool EncodeStencilPlaneToTexture(
         IMetalSubmissionContext context, in ImageDescription description, MetalGuestRange stencilSource, nint texture)
     {
-        if (_disposed || context.CommandBuffer == 0 || texture == 0 || !stencilSource.IsValid ||
+        if (_disposed || context.CommandBuffer.IsNull || texture == 0 || !stencilSource.IsValid ||
             description.Samples != 1 || description.Resources.Levels != 1 || !description.HasStencil ||
             ImageDescription.IsEmptyRange(description.Data) || ImageDescription.IsEmptyRange(description.Stencil))
         {
@@ -2177,7 +2168,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         var blit = _tiler.BeginBlit(context);
         for (uint layer = 0; layer < layerCount; layer++)
         {
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 stencilPlane.Buffer, (nuint)(stencilPlane.Offset + plan.StencilSliceSize * layer),
                 plan.StencilPitch, (nuint)plan.StencilSliceSize,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
@@ -2196,7 +2187,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
     public bool EncodeStencilPlaneToGuest(
         IMetalSubmissionContext context, in ImageDescription description, nint texture, MetalGuestRange stencilDestination)
     {
-        if (_disposed || context.CommandBuffer == 0 || texture == 0 || !stencilDestination.IsValid ||
+        if (_disposed || context.CommandBuffer.IsNull || texture == 0 || !stencilDestination.IsValid ||
             description.Samples != 1 || description.Resources.Levels != 1 || !description.HasStencil ||
             ImageDescription.IsEmptyRange(description.Data) || ImageDescription.IsEmptyRange(description.Stencil))
         {
@@ -2221,7 +2212,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         var blit = _tiler.BeginBlit(context);
         for (uint layer = 0; layer < layerCount; layer++)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, layer, 0, default,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 staging.Buffer, (nuint)(staging.Offset + plan.StencilSliceSize * layer),
@@ -2256,7 +2247,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         var stencilPlane = plan.StencilPlane && stencilSource.IsValid && stencilSource.Size >= stencilPiece
             ? new MetalBufferSpan(stencilSource.Buffer, stencilSource.Offset, stencilPiece)
             : default;
-        nint compute = 0;
+        MetalEncoder compute = default;
         if (plan.Tiled)
         {
             compute = _tiler.BeginCompute(context, concurrent: true);
@@ -2276,7 +2267,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         var depthSliceBytes = depthRowBytes * description.Extent.Height;
         if (plan.TransferBytes != description.BytesPerBlock)
         {
-            if (compute != 0)
+            if (!compute.IsNull)
             {
                 MetalTiler.Barrier(compute);
             }
@@ -2304,7 +2295,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             depthSliceBytes = plan.SliceSize;
         }
 
-        if (compute != 0)
+        if (!compute.IsNull)
         {
             MetalTiler.EndEncoding(context, compute);
         }
@@ -2315,7 +2306,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             : MtlBlitOption.None;
         for (uint layer = 0; layer < layerCount; layer++)
         {
-            MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+            blit.CopyBufferToTexture(
                 depthPlane.Buffer, (nuint)(depthPlane.Offset + depthSliceBytes * layer),
                 (nuint)depthRowBytes, (nuint)depthSliceBytes,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
@@ -2326,7 +2317,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         {
             for (uint layer = 0; layer < layerCount; layer++)
             {
-                MetalNative.SendCopyBufferToTextureOptions(blit, SelCopyBufferToTexture,
+                blit.CopyBufferToTexture(
                     stencilPlane.Buffer, (nuint)(stencilPlane.Offset + plan.StencilSliceSize * layer),
                     plan.StencilPitch, (nuint)plan.StencilSliceSize,
                     new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
@@ -2368,7 +2359,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             var blit = _tiler.BeginBlit(context);
             for (uint layer = 0; layer < layerCount; layer++)
             {
-                MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+                blit.CopyTextureToBuffer(
                     texture, firstLayer + layer, 0, default,
                     new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                     stencilPlane.Buffer, (nuint)(stencilPlane.Offset + plan.StencilSliceSize * layer),
@@ -2415,7 +2406,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             : MtlBlitOption.None;
         for (uint layer = 0; layer < layerCount; layer++)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, firstLayer + layer, 0, default,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 staging.Buffer, (nuint)(staging.Offset + depthSliceBytes * layer),
@@ -2484,7 +2475,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
             : MtlBlitOption.None;
         for (uint layer = 0; layer < layerCount; layer++)
         {
-            MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+            blit.CopyTextureToBuffer(
                 texture, firstLayer + layer, 0, default,
                 new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                 depthPlane.Buffer, (nuint)(depthPlane.Offset + depthSliceBytes * layer),
@@ -2495,7 +2486,7 @@ internal sealed partial class MetalImageTransfer : IMetalImageTransfer, IDisposa
         {
             for (uint layer = 0; layer < layerCount; layer++)
             {
-                MetalNative.SendCopyTextureToBufferOptions(blit, SelCopyTextureToBuffer,
+                blit.CopyTextureToBuffer(
                     texture, firstLayer + layer, 0, default,
                     new MtlSize { Width = description.Extent.Width, Height = description.Extent.Height, Depth = 1 },
                     stencilPlane.Buffer, (nuint)(stencilPlane.Offset + plan.StencilSliceSize * layer),

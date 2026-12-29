@@ -21,7 +21,7 @@ public sealed class GuestMutexStubArmingTests
 {
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
 
-    [NativeX64Fact]
+    [GuestExecutionFact]
     public void OnMacOsTheMutexStubsReadTheFastPathKeyThroughGs()
     {
         if (!OperatingSystem.IsMacOS())
