@@ -45,6 +45,7 @@ public sealed partial class ScalarValueGraph
             Reference(access.Read);
             Reference(access.Offset);
             Reference(access.Active);
+            Reference(access.BufferOffset);
         }
         writer.Write(BranchConditions.Count);
         foreach (var (pc, value) in BranchConditions) { writer.Write(pc); Reference(value); }
@@ -132,7 +133,7 @@ public sealed partial class ScalarValueGraph
         if (accessCount != graph.Memory.Count) throw new InvalidDataException("Graph memory table changed.");
         graph.Accesses = new MemoryAccessBinding?[accessCount];
         for (var i = 0; i < accessCount; i++)
-            if (reader.ReadBoolean()) graph.Accesses[i] = new(Reference(), Reference(), Reference(), Reference(), Reference());
+            if (reader.ReadBoolean()) graph.Accesses[i] = new(Reference(), Reference(), Reference(), Reference(), Reference()) { BufferOffset = Reference() };
         var branches = Count();
         for (var i = 0; i < branches; i++) graph.BranchConditions.Add(reader.ReadUInt32(), Required());
         var conditionalMasks = Count();

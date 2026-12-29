@@ -50,8 +50,51 @@ public sealed class ResourceTableReadPlanner
         DeviceRecordCountPlan? deviceRecordCounts = null, DeviceBindingPlan? deviceBindings = null) =>
         new ResourceTableReadPlanner(graph, stage, hash, scalarDataOnDevice, deviceRecordCounts, deviceBindings).Run();
 
+    // A descriptor assembled from a record the shader writes must see those stores, even in a one-thread dispatch: a scalar
+    // load of a word an earlier store wrote is the shader's, not the host's (upstream d768c333e).
+    private void MarkStoredWords()
+    {
+        // The stride occupies the upper half of a buffer descriptor's second word.
+        ScalarValue AddressHigh(ScalarValue high)
+        {
+            if (high.IsConstant) return _graph.Constant(high.ConstantU32 & 0xFFFF);
+            if (high is not { Operation: ScalarOperation.Or32, Operands: [var left, var right] }) return high;
+            return right.IsConstant && (right.ConstantU32 & 0xFFFF) == 0 ? left
+                : left.IsConstant && (left.ConstantU32 & 0xFFFF) == 0 ? right : high;
+        }
+
+        // An offset that only the dispatch knows is left out, and the immediates are compared.
+        static uint Known(ScalarValue? offset) => offset is { IsConstant: true } ? offset.ConstantU32 : 0;
+
+        HashSet<(ScalarValue Low, ScalarValue High, uint Offset)>? stores = null;
+        for (var index = 0; index < _graph.Memory.Count; index++)
+        {
+            var memory = _graph.Memory[index];
+            if (_graph.Accesses[index] is not { Handle: { } handle } access) continue;
+            if (memory.Kind == MemoryResourceKind.Buffer && memory.Access == MemoryAccess.Write &&
+                !memory.IndexEnabled && !memory.OffsetEnabled && !memory.Formatted && !memory.Typed && memory.DataBits == 32)
+            {
+                var high = AddressHigh(handle.Operands[1]);
+                stores ??= [];
+                for (uint word = 0; word < memory.DataDwords; word++)
+                    stores.Add((handle.Operands[0], high, memory.Offset + Known(access.BufferOffset) + word * sizeof(uint)));
+            }
+            else if (stores is not null && memory.Kind is MemoryResourceKind.ScalarAddress or MemoryResourceKind.ScalarBuffer)
+            {
+                // The two low bits are left out as in ResolveRawAddress.
+                var offset = Known(access.Read?.Operands[1]);
+                var (high, word) = memory.Kind == MemoryResourceKind.ScalarBuffer
+                    ? (AddressHigh(handle.Operands[1]), (memory.Offset + offset) & ~3u)
+                    : (handle.Operands[1], (memory.Offset & ~3u) + (offset & ~3u));
+                memory.ReadAfterWrite = stores.Contains((handle.Operands[0], high, word));
+            }
+        }
+    }
+
     private Result Run()
     {
+        if (_stage == ShaderStage.Compute) MarkStoredWords();
+
         foreach (var value in _graph.Values)
         {
             if (value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord &&
