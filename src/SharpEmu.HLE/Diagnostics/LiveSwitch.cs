@@ -269,6 +269,10 @@ public static class LiveSwitches
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
 
+    // A draw that differs from the draw job before it in the user data alone takes that job's programs and resolves only what
+    // the words reach (ResolveDelta). Read by the command thread when it submits the job and by the resolving threads.
+    public static readonly LiveSwitch ResolveDelta = Add(Verified("SHARPEMU_RESOLVE_DELTA"));
+
     // How long the GPU worker keeps its core busy for a draw's or dispatch's programs that a resolving thread is working on,
     // before it yields and sleeps (ParallelProgramPrefetch.WaitSpin.cs), in microseconds. Read at each such wait.
     public static readonly LiveSwitch PrefetchWaitSpin = Add(Count("SHARPEMU_PREFETCH_WAIT_SPIN_US", unset: 30, most: 1000));

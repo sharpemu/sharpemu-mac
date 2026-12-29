@@ -328,6 +328,24 @@ public sealed partial class RenderExecutor
             inputs.SampleShading);
     }
 
+    // The programs of a draw that differs from the one last describes in its user data words alone (ResolveDelta), or null.
+    internal GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, bool checkIdentity, out ResolveDeltaRefusal refusal)
+    {
+        if (last.Programs!.MeshInput is not null || UsesMeshExecution(banks))
+        {
+            refusal = ResolveDeltaRefusal.Kind;
+            return null;
+        }
+
+        return _pipelines.TryResolveGraphicsDelta(banks, last, checkIdentity, out refusal);
+    }
+
+    internal GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, in GraphicsProgramInputs inputs)
+    {
+        var held = inputs;
+        return _pipelines.VerifyGraphicsDelta(banks, last, delta, () => ResolveGraphicsPrograms(banks, in held));
+    }
+
     // A dispatch's program resolved ahead of it (ParallelProgramPrefetch), or null with the reason it cannot stand for it.
     public ComputeProgram? ResolveComputeProgramAhead(RegisterBanks banks, uint dispatchInitiator, uint groupsX, uint groupsY,
         uint groupsZ, bool indirect, out ComputePrefetchRefusal refusal) =>

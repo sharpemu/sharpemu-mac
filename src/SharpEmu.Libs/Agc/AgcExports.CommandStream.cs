@@ -1065,7 +1065,8 @@ public static partial class AgcExports
                 ? null
                 : _parallel?.SubmitDrawAhead(snapshot, producing && _drawsCrossDispatches ? Sink!.DispatchGate : gate, gate, indexed,
                     indexed ? indexedArguments.StartInstanceUserData : autoArguments.StartInstanceUserData,
-                    indexed ? 0 : autoArguments.IndirectArgumentsAddress, objects?.Take(objects.Jobs));
+                    indexed ? 0 : autoArguments.IndirectArgumentsAddress, objects?.Take(objects.Jobs),
+                    producing ? new DrawJobSource(state, submitId) : default);
             var pending = TakePendingDraw(producing, submitId, state, snapshot, indexed, in indexedArguments, in autoArguments, job);
             pending.IndirectOffsets = offsets;
             pending.Candidate = candidate;

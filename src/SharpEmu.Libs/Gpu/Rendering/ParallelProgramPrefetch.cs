@@ -35,6 +35,8 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         internal long ResolveTicks;
         // The jobs submitted before this one.
         internal long Index;
+        // A draw's job: the job of the draw submitted right before it when only the user data differs (DeltaOf), or -1.
+        internal long DeltaOf = -1;
         // The resolver shard whose queue holds it (ResolveShards): its resolution runs under that shard's state.
         internal int Shard;
         // 0 queued, 1 resolved, 2 abandoned, 3 nothing resolved because the draw draws nothing (DrawsNothing).
@@ -85,6 +87,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             ComputeRefusal = default;
             ResolveTicks = 0;
             Index = 0;
+            DeltaOf = -1;
             Shard = 0;
             State = 0;
             Kind = 0;
@@ -322,6 +325,8 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         public long ResolveTicks;
         public ulong ThreadId;
         public long LastCpu = -1;
+        // The graphics job resolved last, for a delta of it. Whoever resolves the shard's job (Running) uses it.
+        public readonly ResolveDeltaBase Last = new();
     }
 
     private readonly ResolverShard[] _shards;
@@ -775,8 +780,9 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
     // A draw's job whose resolution may start once the first gate items ran, before the rest up to fullGate (dispatches
     // and collector calls only, the sink's DispatchGate) did; with gate == fullGate, Submit.
     // countsAddress: the record of a non-indexed indirect draw (Job.CountsAddress).
+    // source: given by the command thread; without it the draw is no delta (DeltaOf).
     public Job SubmitDrawAhead(RegisterBanks banks, long gate, long fullGate, bool indexed = false, int startInstanceUserData = -1,
-        ulong countsAddress = 0, Job? into = null)
+        ulong countsAddress = 0, Job? into = null, DrawJobSource source = default)
     {
         fullGate = Math.Max(gate, fullGate);
         // The command thread alone submits draws with a gate.
@@ -790,7 +796,10 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         job.FullGate = fullGate;
         job.LastCollectGate = _lastCollectGate;
         job.CountsAddress = countsAddress;
-        return Enqueue(job);
+        job.DeltaOf = DeltaOf(job, in source);
+        Enqueue(job);
+        RememberDraw(job, in source);
+        return job;
     }
 
     private Job Enqueue(Job job)
@@ -1651,7 +1660,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             $"alloc_b_per_job={(sampledJobs == 0 ? 0 : sampledBytes / (double)sampledJobs).ToString("F0", culture)} " +
             $"alloc_by_path=({TakeAllocationByPath()}) alloc_by_step=({TakeAllocationByStep(sampledJobs)}) " +
             $"wait_by=({TakeWaitsByKind()}) {SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakePlanningReport()} " +
-            $"resolver_cpu_ms={cpuMs.ToString("F1", culture)} {TakeShardReport(shardCpu)} " +
+            $"resolver_cpu_ms={cpuMs.ToString("F1", culture)} {TakeShardReport(shardCpu)} {ResolveDelta.TakeReport()} " +
             SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakeGraphicsResolveReport();
     }
 
@@ -2066,6 +2075,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         if (job.CountsAddress != 0 && DrawsNothing(job))
         {
             Interlocked.Increment(ref _emptyJobs);
+            _shards[job.Shard].Last.KeepNone(job.Index);
             Settle(job, 3);
             return;
         }
@@ -2116,11 +2126,27 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             }
 
             var drawMark = MarkAllocation(AllocationStep.Begin, 0);
-            job.Inputs = RenderExecutor.ProgramInputsOf(job.Banks, _host.FormatSupport, WorkerScratch.Enabled ? _fatal : _host.Fatal, job.Indexed,
-                job.StartInstanceUserData, _host.SupportsShaderStencilExport);
-            drawMark = MarkAllocation(AllocationStep.Inputs, drawMark);
+            var last = _shards[job.Shard].Last;
+            var keepsLast = ResolveDelta.Mode != ResolveDelta.DeltaMode.Off;
             job.ProgramState = _executor.ProgramState;
-            job.Programs = _executor.ResolveGraphicsPrograms(job.Banks, in job.Inputs);
+            var delta = keepsLast && job.DeltaOf >= 0 && TryResolveDelta(job, last);
+            if (!delta)
+            {
+                job.Inputs = InputsOf(job);
+                drawMark = MarkAllocation(AllocationStep.Inputs, drawMark);
+                job.ProgramState = _executor.ProgramState;
+                job.Programs = _executor.ResolveGraphicsPrograms(job.Banks, in job.Inputs);
+            }
+
+            if (keepsLast)
+            {
+                last.Keep(job.Index, job.Programs!, in job.Inputs, job.ProgramState, job.ExecutedAtStart, delta);
+            }
+            else if (last.Programs is not null)
+            {
+                last.KeepNone(job.Index);
+            }
+
             drawMark = MarkAllocation(AllocationStep.Programs, drawMark);
             if (RecordsForVerify)
             {
@@ -2147,6 +2173,11 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         {
             // The render thread resolves the draw itself, and fails there if the error is real.
             job.Assumptions = _concurrent.EndConcurrentResolve();
+            if (job.Compute is null)
+            {
+                _shards[job.Shard].Last.KeepNone(job.Index);
+            }
+
             Interlocked.Increment(ref _abandonedCount);
             if (MaxAbandonReports > 0 && Interlocked.Increment(ref _abandonReports) <= MaxAbandonReports)
             {

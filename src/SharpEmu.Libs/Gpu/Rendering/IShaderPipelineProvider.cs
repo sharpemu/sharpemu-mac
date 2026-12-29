@@ -180,6 +180,18 @@ public interface IShaderPipelineProvider
     // The shard a draw's (or a dispatch's) resolution runs under: a stable function of the provider's per-shard key.
     int ResolveShardOf(RegisterBanks banks, bool compute) => 0;
 
+    // The programs of a draw whose registers are those last was resolved from but for the user data words, made from last's; or
+    // null with why it is resolved as any other (ResolveDelta). checkIdentity: the stages' code may have been written since.
+    GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, bool checkIdentity, out ResolveDeltaRefusal refusal)
+    {
+        refusal = ResolveDeltaRefusal.Unsupported;
+        return null;
+    }
+
+    // SHARPEMU_RESOLVE_DELTA=verify: delta (TryResolveGraphicsDelta) against the draw's usual resolution. Returns the programs to
+    // hand out; a difference that stands is fatal.
+    GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, Func<GraphicsPrograms> resolve) => delta;
+
     // Optional capture of rejected stage inputs; it never admits or executes the draw.
     void RecordUnsupportedGraphics(VertexStageRegisters vertex, ContextRegisters context) { }
 

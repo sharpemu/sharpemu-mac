@@ -420,13 +420,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         DrawRebuilt,    // the entry rebuilt from its words revalidation
         DrawFull,       // a full graphics resolution (memo miss)
         DrawShaped,     // the programs of an earlier draw with the same registers, for this draw's user data (ResolveShapes)
+        DrawDelta,      // the programs of the draw job before it, for this draw's user data (ResolveDelta)
         ComputeKept,    // the kept compute program
         ComputeRebound, // the kept program rebound to new user data
         ComputeResolve, // a full compute resolution
         Count,
     }
 
-    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "draw_shaped", "compute_kept", "compute_rebound", "compute_resolve"];
+    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "draw_shaped", "draw_delta", "compute_kept", "compute_rebound", "compute_resolve"];
 
     [ThreadStatic]
     internal static ResolvePath t_resolvePath;
@@ -471,12 +472,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ComputeRebind,  // a kept program's rebinding that the shared tier has to make (rebind_shared_by=)
         ComputeWorker,  // a dispatch resolved where the kernel may be predicted (the worker with predictions on)
         ComputeRetry,   // a dispatch that may suspend on its pipeline (ComputeProgramRetry)
+        Delta,          // the vertex table registers of a draw another is a delta of (ResolveDelta)
         Other,          // tessellation, mesh and register-form resolutions, frontend fallback compiles
         Count,
     }
 
     private static readonly string[] SharedReasonNames =
-        ["draw_new", "draw_miss", "draw_unsharded", "nested", "verify", "compute_resolve", "compute_rebind", "compute_worker", "compute_retry", "other"];
+        ["draw_new", "draw_miss", "draw_unsharded", "nested", "verify", "compute_resolve", "compute_rebind", "compute_worker", "compute_retry", "delta", "other"];
 
     private static readonly ThreadCounter[] _sharedTakesBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _sharedWaitTicksBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();
@@ -1099,7 +1101,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                         {
                             ResourceMaterializer.RebuildRefusal.Evaluate => ResolveMemoRebuildRefusal.Evaluate,
                             ResourceMaterializer.RebuildRefusal.Failed => ResolveMemoRebuildRefusal.Failed,
-                            ResourceMaterializer.RebuildRefusal.Specialization => ResolveMemoRebuildRefusal.Specialization,
+                            ResourceMaterializer.RebuildRefusal.Specialization or ResourceMaterializer.RebuildRefusal.NullSlot => ResolveMemoRebuildRefusal.Specialization,
                             _ => ResolveMemoRebuildRefusal.Refused,
                         });
                     }

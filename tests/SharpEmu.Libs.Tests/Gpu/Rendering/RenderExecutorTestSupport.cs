@@ -931,6 +931,18 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     // What the program cache's stamp reads (IShaderPipelineProvider.ProgramState); a test moves it as a re-plan does.
     public ProgramStateStamp ProgramState { get; set; }
 
+    // TryResolveGraphicsDelta: what it answers (null: refused as unsupported), and what it was asked.
+    internal Func<RegisterBanks, ResolveDeltaBase, GraphicsPrograms?>? Delta { get; set; }
+
+    internal List<(long Base, bool CheckIdentity)> DeltasAsked { get; } = [];
+
+    public GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, bool checkIdentity, out ResolveDeltaRefusal refusal)
+    {
+        DeltasAsked.Add((last.Index, checkIdentity));
+        refusal = ResolveDeltaRefusal.Unsupported;
+        return Delta?.Invoke(banks, last);
+    }
+
     // What a resolution with the pixel stage off returns, when it differs from Graphics.
     public GraphicsPrograms? GraphicsWithoutPixel { get; set; }
 

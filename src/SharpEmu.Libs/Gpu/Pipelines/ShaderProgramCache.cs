@@ -708,6 +708,46 @@ internal sealed partial class ShaderProgramCache
         return fast;
     }
 
+    // RevalidateOrRebuild for a draw that differs from the stage's in its user data words, as many as before
+    // (ShaderPipelineCache.TryResolveGraphicsDelta): the stage a lookup of that draw makes, or null with the reason.
+    // The entry is not asked for what it is waiting to learn: the program cache state is the one the stage was made under.
+    internal ShaderStageResources? RebuildFor(in ShaderStageResources stage, uint[] userData, out ResolveDeltaRefusal refusal)
+    {
+        refusal = ResolveDeltaRefusal.Count;
+        using var kept = HLE.GuestMemory.GuestReadContext.EnterKeptStage(StageNames[(int)stage.Program!.Stage]);
+        var started = MaterializationTally.StartTiming();
+        var fast = ResourceMaterializer.RebuildFast(stage.Resources, userData, _bindingWritePending, out var snapshot);
+        if (fast != ResourceMaterializer.FastRevalidation.Rebuilt)
+        {
+            MaterializationTally.Note(ResourceMaterializer.LastRevalidateRefused ? MaterializationTally.Outcome.RevalidateRefused : MaterializationTally.Outcome.KeptStale,
+                MaterializationTally.ElapsedTicks(started), stage.Resources);
+            refusal = DeltaRefusalOf(fast);
+            return null;
+        }
+
+        MaterializationTally.Note(ResourceMaterializer.LastFastOutcome, MaterializationTally.ElapsedTicks(started), snapshot!);
+        // WantsHeapRecords for a program that was not asked yet: its last snapshot named too few images.
+        if (ResourceMaterializer.FastPlanOf(stage.Resources) is { PreferredHeapRecords: false } plan && HeapRecordTableImages > 0 &&
+            snapshot!.Images.Length >= HeapRecordTableImages && _host.SupportsBindlessHeap &&
+            NamedImages(plan, stage.Resources) < HeapRecordTableImages && NamedImages(plan, snapshot) >= HeapRecordTableImages)
+        {
+            refusal = ResolveDeltaRefusal.HeapRecords;
+            return null;
+        }
+
+        return stage with { Resources = snapshot! };
+    }
+
+    internal static ResolveDeltaRefusal DeltaRefusalOf(ResourceMaterializer.FastRevalidation fast) =>
+        fast == ResourceMaterializer.FastRevalidation.NotFast ? ResolveDeltaRefusal.NotFast
+        : ResourceMaterializer.LastRebuildRefusal switch
+        {
+            ResourceMaterializer.RebuildRefusal.Failed => ResolveDeltaRefusal.Failed,
+            ResourceMaterializer.RebuildRefusal.Specialization => ResolveDeltaRefusal.Specialization,
+            ResourceMaterializer.RebuildRefusal.NullSlot => ResolveDeltaRefusal.NullSlot,
+            _ => ResolveDeltaRefusal.Evaluate,
+        };
+
     // Read once: the draw path asked the environment on every draw and dispatch
     // (~4 % of the Demon's Souls render thread) for a debug dump that is almost never on.
     // A counted loop's record whose texture is of another class than its table's reads as null: the program is not

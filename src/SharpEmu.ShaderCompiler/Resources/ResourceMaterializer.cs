@@ -710,6 +710,8 @@ public static partial class ResourceMaterializer
         Failed,
         // The words specialize the program otherwise: another permutation may be the draw's.
         Specialization,
+        // An image slot that was null holds an image now (FillsNullSlot).
+        NullSlot,
     }
 
     [ThreadStatic]
@@ -720,7 +722,45 @@ public static partial class ResourceMaterializer
     // RevalidateFast; and when the snapshot's own draw values evaluate to other words, the snapshot MaterializeFast
     // makes for that draw now, built from this one evaluation instead of reading the words again, when it keeps the
     // snapshot's specialization (so the permutation, and the program a lookup hands out, stay the snapshot's).
-    public static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, out ResourceSnapshot? rebuilt)
+    public static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, out ResourceSnapshot? rebuilt) =>
+        RevalidateOrRebuildFast(snapshot, null, null, out rebuilt);
+
+    // The snapshot MaterializeFast makes for the same stage with these user data words, as many as the snapshot's, when it keeps
+    // the snapshot's specialization; never Current. The snapshot's proof says nothing of other words, and theirs is not
+    // recorded: a draw that comes back with them has a snapshot of its own.
+    // bindingPending: DeviceBindingPlan.LearnPending before the words are read, as a lookup of the draw does.
+    internal static FastRevalidation RebuildFast(ResourceSnapshot snapshot, uint[] userData, Func<ulong, bool>? bindingPending,
+        out ResourceSnapshot? rebuilt) =>
+        RevalidateOrRebuildFast(snapshot, userData, bindingPending, out rebuilt);
+
+    // The plan a fast snapshot was made from, or null.
+    internal static ShaderResourcePlan? FastPlanOf(ResourceSnapshot snapshot) => (snapshot.Origin as FastOrigin)?.Plan;
+
+    // A slot whose descriptor was null holds an image now. A null slot takes whatever permutation differs from its
+    // specialization in that slot alone (ShaderProgramCache.ServesNullSlots), so the same specialization does not mean that the
+    // snapshot's permutation declares what the image needs.
+    private static bool FillsNullSlot(uint[][] before, uint[][] after)
+    {
+        if (ReferenceEquals(before, after))
+        {
+            return false;
+        }
+
+        for (var index = 0; index < before.Length && index < after.Length; index++)
+        {
+            if (!ReferenceEquals(before[index], after[index]) && before[index].Length >= 2 && after[index].Length >= 2 &&
+                NullImageDescriptor(before[index]) && !NullImageDescriptor(after[index]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // other: user data words to rebuild the snapshot for in place of its own (RebuildFast).
+    private static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, uint[]? other, Func<ulong, bool>? bindingPending,
+        out ResourceSnapshot? rebuilt)
     {
         rebuilt = null;
         _lastRebuildRefusal = RebuildRefusal.None;
@@ -737,10 +777,22 @@ public static partial class ResourceMaterializer
             return FastRevalidation.Stale;
         }
 
+        // Record counts are proven for a dispatch's descriptors (ShaderProgramCache.TryCompleteProgramUnshared).
+        if (other is not null && plan.DeviceRecordCounts is not null)
+        {
+            _lastRebuildRefusal = RebuildRefusal.Refused;
+            return FastRevalidation.Stale;
+        }
+
         var inputs = TakeRevalidationInputs(origin.Inputs);
-        inputs.UserData = origin.UserData;
+        inputs.UserData = other ?? origin.UserData;
         inputs.ShaderBase = origin.ShaderBase;
         inputs.ComputeState = origin.ComputeState;
+        if (bindingPending is not null)
+        {
+            DeviceBindingPlan.LearnPending(plan, inputs, bindingPending);
+        }
+
         // As MaterializeFast, and before anything here reads the words (and waits for them).
         if (plan.HeapRecordSources.Count != 0)
         {
@@ -750,23 +802,35 @@ public static partial class ResourceMaterializer
         var output = TakeOutput();
         try
         {
-            var path = TryProve(plan, snapshot, origin, inputs, output);
-            if (path == ProofPath.Proved)
+            MaterializationProgram.ReadProof? proof = null;
+            if (other is not null)
             {
-                return FastRevalidation.Current;
+                if (!EvaluateInto(plan, inputs, output))
+                {
+                    _lastRebuildRefusal = RebuildRefusal.Evaluate;
+                    return FastRevalidation.Stale;
+                }
             }
-
-            if (!EvaluateInto(plan, inputs, output, Records(path), out var proof, origin.Proof))
+            else
             {
-                _lastRebuildRefusal = RebuildRefusal.Evaluate;
-                return FastRevalidation.Stale;
-            }
+                var path = TryProve(plan, snapshot, origin, inputs, output);
+                if (path == ProofPath.Proved)
+                {
+                    return FastRevalidation.Current;
+                }
 
-            var same = SameAsOutput(plan, snapshot, output);
-            NoteRevalidation(origin, proof, path, same, rebuilds: true);
-            if (same)
-            {
-                return FastRevalidation.Current;
+                if (!EvaluateInto(plan, inputs, output, Records(path), out proof, origin.Proof))
+                {
+                    _lastRebuildRefusal = RebuildRefusal.Evaluate;
+                    return FastRevalidation.Stale;
+                }
+
+                var same = SameAsOutput(plan, snapshot, output);
+                NoteRevalidation(origin, proof, path, same, rebuilds: true);
+                if (same)
+                {
+                    return FastRevalidation.Current;
+                }
             }
 
             // As MaterializeFast after its own evaluation.
@@ -791,6 +855,18 @@ public static partial class ResourceMaterializer
             {
                 _lastRebuildRefusal = RebuildRefusal.Specialization;
                 return FastRevalidation.Stale;
+            }
+
+            if (FillsNullSlot(snapshot.Images, next.Images))
+            {
+                _lastRebuildRefusal = RebuildRefusal.NullSlot;
+                return FastRevalidation.Stale;
+            }
+
+            if (other is not null)
+            {
+                rebuilt = next;
+                return FastRevalidation.Rebuilt;
             }
 
             // The rebuilt snapshot's origin has this origin's draw values and readers: the reads just made are its own.
