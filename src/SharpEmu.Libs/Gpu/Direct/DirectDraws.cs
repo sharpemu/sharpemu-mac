@@ -317,7 +317,7 @@ internal static unsafe class DirectDraws
         if (program.UsesDeviceAddresses) return "device_addresses";
         if (program.CallRecordCallees.Count != 0 || layout.CallArgumentCount != 0 || layout.CallTargetCount != 0) return "calls";
         if (layout.UsesBindlessHeap || layout.HeapViewCount != 0) return "heap";
-        if (layout.UsesObjectId || layout.UsesMeshDrawParameters || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
+        if (layout.UsesObjectId || layout.UsesQuadCoverage || layout.UsesMeshDrawParameters || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
         if (layout.MipStatisticsCount != 0) return "mip_statistics";
         if (Array.Exists(program.Buffers, static buffer => buffer.Written)) return "written_buffer";
         foreach (var descriptor in layout.Descriptors)

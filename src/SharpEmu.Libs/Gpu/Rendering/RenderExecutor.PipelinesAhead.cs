@@ -114,7 +114,7 @@ public sealed partial class RenderExecutor
             state.Depth = new DepthAttachmentState(in depth, AheadImage);
         }
 
-        state.PixelActive = HasActivePixelShader(banks, _host.SupportsShaderStencilExport);
+        state.PixelActive = HasActivePixelShader(banks, _host.SupportsShaderStencilExport) || programs.PixelInput.QuadDrop != QuadDrop.None;
         if ((programs.SolidClear is not null && state.ColorCount != 0) ||
             (state.ColorCount == 0 && !state.Depth.HasTarget && !state.PixelActive))
         {

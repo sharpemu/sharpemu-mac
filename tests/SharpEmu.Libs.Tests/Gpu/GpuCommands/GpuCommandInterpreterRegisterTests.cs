@@ -116,6 +116,32 @@ public sealed class GpuCommandInterpreterRegisterTests
         Assert.Equal(1f, runner.Interpreter.TypedRegisters.Context.UserClipPlanes[0]);
     }
 
+    // The two halves of PA_SC_AA_MASK, by a packet and by a table; the coverage counts the rasterizer's samples only.
+    [Fact]
+    public void QuadMask_TakesBothHalvesAndCountsTheSamplesInUse()
+    {
+        var runner = new StreamRunner();
+        ContextRegisters Context() => runner.Interpreter.TypedRegisters.Context;
+        Assert.Equal(uint.MaxValue, Context().QuadCoverage);
+        Assert.Equal(QuadDrop.None, Context().QuadDrop);
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0xFFFE_0001, 0x0003_0002));
+        Assert.Equal(0x0003_0002_FFFE_0001ul, Context().QuadMask);
+        Assert.Equal(0xFF00_00FFu, Context().QuadCoverage);
+        Assert.Equal(QuadDrop.Pixels | QuadDrop.OnlyTests, Context().QuadDrop);
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaConfig, 1));
+        Assert.Equal(0xFF02_0201u, Context().QuadCoverage);
+        Assert.Equal(QuadDrop.Samples | QuadDrop.OnlyTests, Context().QuadDrop);
+
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0), (ContextRegisterOffset.PaScAaMaskX0Y1X1Y1, 0)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 2));
+        Assert.Equal(0u, Context().QuadCoverage);
+        // DB_DEPTH_CONTROL: the depth test with its write.
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.DbDepthControl, 0x6));
+        Assert.Equal(QuadDrop.Pixels, Context().QuadDrop);
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, uint.MaxValue, uint.MaxValue));
+        Assert.Equal(QuadDrop.None, Context().QuadDrop);
+    }
+
     [Fact]
     public void TypedBanks_FollowTheContextStateAndTheReset()
     {

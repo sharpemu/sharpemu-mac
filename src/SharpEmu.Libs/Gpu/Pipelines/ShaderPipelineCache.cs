@@ -1444,15 +1444,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // program cache's materializations.
     // The kept-programs and memo key flags. Besides the executor's inputs they carry the two pixel-program inputs the
     // resolution derives from registers the kept stamps (programs, user data, colour targets and shader interface) and
-    // the memo key do not cover: the provoking vertex (PA_SU_SC_MODE_CNTL, a pipeline-state register) and whether the
+    // the memo key do not cover: the provoking vertex (PA_SU_SC_MODE_CNTL, a pipeline-state register), whether the
     // draw exports the stencil reference (the depth-stencil registers DepthTargetResolver.UsesPixelStencilReference
-    // reads). Both are computed exactly as ResolveGraphicsProgramsCore computes them.
+    // reads) and what the quad mask drops (PA_SC_AA_MASK, also of a draw without a pixel stage). They are computed
+    // exactly as ResolveGraphicsProgramsCore computes them.
     private KeptGraphicsFlags KeptFlags(ContextRegisters context, bool pixelActive, bool depthBound, bool depthAspectBound,
         bool stencilAspectBound, bool triangleList, int startInstanceUserData, int baseVertexUserData, DrawSampleShading sampleShading) =>
         new(pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData, baseVertexUserData, sampleShading,
             ProvokingVertexLast: pixelActive && _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast,
             StencilBound: pixelActive && stencilAspectBound && context.ShaderInterface.DepthShaderControl.StencilRefExportEnable &&
-                DepthTargetResolver.UsesPixelStencilReference(context, _host.ShaderStencilExportSupported));
+                DepthTargetResolver.UsesPixelStencilReference(context, _host.ShaderStencilExportSupported),
+            QuadDrop: context.QuadDrop);
 
     private bool TryKeepGraphicsPrograms(ContextRegisters context, KeptGraphicsPrograms kept, in KeptGraphicsStamps stamps, in KeptGraphicsFlags flags,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, out GraphicsPrograms programs)
@@ -1908,7 +1910,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             pixelInfo = PixelStageInputResolver.Resolve(_context, pixelSource.Registered, shaderInterface, outputModes, outputMappings, inputCount,
                 depthAspectBound, stencilAspectBound, _pixelInputArrays, semantics: InputSemantics(pixelSource.Registered),
                 stencilBound: stencilAspectBound && shaderInterface.DepthShaderControl.StencilRefExportEnable &&
-                    DepthTargetResolver.UsesPixelStencilReference(context, _host.ShaderStencilExportSupported));
+                    DepthTargetResolver.UsesPixelStencilReference(context, _host.ShaderStencilExportSupported),
+                quadDrop: context.QuadDrop);
             // SPI_PS_INPUT_CNTL can map an input to any parameter export, beyond the input count;
             // the vertex program must declare every location the pixel program reads.
             attributeCount = Math.Max(attributeCount, ReadVertexOutputCount(attributes, pixelInfo));
@@ -1925,6 +1928,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 pixelInfo.ReadsVertexOrder = Gen5PixelInputMapping.ReadsVertexOrder(pixelProgram,
                     pixelInfo.InterpolatorSettings.AsSpan(0, (int)pixelInfo.InputCount), pixelInfo.CustomInterpolationMask);
             }
+        }
+        else if (context.QuadDrop is var dropped and not QuadDrop.None)
+        {
+            // The rasterizer still leaves pixels out of a draw without a pixel stage, so it takes one that does only that.
+            pixelSource = ShaderProgramCache.EmptyPixel;
+            pixelInfo = new PixelInputInfo { QuadDrop = dropped & ~QuadDrop.OnlyTests };
         }
 
         // A ShaderStage.Mesh draw replaces the vertex stage outright; the primitive-shader
@@ -4395,10 +4404,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 internal readonly record struct KeptGraphicsStamps(ulong Programs, ulong VertexUserData, ulong PixelUserData, ulong Interface, long Registrations);
 
 // The executor's inputs a kept draw was resolved with.
-// ProvokingVertexLast and StencilBound: see ShaderPipelineCache.KeptFlags.
+// ProvokingVertexLast, StencilBound and QuadDrop: see ShaderPipelineCache.KeptFlags.
 internal readonly record struct KeptGraphicsFlags(bool PixelActive, bool DepthBound, bool DepthAspectBound, bool StencilAspectBound,
     bool TriangleList, int StartInstanceUserData, int BaseVertexUserData = -1, DrawSampleShading SampleShading = default,
-    bool ProvokingVertexLast = false, bool StencilBound = false);
+    bool ProvokingVertexLast = false, bool StencilBound = false, QuadDrop QuadDrop = QuadDrop.None);
 
 // The programs of the last draw a thread resolved, with what they were resolved from (ShaderPipelineCache.TryKeepGraphicsPrograms).
 internal sealed class KeptGraphicsPrograms

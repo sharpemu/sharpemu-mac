@@ -5,13 +5,13 @@ using System.Collections.Generic;
 
 namespace SharpEmu.ShaderCompiler.Resources;
 
-// An integer image store keeps the low bits of each register (upstream stores a write-only SINT image through its UINT
-// view, 99f9fe930), where a Metal write saturates a value its view format cannot hold, so the MSL store narrows each
-// component to the width of the format the host binds. A written image with a store channel map (RuntimeImageSwizzle)
+// A signed integer image a program only writes is stored through its UINT view (upstream 99f9fe930), where Metal's
+// saturating write would take a negative value for a large one, so the MSL store first clamps each component to the
+// signed range of the format the host binds. A written image with a store channel map (RuntimeImageSwizzle)
 // carries that width above its map; every other written integer storage image (the select baked into the module with
 // SHARPEMU_RUNTIME_IMAGE_SWIZZLE=0, an indirect table's candidate) takes a width slot here: 2 bits per image, 16 to a
-// dword (BindingLayout.StorageImageWidthsDword), written by the host from the image's bound T#. A host whose stores keep
-// the low bits by themselves leaves the slots zero, which narrows nothing.
+// dword (BindingLayout.StorageImageWidthsDword), written by the host from the image's bound T#. A slot left zero clamps
+// nothing.
 public static class ImageStoreWidth
 {
     public const int BitsPerSlot = 2;

@@ -404,9 +404,9 @@ public static partial class Gen5VectorObservationAnalysis
     // (a sample or gather without L, LZ, D or CD, and GET_LOD) takes derivatives across the quad.
     // Loads, stores, atomics, resource queries and explicit-LOD or explicit-gradient samples read
     // their own lane only. Unknown sample forms count as reading neighbours.
-    // This rests on how the translator lowers images, not on guest semantics alone: only the pixel stage's
-    // implicit forms read neighbour addresses (calculate_*_lod), other stages sample at level 0, and stores run
-    // under the lane's EXEC condition. A lowering that reads a neighbour's address registers for any other form
+    // This rests on how the translator lowers images, not on guest semantics alone: the implicit
+    // forms read neighbour addresses in the pixel stage (calculate_*_lod) and in compute (LaneQuadGradients), other stages
+    // sample at level 0, and stores run under the lane's EXEC condition. A lowering that reads a neighbour's address registers for any other form
     // must be added here first.
     internal static bool ReadsNeighbourAddresses(string opcode)
     {

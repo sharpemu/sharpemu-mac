@@ -909,6 +909,32 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.True(_host.Calls.Any(call => call.StartsWith("draw_indexed", StringComparison.Ordinal)), state);
     }
 
+    // Metal has no conservative rasterization: the draw runs, and the first one says what it leaves out.
+    [Fact]
+    public void ConservativeRasterization_DrawsAndIsReported()
+    {
+        var banks = Banks();
+        banks.Context.RasterMode.OverRasterize = true;
+
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+        Assert.True(SharpEmu.ShaderCompiler.ShaderCompilerWarnings.WasReported(RenderExecutor.OverRasterizationWarning));
+    }
+
+    [Theory]
+    [InlineData(GuestPrimitiveType.TriangleList, 0, true, true)]
+    [InlineData(GuestPrimitiveType.RectangleList, 0, true, true)]
+    [InlineData(GuestPrimitiveType.TriangleStrip, 0, false, false)]
+    [InlineData(GuestPrimitiveType.TriangleList, 1, true, false)]
+    [InlineData(GuestPrimitiveType.PointList, 0, true, false)]
+    [InlineData(GuestPrimitiveType.LineStrip, 0, true, false)]
+    public void ConservativeRasterization_ConcernsFilledTriangles(GuestPrimitiveType primitive, byte polygonMode, bool requested, bool expected)
+    {
+        var mode = new RasterModeRegisters { OverRasterize = requested, PolygonMode = polygonMode, FrontPolygonType = 1, BackPolygonType = 1 };
+        Assert.Equal(expected, RenderExecutor.OverRasterizesTriangles(in mode, primitive));
+    }
+
     [Theory]
     [MemberData(nameof(FatalRegisterStates))]
     public void UnsupportedRegisterState_IsFatalWithItsValues(string state, Action<RegisterBanks> mutate, string expected)

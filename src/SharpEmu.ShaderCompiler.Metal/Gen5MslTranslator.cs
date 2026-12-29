@@ -868,6 +868,11 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
+                if (!TryPlanPixelOrder(out error))
+                {
+                    return false;
+                }
+
                 {
                     DeclareLayoutBindings();
                     PlanShaderCalls();
@@ -1073,7 +1078,8 @@ public static partial class Gen5MslTranslator
                     FetchedPosition = _stage == Gen5MslStage.Vertex && !DebugVertexPosition && _request.Tessellation is null
                         ? DescribeFetchedPosition()
                         : null,
-                    CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec,
+                    CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec &&
+                        !_request.Bindings.UsesQuadCoverage,
                     ColorOutputMask = _stage == Gen5MslStage.Pixel ? ColorOutputLocations(_pixelOutputBindings) : 0,
                     PersistentThreads = IsPersistentThreadsKernel(),
                     GroupsWaitForEachOther = GroupsWaitForEachOther,
@@ -1348,7 +1354,7 @@ public static partial class Gen5MslTranslator
                     source.AppendLine("    uint sharpemu_stencil [[stencil]];");
                 }
 
-                if (_pixelSampleMaskExport)
+                if (WritesSampleMask)
                 {
                     source.AppendLine("    uint sharpemu_coverage [[sample_mask]];");
                 }
@@ -1371,6 +1377,7 @@ public static partial class Gen5MslTranslator
 
             {
                 EmitResourceParameters(source);
+                EmitPixelOrderParameter(source);
             }
 
             if (_stage == Gen5MslStage.Mesh)
@@ -1742,16 +1749,17 @@ public static partial class Gen5MslTranslator
             if (_stage == Gen5MslStage.Pixel)
             {
                 source.AppendLine("    Gen5PsOut sharpemu_out = {};");
+                EmitQuadCoverage(source);
                 if (_pixelDepthExport)
                 {
                     // Lanes that never export MRTZ under EXEC keep the rasterized depth.
                     source.AppendLine("    sharpemu_out.sharpemu_depth = sharpemu_in.sharpemu_frag_coord.z;");
                 }
 
-                if (_pixelSampleMaskExport)
+                if (WritesSampleMask)
                 {
-                    // Lanes that never export MRTZ keep their whole coverage.
-                    source.AppendLine("    sharpemu_out.sharpemu_coverage = 0xFFFFFFFFu;");
+                    // Lanes that never export MRTZ keep their whole coverage, or what the draw's quad mask leaves of it.
+                    source.AppendLine($"    sharpemu_out.sharpemu_coverage = {(_request.PixelQuadSamples ? QuadSamples : "0xFFFFFFFFu")};");
                 }
 
                 EmitObjectIdOutput(source);
@@ -1766,7 +1774,9 @@ public static partial class Gen5MslTranslator
 
             plan.RewriteInto(source, initialStateText);
             source.AppendLine();
+            EmitPixelOrderBegin(source);
             plan.RewriteInto(source, structuredBuilder ?? body);
+            EmitPixelOrderEnd(source);
             if (_stage == Gen5MslStage.Mesh)
             {
                 source.AppendLine();
@@ -2847,6 +2857,11 @@ public static partial class Gen5MslTranslator
             }
 
             BeginInstruction(instruction);
+            if (TryEmitPixelOrderTest(instruction))
+            {
+                return true;
+            }
+
             if (instruction.Control is ShaderCallEntryControl callEntry)
             {
                 EmitShaderCallEntry(callEntry);

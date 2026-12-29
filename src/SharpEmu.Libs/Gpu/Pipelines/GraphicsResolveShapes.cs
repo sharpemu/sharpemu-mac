@@ -56,6 +56,8 @@ internal enum ResolveShapeNotKept
     PixelEntry,
     // The program's header was not read for vertex tables.
     NoTableMetadata,
+    // The draw has no pixel stage of its own but drops pixels (ShaderProgramCache.EmptyPixel).
+    EmptyPixel,
     Count,
 }
 

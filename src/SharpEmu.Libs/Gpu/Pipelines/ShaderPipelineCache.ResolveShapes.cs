@@ -296,6 +296,7 @@ internal sealed partial class ShaderPipelineCache
         return !programs.Available ? ResolveShapeNotKept.Unavailable
         : programs.MeshInput is not null ? ResolveShapeNotKept.Mesh
         : programs.Tessellation is not null || programs.VertexInput.Tessellation is not null ? ResolveShapeNotKept.Tessellation
+        : !pixelActive && programs.PixelInput.QuadDrop != QuadDrop.None ? ResolveShapeNotKept.EmptyPixel
         : HasCalls(programs.VertexInput.Stage) || HasCalls(programs.PixelInput.Stage) ? ResolveShapeNotKept.Calls
         : _programs.LinkedLookups != linkedLookups ? ResolveShapeNotKept.Linked
         : DeviceDataLoads.Generation != deviceDataGeneration ? ResolveShapeNotKept.DeviceData

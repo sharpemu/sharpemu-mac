@@ -22,7 +22,8 @@ public sealed class ScalarGraphDiskCacheTests
                 new Gen5ShaderInstruction(8, Gen5ShaderEncoding.Vop2, "VCndmaskB32", [0u, 0u],
                     [Gen5Operand.Vector(3), Gen5Operand.Vector(7)], [Gen5Operand.Vector(4)],
                     new Gen5SdwaControl(5, 0, 4, 5, false, false, 0, 0, 0, false, null)),
-                EndProgram(16));
+                BufferStore(16, 0) with { Sources = [Gen5Operand.Vector(0), Gen5Operand.Scalar(0), Operand(16), Gen5Operand.Vector(4)] },
+                EndProgram(24));
             var direct = ScalarGraphDiskCache.Build(program, 0, 4, null, 64, "0");
             var fresh = ScalarGraphDiskCache.Build(program, 0, 4, null, 64, directory);
             var file = Assert.Single(Directory.GetFiles(directory, "*.graph"));
@@ -33,6 +34,7 @@ public sealed class ScalarGraphDiskCacheTests
             {
                 Assert.Single(graph.ConditionalMaskResults);
                 Assert.Equal(3, Assert.Single(graph.UnsignedMedianSources).Value.Length);
+                Assert.Equal(16u, Assert.Single(graph.Accesses)!.BufferOffset!.ConstantU32);
                 using var stream = new MemoryStream();
                 using var writer = new BinaryWriter(stream);
                 graph.WriteSnapshot(writer);
