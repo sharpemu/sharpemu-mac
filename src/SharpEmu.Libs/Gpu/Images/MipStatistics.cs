@@ -32,16 +32,26 @@ public sealed class MipStatistics
 
     private static int s_titleUsesCounters;
 
+    // sceAgcDcbGetLodStats and sceAgcDcbGetLodStatsGetSize.
+    private const string GetLodStatsNid = "vuSXe69VILM";
+    private const string GetLodStatsSizeNid = "rUuVjyR+Rd4";
+
     /// <summary>
-    /// The title has used LOD statistics: it bound a T# with MIP_STATS_ENABLE to a draw, or it
-    /// sent a GET_LOD_STATS packet. Until then nothing reads the counter bank, so a host that
-    /// can may leave the counters out of its pixel pipelines. Once set it stays set.
+    /// The title can read LOD statistics: one of its modules links the functions that ask for them
+    /// (<see cref="LinksTheReport"/>, known before the first draw), or it sent a GET_LOD_STATS packet. Until then nothing
+    /// reads the counter bank, so a host that can may leave the counters out of its pixel pipelines. A T# with
+    /// MIP_STATS_ENABLE says nothing: Ghost of Tsushima ships such textures and never asks, and the counters are not free
+    /// (Metal shades every sample of a multisampled pass whose program has atomics). Once set it stays set.
     /// </summary>
     public static bool TitleUsesCounters => Volatile.Read(ref s_titleUsesCounters) != 0;
 
     /// <summary>Latches <see cref="TitleUsesCounters"/>; true when this call set it.</summary>
     public static bool NoteTitleUsesCounters() =>
         Volatile.Read(ref s_titleUsesCounters) == 0 && Interlocked.Exchange(ref s_titleUsesCounters, 1) == 0;
+
+    /// <summary>A module that imports these functions can ask for a report.</summary>
+    public static bool LinksTheReport(IEnumerable<string> importedNids) =>
+        importedNids.Any(static nid => nid is GetLodStatsNid or GetLodStatsSizeNid);
 
     private readonly uint[] _bindingsBySlot = new uint[SlotCount];
 
@@ -55,11 +65,10 @@ public sealed class MipStatistics
 
     /// <summary>
     /// A draw bound a texture with statistics on under this counter slot (the T#'s word 6, or the snapshot's statistics
-    /// word). Every such binding goes through here, so every one also marks the title as a user of the counters.
+    /// word). Every such binding goes through here.
     /// </summary>
     public void NoteSampled(uint slot)
     {
-        NoteTitleUsesCounters();
         LodStatsTelemetry.NoteSampledBinding();
         ref var bindings = ref _bindingsBySlot[slot & ResourceSnapshot.MipStatisticsSlotWordMask];
         if (Volatile.Read(ref bindings) < SaturatedBindings)

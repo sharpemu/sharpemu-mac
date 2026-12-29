@@ -341,8 +341,8 @@ public sealed class DrawRecipeSceneTests(ITestOutputHelper output) : SceneTestBa
         return world;
     }
 
-    // A draw counts the bindings of its textures that keep statistics (T# MIP_STATS_ENABLE) and marks the title as a user of
-    // the counters, whichever way it is recorded: in full, as a replay of the draw before it, from a recipe, or as a repeat
+    // A draw counts the bindings of its textures that keep statistics (T# MIP_STATS_ENABLE), which alone does not mark the
+    // title as a reader of the counters, whichever way it is recorded: in full, as a replay of the draw before it, from a recipe, or as a repeat
     // with another index range.
     [Theory]
     [InlineData(DrawRecipes.RecipeMode.Off)]
@@ -367,7 +367,7 @@ public sealed class DrawRecipeSceneTests(ITestOutputHelper output) : SceneTestBa
             _ = DrawRecipes.TakeReport();
             world.Render();
             Assert.Equal(2u * Rounds, TakeBindings());
-            Assert.True(MipStatistics.TitleUsesCounters);
+            Assert.False(MipStatistics.TitleUsesCounters);
             var plays = TakeCounters($"{mode}")["plays"];
             Assert.True(mode == DrawRecipes.RecipeMode.Off ? plays == 0 : plays >= Rounds, $"{plays} plays");
 

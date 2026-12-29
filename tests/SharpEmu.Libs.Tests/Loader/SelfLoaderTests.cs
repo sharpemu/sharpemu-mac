@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Reflection;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
+using SharpEmu.Libs.Gpu.Images;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Loader;
@@ -301,6 +303,21 @@ public sealed class SelfLoaderTests
         Span<byte> gotEntry = stackalloc byte[sizeof(ulong)];
         Assert.True(memory.TryRead(image.EntryPoint + GotAt, gotEntry));
         Assert.Equal(stubAddress, BinaryPrimitives.ReadUInt64LittleEndian(gotEntry));
+    }
+
+    // sceAgcDcbGetLodStats and sceAgcDcbGetLodStatsGetSize: the LOD counters are wanted from the first draw on.
+    [Theory]
+    [InlineData("vuSXe69VILM")]
+    [InlineData("rUuVjyR+Rd4")]
+    public void Load_NotesAModuleThatLinksTheLodStatistics(string nid)
+    {
+        var latch = typeof(MipStatistics).GetField("s_titleUsesCounters", BindingFlags.Static | BindingFlags.NonPublic)!;
+        latch.SetValue(null, 0);
+        var name = nid + "#A#B";
+
+        _ = new SelfLoader().Load(CreateElfWithDynamicTable(ValidDynamicEntries(name), name), new VirtualMemory());
+
+        Assert.True(MipStatistics.TitleUsesCounters);
     }
 
     [Fact]
