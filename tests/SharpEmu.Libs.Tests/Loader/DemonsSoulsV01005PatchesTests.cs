@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
+using SharpEmu.Core.Patches;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Loader;
@@ -138,6 +139,44 @@ public sealed class DemonsSoulsV01005PatchesTests
         {
             Assert.Equal(Encode(site, site.OldWidth, site.OldHeight), image.Read(site.Offset, Width(site.Slot)));
         }
+    }
+
+    // An upscaling entry is written first: its scene size stays, and the output still shrinks from 4K to what
+    // the upscaler makes. Without this the whole build was refused and the title upscaled 1280x720 to 4K.
+    [Fact]
+    public void AnUpscalingEntryKeepsItsSceneSizeAndTheOutputStillShrinks()
+    {
+        using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
+        image.WriteOriginal(Build);
+        GamePatchWrite[] upscaling = [new(0x2413224, Le64(1280, 720)), new(0x25A2690, Le32(1280)), new(0x25A26A4, Le32(720))];
+        foreach (var write in upscaling)
+        {
+            image.Write(write.Offset, write.Bytes);
+        }
+
+        WithStrategy(null, () =>
+        {
+            Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080));
+            Environment.SetEnvironmentVariable(TitleDisplayPatches.SceneEnvironmentVariable, "540p");
+            Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080, upscaling));
+        });
+        ulong[] kept = [0x2413224, 0x2413228, 0x25A2690, 0x25A26A4];
+        foreach (var site in Build.Sites)
+        {
+            Assert.Equal(kept.Contains(site.Offset) ? Encode(site, 1280, 720) : Encode(site, 1920, 1080), image.Read(site.Offset, Width(site.Slot)));
+        }
+    }
+
+    [Fact]
+    public void AnUpscalingEntryThatWroteAnOutputSizeRefusesTheBuild()
+    {
+        using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
+        image.WriteOriginal(Build);
+        GamePatchWrite[] upscaling = [new(0x258CF18, Le64(2560, 1440))];
+        image.Write(0x258CF18, upscaling[0].Bytes);
+
+        WithStrategy(null, () => Assert.False(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080, upscaling)));
+        Assert.Equal(Le32(2560), image.Read(0x2413224, 4));
     }
 
     [Fact]

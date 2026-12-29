@@ -332,11 +332,13 @@ public sealed class SelfLoader : ISelfLoader
             out var importedModuleNames);
         var executable = imageName ?? (clearVirtualMemory ? "eboot.bin" : string.Empty);
         var appliedPatchIds = new List<string>();
+        GamePatch? appliedUpscaling = null;
         foreach (var patch in _activePatches.Where(patch => string.Equals(patch.Executable, executable, StringComparison.OrdinalIgnoreCase)))
         {
             if (patch.TryApply(virtualMemory, programHeaders, imageBase, out var patchError))
             {
                 appliedPatchIds.Add(patch.Id);
+                appliedUpscaling = patch.UpscaledSize is null ? appliedUpscaling : patch;
                 Console.Error.WriteLine($"[PATCH] Applied '{patch.Name}' to {executable} ({patch.Writes.Count} lines, {patch.AppVersion}).");
             }
             else
@@ -385,7 +387,7 @@ public sealed class SelfLoader : ISelfLoader
         if (clearVirtualMemory)
         {
             GuestBytePatcher.ApplyFromEnvironment(virtualMemory, programHeaders, imageBase);
-            var titlePatched = ApplyTitleDisplayPatch(virtualMemory, programHeaders, imageBase, applicationInfo.TitleId);
+            var titlePatched = ApplyTitleDisplayPatch(virtualMemory, programHeaders, imageBase, applicationInfo.TitleId, appliedUpscaling);
             EngineResolution.ApplyMainExecutable(virtualMemory, programHeaders, imageBase, sceneCapTaken: titlePatched);
             ApplyDemonsSoulsConvars(applicationInfo.TitleId);
         }
@@ -700,17 +702,19 @@ public sealed class SelfLoader : ISelfLoader
     }
 
     /// <summary>Rewrites a title's compiled display sizes to the display the host advertises
-    /// through sceVideoOut; see <see cref="TitleDisplayPatches"/>.</summary>
+    /// through sceVideoOut, or to what the upscaler outputs once an upscaling entry sized the
+    /// scene; see <see cref="TitleDisplayPatches"/>.</summary>
     private static bool ApplyTitleDisplayPatch(
         IVirtualMemory virtualMemory,
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase,
-        string? titleId)
+        string? titleId,
+        GamePatch? upscaling)
     {
-        var (width, height) = SharpEmu.Libs.VideoOut.HostVideoHost.CurrentOptions.GuestDisplaySize;
+        var (width, height) = upscaling?.UpscaledSize ?? SharpEmu.Libs.VideoOut.HostVideoHost.CurrentOptions.GuestDisplaySize;
         try
         {
-            return TitleDisplayPatches.Apply(virtualMemory, programHeaders, imageBase, titleId, width, height);
+            return TitleDisplayPatches.Apply(virtualMemory, programHeaders, imageBase, titleId, width, height, upscaling?.Writes);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {

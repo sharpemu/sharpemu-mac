@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using SharpEmu.Core.Memory;
+using SharpEmu.Core.Patches;
 
 namespace SharpEmu.Core.Loader;
 
@@ -439,7 +440,18 @@ internal static class TitleDisplayPatches
         string Name,
         IReadOnlyList<Site> Sites,
         IReadOnlyList<CodeSite>? ImageScaleSites,
-        DisplayModeProfile? Modes);
+        DisplayModeProfile? Modes)
+    {
+        /// <summary>This build without the scene sizes an upscaling entry already wrote: they are
+        /// the upscaler's input. A size of the output it wrote stays a site, and refuses the build.</summary>
+        internal Build WithoutSceneSizesIn(IReadOnlyList<GamePatchWrite> writes)
+        {
+            bool Written(Site site) => site.Role == Role.Internal && writes.Any(write =>
+                write.Pattern is null && write.Offset <= site.Offset &&
+                site.Offset + (site.Slot == Slot.WidthHeight ? 8UL : 4UL) <= write.Offset + (ulong)write.Bytes.Length);
+            return this with { Sites = [.. Sites.Where(site => !Written(site))] };
+        }
+    }
 
     internal static readonly Build DemonsSoulsV01004 =
         new("v01.004.000", DemonsSouls, DemonsSoulsImageScaleSites, DemonsSoulsModes);
@@ -487,17 +499,20 @@ internal static class TitleDisplayPatches
     internal static IReadOnlyList<Site>? SitesFor(string? titleId) => BuildsFor(titleId)?[0].Sites;
 
     /// <summary>Rewrites the title's compiled display sizes to <paramref name="width"/> x
-    /// <paramref name="height"/>. Returns true when the sites were rewritten.</summary>
+    /// <paramref name="height"/>. Returns true when the sites were rewritten.
+    /// <paramref name="upscaling"/> is what an upscaling entry wrote before this: the scene sizes
+    /// among it are kept, and the size is then what the upscaler outputs.</summary>
     public static bool Apply(
         IVirtualMemory memory,
         IReadOnlyList<ProgramHeader> programHeaders,
         ulong imageBase,
         string? titleId,
         uint width,
-        uint height) =>
-        Apply(memory, programHeaders, imageBase, titleId, width, height, BuildsFor(titleId));
+        uint height,
+        IReadOnlyList<GamePatchWrite>? upscaling = null) =>
+        Apply(memory, programHeaders, imageBase, titleId, width, height, BuildsFor(titleId), upscaling);
 
-    /// <summary><see cref="Apply(IVirtualMemory, IReadOnlyList{ProgramHeader}, ulong, string?, uint, uint)"/>
+    /// <summary><see cref="Apply(IVirtualMemory, IReadOnlyList{ProgramHeader}, ulong, string?, uint, uint, IReadOnlyList{GamePatchWrite})"/>
     /// over the given builds (tests pass builds that are not applied yet).</summary>
     internal static bool Apply(
         IVirtualMemory memory,
@@ -506,7 +521,8 @@ internal static class TitleDisplayPatches
         string? titleId,
         uint width,
         uint height,
-        IReadOnlyList<Build>? builds)
+        IReadOnlyList<Build>? builds,
+        IReadOnlyList<GamePatchWrite>? upscaling = null)
     {
         ArgumentNullException.ThrowIfNull(memory);
         ArgumentNullException.ThrowIfNull(programHeaders);
@@ -516,8 +532,13 @@ internal static class TitleDisplayPatches
             return false;
         }
 
-        var sceneLimit = SelectedSceneLimit;
-        if (sceneLimit is null && Environment.GetEnvironmentVariable(SceneEnvironmentVariable) is { Length: > 0 } sceneText)
+        // The entry's scene size is the one its jitter and the upscaler were planned for.
+        var sceneLimit = upscaling is null ? SelectedSceneLimit : null;
+        if (upscaling is not null && SelectedSceneLimit is not null)
+        {
+            Console.Error.WriteLine($"[LOADER][WARN] {SceneEnvironmentVariable} has no effect: the upscaling entry sets the scene size.");
+        }
+        else if (sceneLimit is null && Environment.GetEnvironmentVariable(SceneEnvironmentVariable) is { Length: > 0 } sceneText)
         {
             Console.Error.WriteLine(
                 $"[LOADER][WARN] {SceneEnvironmentVariable}={sceneText} ignored: expected 900p, 720p or WIDTHxHEIGHT " +
@@ -527,6 +548,11 @@ internal static class TitleDisplayPatches
         if (builds is null)
         {
             return false;
+        }
+
+        if (upscaling is not null)
+        {
+            builds = [.. builds.Select(candidate => candidate.WithoutSceneSizesIn(upscaling))];
         }
 
         // Each build's sites are verified as a whole before the patcher (which verifies again)
