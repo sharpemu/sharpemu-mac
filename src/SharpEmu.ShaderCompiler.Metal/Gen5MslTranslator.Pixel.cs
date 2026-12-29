@@ -13,14 +13,18 @@ public static partial class Gen5MslTranslator
     /// and bit 12 is the shared RuntimeImageSwizzle.HalfFloatStoreBit, so the code takes bits 13-14.</summary>
     public const int StoreWidthCodeShift = 13;
 
+    // The gfx10 number format SINT.
+    private const uint SignedIntegerFormat = 5;
+
     /// <summary>
     /// The width code of an image store's components for a T# format, which the host puts in the image's store channel map
-    /// (WriteStoreWidths): 1 for 8-bit, 2 for 16-bit, 3 for 10_10_10_2 (X, Y, Z 10, W 2)
-    /// components; 0 for any other format, whose components the store passes whole.
+    /// (WriteStoreWidths): 1 for signed integers of 8 bits, 2 of 16 bits, 3 of 10_10_10_2 (X, Y, Z 10, W 2); 0 for any
+    /// other format, whose components the store passes whole.
     /// </summary>
     public static uint StoreComponentWidthCode(uint imageFormat)
     {
-        if (!Gfx10UnifiedFormat.TryDecode(GuestImageFormat.Remap(imageFormat), out var dataFormat, out _))
+        if (!Gfx10UnifiedFormat.TryDecode(GuestImageFormat.Remap(imageFormat), out var dataFormat, out var numberFormat) ||
+            numberFormat != SignedIntegerFormat)
         {
             return 0;
         }
@@ -285,7 +289,7 @@ public static partial class Gen5MslTranslator
                 }
                 else
                 {
-                    // An integer store with the select in the module narrows each channel to the width its image's
+                    // An integer store with the select in the module clamps each channel to the range its image's
                     // slot gives (Gen5MslTranslator.StoreWidths.cs), as the run-time select's store does.
                     string? width = null;
                     if (kind is "uint" or "int" && (width = StoreWidthCode(resourceIndex, out error)) is null)
@@ -301,7 +305,7 @@ public static partial class Gen5MslTranslator
                             component);
                         components[component] = sourceIndex < 0 ? kind == "float" ? "0.0f" : "0"
                             : width is null ? ImageTexelComponent(kind, ImageStoreComponent(image, kind, (uint)sourceIndex))
-                            : NarrowStoreComponent(kind, ImageStoreComponent(image, kind, (uint)sourceIndex), width, (uint)component);
+                            : ClampStoreComponent(kind, ImageStoreComponent(image, kind, (uint)sourceIndex), image.D16, width, (uint)component);
                     }
                 }
 
@@ -933,9 +937,8 @@ public static partial class Gen5MslTranslator
             var words = Temp("uint4", $"uint4({string.Join(", ", logical)})");
             var map = Temp("uint",
                 $"{ShaderDataDword(_request.Bindings.StorageImageSwizzlesDword + (uint)slot / 2)} >> {(uint)slot % 2 * 16}u");
-            // An integer store keeps the low bits of each register, where a Metal write saturates: each component is
-            // narrowed to the width its T# format gives (the map's bits 13-14, StoreComponentWidthCode) first, a signed
-            // one sign-extended from it.
+            // A signed image stored through its unsigned view: each component is clamped to the signed range of the width
+            // its T# format gives (the map's bits 13-14, StoreComponentWidthCode).
             var width = kind == "float" ? null : Temp("uint", $"(({map}) >> {StoreWidthCodeShift}u) & 3u");
             // A float store to a 16-bit float format (RuntimeImageSwizzle.HalfFloatStoreBit, bit 12) keeps the
             // console's range: a finite value beyond +-65504 stores +-65504, not the infinity Metal's conversion
@@ -954,7 +957,7 @@ public static partial class Gen5MslTranslator
                     raw = $"(({halfFloat} && {magnitude} > 0x477FE000u && {magnitude} < 0x7F800000u) ? (({bits} & 0x80000000u) | 0x477FE000u) : {bits})";
                 }
 
-                components[channel] = width is null ? ImageTexelComponent(kind, raw) : NarrowStoreComponent(kind, raw, width, channel);
+                components[channel] = width is null ? ImageTexelComponent(kind, raw) : ClampStoreComponent(kind, raw, image.D16, width, channel);
             }
         }
 
