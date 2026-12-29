@@ -96,6 +96,8 @@ internal static unsafe partial class SandboxProbe
             return 1;
         }
 
+        OpenWindow();
+
         SeatbeltSandbox.ConfineGuest();
 
         Expect("sandboxed", true, () => SeatbeltNative.IsCurrentProcessSandboxed() ? null : "sandbox_check says unconfined");
@@ -267,6 +269,30 @@ internal static unsafe partial class SandboxProbe
     }
 
     // LaunchServices would start the program outside this process, where the refused exec does not reach.
+    // A game's window is up when the profile goes on, and AppKit has connected to LaunchServices, RunningBoard and the
+    // pasteboard by then. Without a window the probe would find closed what a game could still use.
+    private static void OpenWindow()
+    {
+        const nint Accessory = 1, Titled = 1, Buffered = 2, AnyEvent = -1;
+        NativeLibrary.Load("/System/Library/Frameworks/AppKit.framework/AppKit");
+        var application = Send(Class("NSApplication"), Sel("sharedApplication"));
+        Send(application, Sel("setActivationPolicy:"), Accessory);
+        Send(application, Sel("finishLaunching"));
+        var window = SendRect(Send(Class("NSWindow"), Sel("alloc")), Sel("initWithContentRect:styleMask:backing:defer:"),
+            0, 0, 64, 48, Titled, Buffered, 0);
+        Send(window, Sel("orderBack:"), 0);
+        for (var turn = 0; turn < 20; turn++)
+        {
+            var until = SendDouble(Class("NSDate"), Sel("dateWithTimeIntervalSinceNow:"), 0.02);
+            var received = SendEvent(application, Sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+                AnyEvent, until, NsString("kCFRunLoopDefaultMode"), 1);
+            if (received != 0)
+            {
+                Send(application, Sel("sendEvent:"), received);
+            }
+        }
+    }
+
     private static string? OpenCalculator()
     {
         var url = Send(Class("NSURL"), Sel("fileURLWithPath:"), NsString("/System/Applications/Calculator.app"));

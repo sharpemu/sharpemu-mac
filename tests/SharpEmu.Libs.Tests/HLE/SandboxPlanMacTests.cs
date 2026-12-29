@@ -323,7 +323,7 @@ public sealed class SandboxPlanMacTests : IDisposable
             text.Split('\n').Where(line => line.StartsWith("(allow file-issue-extension", StringComparison.Ordinal))
                 .Select(line => line.Split('"')[1]).Order(StringComparer.Ordinal));
         // system-graphics grants LaunchServices' database, with which a process can open any program: taken back after it.
-        Assert.True(text.IndexOf("(deny mach-lookup (global-name-prefix \"com.apple.lsd.\"))", StringComparison.Ordinal) >
+        Assert.True(text.IndexOf("(deny mach-lookup (global-name-prefix \"com.apple.lsd.\") (global-name \"com.apple.runningboard\"))", StringComparison.Ordinal) >
             text.IndexOf("(system-graphics)", StringComparison.Ordinal), text);
         foreach (var refused in new[] { "network", "process-exec", "process-fork", "(allow lsopen", "appleevent", "pasteboard", "launchservicesd" })
         {

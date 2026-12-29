@@ -132,6 +132,14 @@ public sealed class SeatbeltSandboxProbeTests : IDisposable
             Assert.True(results.TryGetValue(denied, out var value) && value == "denied", $"{denied}: {value}\n{output}\n{errors}");
         }
 
+        // The probe's window makes these connections before the profile goes on. Were they not found, open.program would be
+        // refused only because nothing had been open.
+        var closed = Assert.Single(errors.Split('\n'), line => line.Contains("connections closed: ", StringComparison.Ordinal));
+        foreach (var service in new[] { "com.apple.lsd.", "com.apple.coreservices.launchservicesd", "com.apple.runningboard", "com.apple.pasteboard.1" })
+        {
+            Assert.Contains(service, closed, StringComparison.Ordinal);
+        }
+
         AssertAudioOrHostRefusesItUnconfined(results.GetValueOrDefault("audio.coreaudio", "missing"), output, errors, arguments);
         Assert.Equal(archiveRefusedUnconfined ? "1 unexpected" : "ok", results["result"]);
         Assert.Equal(archiveRefusedUnconfined ? 1 : 0, exitCode);

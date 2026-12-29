@@ -28,4 +28,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
     <PackageReference Include="Concentus" />
   </ItemGroup>
 
+  <Import Project="Native\native.targets" />
+
 </Project>

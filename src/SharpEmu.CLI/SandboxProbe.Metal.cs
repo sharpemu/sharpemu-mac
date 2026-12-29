@@ -215,5 +215,15 @@ internal static unsafe partial class SandboxProbe
     private static extern nint Send(nint receiver, nint selector, nint argument0, nint argument1, ref nint error);
 
     [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern nint SendDouble(nint receiver, nint selector, double argument);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern nint SendRect(
+        nint receiver, nint selector, double x, double y, double width, double height, nint style, nint backing, byte defer);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
+    private static extern nint SendEvent(nint receiver, nint selector, nint mask, nint until, nint mode, byte dequeue);
+
+    [DllImport("/usr/lib/libobjc.A.dylib", EntryPoint = "objc_msgSend")]
     private static extern byte SendBool(nint receiver, nint selector, nint argument, ref nint error);
 }

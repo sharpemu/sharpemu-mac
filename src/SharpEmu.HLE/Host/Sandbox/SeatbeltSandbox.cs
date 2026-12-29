@@ -87,11 +87,13 @@ public static class SeatbeltSandbox
 
         BeforeGuestConfine?.Invoke();
         var profile = SeatbeltProfile.Build(plan, _startupTempDirectory);
-        SeatbeltNative.Apply(profile.Source, profile.Parameters);
+        // The window is up already and AppKit holds connections the profile refuses.
+        var closed = SeatbeltNative.ApplyAndCloseDeniedServices(profile.Source, profile.Parameters);
         Volatile.Write(ref _guestConfined, 1);
         Console.Error.WriteLine(
             $"[SANDBOX][INFO] guest process sandboxed={SeatbeltNative.IsCurrentProcessSandboxed()}; " +
-            $"{plan.Folders.Count} planned paths; network and process start refused");
+            $"{plan.Folders.Count} planned paths; network and process start refused; connections closed: " +
+            (closed.Length == 0 ? "none" : string.Join(' ', closed)));
         RunSelfTestIfRequested();
     }
 

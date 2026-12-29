@@ -28,7 +28,7 @@ Up to v0.0.10 the GPU work ran in a second process with a profile of its own, an
 Metal nor the window server. SharpEmu is one process now, so the game's code runs beside both. The files it reaches
 are the same as before. The old GPU profile could open other programs: `(system-graphics)` grants the LaunchServices
 database (`com.apple.lsd.mapdb`), and with it `LSOpenCFURLRef` starts any program, whatever the profile says about
-`process-exec`. The profile takes that service back.
+`process-exec`. The profile takes that service back, and RunningBoard, which does the starting.
 
 ## When the profile goes on
 
@@ -41,6 +41,11 @@ itself only after the setup it needs from outside:
    interrupted undos) and makes the Metal backend (`BeforeGuestConfine`).
 3. It applies the profile right before the first guest instruction (`SharpEmuRuntime.Run`) and logs
    `[SANDBOX][INFO] guest process sandboxed=True`.
+4. It closes the connections to system services that were made before and that the profile refuses, and names them in
+   the same line. Seatbelt is asked when a service is looked up, not when a message goes over an open connection, and
+   AppKit is connected to LaunchServices, RunningBoard and the pasteboard once the window is up. `held-services.c` finds
+   the process's XPC connections and asks the profile about each one (`sandbox_check`). When it cannot tell that it found
+   them all, the launch fails.
 
 The profile denies by default and imports the system baseline (`system.sb`). Paths are passed as profile
 parameters, never spliced into the profile text. A profile that cannot be applied stops the launch with the
@@ -66,7 +71,8 @@ writes no grants or profiles to disk, so nothing else is left behind.
 ## Proof without a game
 
 `SharpEmu --sandbox-probe <eboot>` applies the real profile to itself and prints what worked and what was refused.
-`SeatbeltSandboxProbeTests` (in `SharpEmu.Libs.Tests`) runs it. It checks:
+`SeatbeltSandboxProbeTests` (in `SharpEmu.Libs.Tests`) runs it. It opens a window first, as a
+game has one by then. It checks:
 
 - Reads of the game, the emulator and the runtime, a lazy assembly load and a native library load.
 - Writes to the title's save, game-log, temp and log folders.

@@ -36,10 +36,11 @@ public sealed record SeatbeltProfile(string Source, IReadOnlyList<KeyValuePair<s
     // The GPU, the window and the pads. The game shares the process with them, so the list is kept to what they use:
     // no pasteboard, no Apple events to other programs, and no LaunchServices, which starts programs outside this process
     // for anyone who can read its database. system-graphics grants that database (com.apple.lsd.mapdb, to choose an
-    // external GPU), so the rule after it takes it back.
+    // external GPU) and the baseline grants RunningBoard, which does the starting, so the rule after it takes both back.
+    // AppKit is connected to some of these before the profile goes on: SeatbeltNative.ApplyAndCloseDeniedServices.
     private const string HostRules = """
         (system-graphics)
-        (deny mach-lookup (global-name-prefix "com.apple.lsd."))
+        (deny mach-lookup (global-name-prefix "com.apple.lsd.") (global-name "com.apple.runningboard"))
         ;; Metal: the compiler service, the GPU's user clients.
         (allow mach-lookup
                (global-name "com.apple.MTLCompilerService")
