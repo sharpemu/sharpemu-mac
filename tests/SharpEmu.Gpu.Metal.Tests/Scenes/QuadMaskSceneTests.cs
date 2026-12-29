@@ -170,6 +170,24 @@ public sealed class QuadMaskSceneTests(ITestOutputHelper output) : SceneTestBase
         }), rig.ReadImage<uint>(d.Color, Size, Size));
     }
 
+    // PA_SC_AA_CONFIG declares two samples over a target that holds one (EQAA). Every pixel keeps one of the two, so all are drawn.
+    [Theory]
+    [InlineData(0x0001_0001_0001_0001ul)]
+    [InlineData(0x0002_0002_0002_0002ul)]
+    [InlineData(0x0001_0002_0002_0001ul)]
+    public void APixelIsDrawnWhileItKeepsAnyDeclaredSample(ulong mask)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const uint size = 16;
+        var color = rig.ColorTarget(size, size);
+        var state = Masked(new SceneState(size, size).ColorTarget(0, color, size, size), mask);
+        state.Context[Cx.PaScAaConfig] = 1u | (1u << 4);
+        rig.Submit(rig.DrawMesh(new ScenePm4(), state, SceneDraws.Quad(0.5f, 1, 1, 1)));
+        Assert.All(rig.ReadImage<uint>(color, size, size), static pixel => Assert.NotEqual(0u, pixel));
+        Assert.Empty(rig.Fatals);
+    }
+
     // Four samples a pixel: the mask keeps one, two, three and four of them.
     [Fact]
     public void AMaskLeavesSingleSamplesOfAPixelOut()

@@ -122,24 +122,31 @@ public sealed class GpuCommandInterpreterRegisterTests
     {
         var runner = new StreamRunner();
         ContextRegisters Context() => runner.Interpreter.TypedRegisters.Context;
-        Assert.Equal(uint.MaxValue, Context().QuadCoverage);
-        Assert.Equal(QuadDrop.None, Context().QuadDrop);
+        Assert.Equal(uint.MaxValue, Context().QuadCoverageOf(1));
+        Assert.Equal(QuadDrop.None, Context().QuadDropOf(1));
         runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0xFFFE_0001, 0x0003_0002));
         Assert.Equal(0x0003_0002_FFFE_0001ul, Context().QuadMask);
-        Assert.Equal(0xFF00_00FFu, Context().QuadCoverage);
-        Assert.Equal(QuadDrop.Pixels | QuadDrop.OnlyTests, Context().QuadDrop);
+        Assert.Equal(0xFF00_00FFu, Context().QuadCoverageOf(1));
+        Assert.Equal(QuadDrop.Pixels | QuadDrop.OnlyTests, Context().QuadDropOf(1));
         runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaConfig, 1));
-        Assert.Equal(0xFF02_0201u, Context().QuadCoverage);
-        Assert.Equal(QuadDrop.Samples | QuadDrop.OnlyTests, Context().QuadDrop);
+        Assert.Equal(0xFF02_0201u, Context().QuadCoverageOf(2));
+        Assert.Equal(QuadDrop.Samples | QuadDrop.OnlyTests, Context().QuadDropOf(2));
+        // Two samples declared over an attachment that holds one: a pixel that keeps either is drawn.
+        Assert.Equal(uint.MaxValue, Context().QuadCoverageOf(1));
+        Assert.Equal(QuadDrop.None, Context().QuadDropOf(1));
+        // Four declared over two: samples 0 and 2 share the first, 1 and 3 the second.
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaConfig, 2));
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0x0008_0004, 0x0000_000C));
+        Assert.Equal(0x00FF_0201u, Context().QuadCoverageOf(2));
 
         runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0), (ContextRegisterOffset.PaScAaMaskX0Y1X1Y1, 0)));
         runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 2));
-        Assert.Equal(0u, Context().QuadCoverage);
+        Assert.Equal(0u, Context().QuadCoverageOf(1));
         // DB_DEPTH_CONTROL: the depth test with its write.
         runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.DbDepthControl, 0x6));
-        Assert.Equal(QuadDrop.Pixels, Context().QuadDrop);
+        Assert.Equal(QuadDrop.Pixels, Context().QuadDropOf(1));
         runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, uint.MaxValue, uint.MaxValue));
-        Assert.Equal(QuadDrop.None, Context().QuadDrop);
+        Assert.Equal(QuadDrop.None, Context().QuadDropOf(1));
     }
 
     [Fact]

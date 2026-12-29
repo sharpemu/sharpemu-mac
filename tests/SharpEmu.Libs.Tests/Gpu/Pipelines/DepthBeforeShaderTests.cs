@@ -120,7 +120,8 @@ public sealed class DepthBeforeShaderTests : IDisposable
         var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
         GraphicsPrograms Resolve()
         {
-            var programs = cache.GetGraphicsPrograms(banks, mappings, pixelActive, depthBound: true);
+            var programs = cache.GetGraphicsPrograms(banks, mappings, pixelActive, depthBound: true, depthAspectBound: true, stencilAspectBound: false,
+                triangleList: false, startInstanceUserData: -1, baseVertexUserData: -1, new DrawSampleShading(false, 0, banks.Context.QuadDropOf(1)));
             Assert.True(programs.Available);
             return programs;
         }

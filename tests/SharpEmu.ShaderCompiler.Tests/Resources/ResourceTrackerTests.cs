@@ -305,12 +305,14 @@ public sealed class ResourceTrackerTests
         Assert.Equal(storedWord, Extract(program).Memory.Find(48)!.DeviceDescriptor);
     }
 
-    [Fact]
-    public void AStoreAtAnOffsetFromUserDataLeavesAnImageDescriptorBehindIt()
+    [Theory]
+    [InlineData(64)]
+    [InlineData(0)]
+    public void AStoreAtAnOffsetFromUserDataLeavesAnImageDescriptorBehindIt(int descriptorAt)
     {
         var plan = Extract(Program(
             BufferStore(0, 0) with { Sources = [Gen5Operand.Vector(0), Gen5Operand.Scalar(0), Gen5Operand.Scalar(4), Gen5Operand.Vector(4)] },
-            ScalarBufferLoad(8, 0, 8, 8, 64), Image(16, "ImageLoad", 8), EndProgram(24)));
+            ScalarBufferLoad(8, 0, 8, 8, descriptorAt), Image(16, "ImageLoad", 8), EndProgram(24)));
 
         Assert.DoesNotContain(plan.DescriptorSources[(int)Assert.Single(plan.Info.Images).Source].Dwords, word => word.IsConstant);
     }

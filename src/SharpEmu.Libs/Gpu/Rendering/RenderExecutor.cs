@@ -819,7 +819,7 @@ public sealed partial class RenderExecutor
         var record = _pool.RentDraw();
         record.CopyFrom(template);
         record.ObjectId = banks.UserConfig.ObjectId;
-        record.QuadCoverage = banks.Context.QuadCoverage;
+        record.QuadCoverage = banks.Context.QuadCoverageOf(HostSamplesOf(ref template.State));
         record.Debug = new DebugInformation(RecordedOperation.DrawIndex, submitId, drawn.IndexCount, 0, 1, drawn.InstanceCount, drawn.IndexAddress);
         record.SubmitId = submitId;
         record.Draw = new DrawCall("DrawIndexed", RecordedOperation.DrawIndex, indexCount, drawn.InstanceCount, drawn.FirstInstance);
@@ -1239,7 +1239,7 @@ public sealed partial class RenderExecutor
         record.PrimitiveRestart = primitiveRestart;
         record.PrimitiveType = (GuestPrimitiveType)banks.UserConfig.PrimitiveType;
         record.ObjectId = banks.UserConfig.ObjectId;
-        record.QuadCoverage = banks.Context.QuadCoverage;
+        record.QuadCoverage = context.QuadCoverageOf(HostSamplesOf(ref state));
         record.Emission = emission;
         record.Index = indexSource;
         record.Context = context;
@@ -1855,13 +1855,19 @@ public sealed partial class RenderExecutor
         SampleShadingOf(banks, state.ColorCount != 0 ? state.Colors[0].Resolution.Samples : 0,
             state.Depth.HasTarget ? state.Depth.Target.Target.Samples : 0);
 
+    // The samples the host rasterizes for the draw: those of its attachments.
+    private static uint HostSamplesOf(ref DrawState state) =>
+        HostSamplesOf(state.ColorCount != 0 ? state.Colors[0].Resolution.Samples : 0, state.Depth.HasTarget ? state.Depth.Target.Target.Samples : 0);
+
+    private static uint HostSamplesOf(uint colorSamples, uint depthSamples) => Math.Max(1u, Math.Max(colorSamples, depthSamples));
+
     // The same from the first bound color's sample count and the depth target's (0 for none), which ProgramInputsOf
     // derives from the registers alone.
     internal static DrawSampleShading SampleShadingOf(RegisterBanks banks, uint colorSamples, uint depthSamples)
     {
         var mixed = colorSamples != 0 && depthSamples != 0 && colorSamples < depthSamples;
         var context = banks.Context;
-        var rasterSamples = Math.Max(1u, Math.Max(colorSamples, depthSamples));
+        var rasterSamples = HostSamplesOf(colorSamples, depthSamples);
         // PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE is bit 16; PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES is a log2.
         var aaSamples = 1u << Math.Min((int)context.AntialiasingConfig.SampleCountLog2, 4);
         var readsSampleZero = PixelSampleZero.ReadsSampleZero(aaSamples, rasterSamples, mixed, ((context.ScanModeControl1 >> 16) & 1) != 0);
@@ -1870,7 +1876,7 @@ public sealed partial class RenderExecutor
             shaderInterface.PixelInputAddress, shaderInterface.PixelInputEnable, shaderInterface.BarycentricControl);
         if (sampleZero != 0 && SharpEmu.HLE.BranchPathCounters.Enabled)
             SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SampleZeroDraws);
-        return new DrawSampleShading(mixed, sampleZero);
+        return new DrawSampleShading(mixed, sampleZero, context.QuadDropOf(rasterSamples));
     }
 
     private static long _synchronousResolveTicks;

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -65,5 +66,54 @@ public sealed class StoredDescriptorSceneTests(ITestOutputHelper output) : Scene
 
         Assert.Equal((Untouched, 123u, Descriptors.Lo(after)),
             (rig.Read<uint>(before, 1)[0], rig.Read<uint>(after, 1)[0], rig.Read<uint>(record + 16, 1)[0]));
+    }
+
+    // s[0:3] the record's V#, s[4:7] the result's, s8 a store offset, s9 the value stored. The record starts with a T#, which is
+    // loaded behind the store; image_load reads texel (0, 0) through it.
+    private static uint[] LoadImageDescriptorAfterStore(bool constantOffset) =>
+    [
+        0x7E040209,                // v_mov_b32_e32 v2, s9
+        0xE0700000, constantOffset ? 0x80000200u : 0x08000200u, // buffer_store_dword v2, off, s[0:3], 0 or s8
+        0xBBFD0000,                // s_waitcnt_vscnt null, 0x0
+        0xF4800000, 0x00000000,    // s_dcache_inv
+        0xF42C0300, 0xFA000000,    // s_buffer_load_dwordx8 s[12:19], s[0:3], 0x0
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0x7E000280, 0x7E020280,    // v_mov_b32_e32 v0, 0; v_mov_b32_e32 v1, 0
+        0xF0001108, 0x00030400,    // image_load v4, v[0:1], s[12:19] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+        0xBF8C3F70,                // s_waitcnt vmcnt(0)
+        0xE0700000, 0x80010400,    // buffer_store_dword v4, off, s[4:7], 0
+        0xBF810000,                // s_endpgm
+    ];
+
+    // The host binds images, so an image descriptor stays the host's behind a store: one that goes elsewhere through an offset
+    // from user data, and one that writes the word the descriptor already had.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnImageDescriptorBehindAStoreIsStillBound(bool constantOffset)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+
+        const uint size = 64;
+        var image = rig.LinearImage(size, size, 4, MemoryMarshal.AsBytes<uint>(Enumerable.Repeat(0x1234u, (int)(size * size)).ToArray()));
+        var record = rig.Memory.Allocate(1024, 256);
+        var result = rig.Memory.Allocate(256, 256);
+        var texture = Descriptors.Texture(image, 20, size, size);
+        rig.Memory.Write<uint>(record, texture);
+        rig.Memory.Write<uint>(result, [Untouched]);
+
+        var state = new SceneState(1, 1);
+        state.Context.Clear();
+        state.Uconfig.Clear();
+        state.ComputeShader(rig.Program(LoadImageDescriptorAfterStore(constantOffset)), 1, 1, 1,
+            [.. Descriptors.Buffer(record, 4, 256, 20), .. Descriptors.Buffer(result, 4, 16, 20), 0x100, constantOffset ? texture[0] : 7u]);
+        var pm4 = new ScenePm4();
+        state.Emit(pm4).DispatchDirect(1, 1, 1, 0x8001u);
+        pm4.Event(ScenePm4.EventCsPartialFlush);
+        rig.Submit(pm4);
+
+        Assert.Equal(0x1234u, rig.Read<uint>(result, 1)[0]);
+        Assert.Empty(rig.Fatals);
     }
 }

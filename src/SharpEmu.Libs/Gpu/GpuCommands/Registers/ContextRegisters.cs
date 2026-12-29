@@ -458,24 +458,26 @@ public sealed class ContextRegisters
         RenderTargetMaskForSlot(slot) & (ShaderInterface.ColorShaderMask >> (int)(slot * 4)) & 0xFu;
 
     // The samples QuadMask leaves each pixel of a quad, a byte per pixel: 0xFF for all of the rasterizer's samples.
-    public uint QuadCoverage
+    // hostSamples is the count the host rasterizes, that of the draw's attachments. PA_SC_AA_CONFIG may declare more (EQAA); a
+    // declared sample beyond the host's then counts for the host sample it shares, so a pixel is left out only without any.
+    public uint QuadCoverageOf(uint hostSamples)
     {
-        get
+        if (QuadMask == ulong.MaxValue) return uint.MaxValue;
+        var declared = 1 << Math.Min((int)AntialiasingConfig.SampleCountLog2, 3);
+        var count = Math.Min(declared, (int)hostSamples);
+        var samples = (1u << count) - 1;
+        var coverage = 0u;
+        for (var pixel = 0; pixel < 4; pixel++)
         {
-            if (QuadMask == ulong.MaxValue) return uint.MaxValue;
-            var samples = (1u << (1 << Math.Min((int)AntialiasingConfig.SampleCountLog2, 3))) - 1;
-            var coverage = 0u;
-            for (var pixel = 0; pixel < 4; pixel++)
-            {
-                var kept = (uint)(QuadMask >> (pixel * 16)) & samples;
-                coverage |= (kept == samples ? 0xFFu : kept) << (pixel * 8);
-            }
-
-            return coverage;
+            var kept = (uint)(QuadMask >> (pixel * 16)) & ((1u << declared) - 1);
+            for (var width = declared; width > count; width >>= 1) kept = (kept | (kept >> (width >> 1))) & ((1u << (width >> 1)) - 1);
+            coverage |= (kept == samples ? 0xFFu : kept) << (pixel * 8);
         }
+
+        return coverage;
     }
 
-    public QuadDrop QuadDrop => QuadCoverage switch
+    public QuadDrop QuadDropOf(uint hostSamples) => QuadCoverageOf(hostSamples) switch
     {
         uint.MaxValue => QuadDrop.None,
         var coverage => ((coverage & 0x0101_0101) * 0xFF == coverage ? QuadDrop.Pixels : QuadDrop.Samples) |

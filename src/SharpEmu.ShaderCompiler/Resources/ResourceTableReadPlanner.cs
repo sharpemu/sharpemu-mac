@@ -67,6 +67,9 @@ public sealed class ResourceTableReadPlanner
         static uint Known(ScalarValue? offset) => offset is { IsConstant: true } ? offset.ConstantU32 : 0;
 
         HashSet<(ScalarValue Low, ScalarValue High, uint Offset)>? stores = null;
+        HashSet<(ScalarValue Low, ScalarValue High, uint Offset)> knownStores = [];
+        HashSet<int> knownOverlaps = [];
+        var marked = false;
         for (var index = 0; index < _graph.Memory.Count; index++)
         {
             var memory = _graph.Memory[index];
@@ -77,7 +80,11 @@ public sealed class ResourceTableReadPlanner
                 var high = AddressHigh(handle.Operands[1]);
                 stores ??= [];
                 for (uint word = 0; word < memory.DataDwords; word++)
-                    stores.Add((handle.Operands[0], high, memory.Offset + Known(access.BufferOffset) + word * sizeof(uint)));
+                {
+                    var stored = (handle.Operands[0], high, memory.Offset + Known(access.BufferOffset) + word * sizeof(uint));
+                    stores.Add(stored);
+                    if (access.BufferOffset is null or { IsConstant: true }) knownStores.Add(stored);
+                }
             }
             else if (stores is not null && memory.Kind is MemoryResourceKind.ScalarAddress or MemoryResourceKind.ScalarBuffer)
             {
@@ -86,8 +93,45 @@ public sealed class ResourceTableReadPlanner
                 var (high, word) = memory.Kind == MemoryResourceKind.ScalarBuffer
                     ? (AddressHigh(handle.Operands[1]), (memory.Offset + offset) & ~3u)
                     : (handle.Operands[1], (memory.Offset & ~3u) + (offset & ~3u));
-                memory.ReadAfterWrite = stores.Contains((handle.Operands[0], high, word));
+                var loaded = (handle.Operands[0], high, word);
+                memory.ReadAfterWrite = stores.Contains(loaded);
+                marked |= memory.ReadAfterWrite;
+                if (access.Read?.Operands[1] is null or { IsConstant: true } && knownStores.Contains(loaded)) knownOverlaps.Add(index);
             }
+        }
+
+        if (marked) KeepImageWordsOnHost(knownOverlaps);
+    }
+
+    // The shader can go through a buffer descriptor it loaded itself, but the host has to bind images and samplers, so their
+    // words stay the host's. For a word the program certainly stores before, that is the value of before the dispatch.
+    private void KeepImageWordsOnHost(HashSet<int> knownOverlaps)
+    {
+        var visited = new HashSet<ScalarValue>();
+        void Visit(ScalarValue value, uint pc)
+        {
+            if (!visited.Add(value)) return;
+            if (value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord &&
+                value.MemoryIndex < _graph.Memory.Count && _graph.Memory[value.MemoryIndex] is { ReadAfterWrite: true } memory)
+            {
+                memory.ReadAfterWrite = false;
+                if (knownOverlaps.Contains(value.MemoryIndex))
+                {
+                    ShaderCompilerWarnings.WarnOnce($"stored-image-descriptor:0x{_hash:X16}",
+                        $"A compute program stores a word of an image or sampler descriptor and then loads it: the image is bound " +
+                        $"with the word of before the dispatch. shader=0x{_hash:X16} pc=0x{pc:X8} (reported once per program).");
+                }
+            }
+
+            foreach (var operand in value.Operands) Visit(operand, pc);
+        }
+
+        for (var index = 0; index < _graph.Accesses.Length; index++)
+        {
+            if (_graph.Accesses[index] is not { } access) continue;
+            var pc = _graph.Memory[index].Pc;
+            if (access.Handle is { Kind: ScalarValueKind.ImageHandle } image) Visit(image, pc);
+            if (access.SamplerHandle is { } sampler) Visit(sampler, pc);
         }
     }
 

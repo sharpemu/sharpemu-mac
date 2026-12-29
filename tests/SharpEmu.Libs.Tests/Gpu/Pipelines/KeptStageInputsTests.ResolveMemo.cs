@@ -26,7 +26,8 @@ public sealed partial class KeptStageInputsTests
 
     private GraphicsPrograms Programs(ShaderPipelineCache cache, bool pixelActive)
     {
-        var programs = cache.GetGraphicsPrograms(_banks, [], pixelActive, depthBound: false);
+        var programs = cache.GetGraphicsPrograms(_banks, [], pixelActive, depthBound: false, depthAspectBound: false, stencilAspectBound: false,
+            triangleList: false, startInstanceUserData: -1, baseVertexUserData: -1, new DrawSampleShading(false, 0, _banks.Context.QuadDropOf(1)));
         Assert.True(programs.Available);
         return programs;
     }

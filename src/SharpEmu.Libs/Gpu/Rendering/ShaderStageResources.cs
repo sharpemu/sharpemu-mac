@@ -626,7 +626,10 @@ public sealed class PixelInputInfo
     public bool StencilExportEnable { get; init; }
     public bool StencilRefExportEnable { get; init; }
     // What the program drops for the draw's quad mask, without QuadDrop.OnlyTests (EarlyDepth holds what follows from it). It
-    // shares the byte of the export enables and is internal, so saved records and their schema keep their form.
+    // shares the byte of the export enables and is internal, so saved records and their schema keep their form. A graphics
+    // prewarm record (JSON) names it only when it is set.
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     internal QuadDrop QuadDrop { get; init; }
     internal byte DepthStencilExportFlags
     {
