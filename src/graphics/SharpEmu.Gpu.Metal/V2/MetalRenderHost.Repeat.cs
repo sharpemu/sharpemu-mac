@@ -31,6 +31,7 @@ internal sealed partial class MetalRenderHost
     private long _repeatImageSet;
     private long _repeatAcquisition;
     private MetalPipelineEntry? _repeatEntry;
+    private MetalPipelineEntry? _repeatRequested;
     private IReadOnlyList<(string Name, object? Value)> _repeatState = [];
     private BufferBinding _repeatIndexBinding;
 
@@ -57,8 +58,9 @@ internal sealed partial class MetalRenderHost
         }
 
         _repeatEntry = entry;
+        _repeatRequested = _requestedGraphicsPipeline;
         _repeatIndexBinding = new BufferBinding((ulong)_indexBuffer, _indexOffset);
-        if (DrawRepeat.Mode == DrawRepeat.RepeatMode.Verify)
+        if (VerifiesTemplates)
         {
             _repeatState = DescribeEncodedState();
         }
@@ -66,6 +68,10 @@ internal sealed partial class MetalRenderHost
         _repeatArmed = true;
         return true;
     }
+
+    // The next draw may be compared with this one's state.
+    private static bool VerifiesTemplates =>
+        DrawRepeat.Mode == DrawRepeat.RepeatMode.Verify || DrawDelta.Mode == DrawDelta.DeltaMode.Verify;
 
     void IRenderHost.SealDrawRepeat() => SealDrawRepeat();
 
@@ -159,6 +165,14 @@ internal sealed partial class MetalRenderHost
     void IRenderHost.RepeatDrawIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount,
         uint firstIndex, int vertexOffset, uint firstInstance)
     {
+        EncodeSealedDraw(index, type, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance, rebound: false);
+        SealDrawRepeat();
+    }
+
+    // rebound: a delta (MetalRenderHost.DrawDelta.cs), whose bindings go to the encoder first.
+    private void EncodeSealedDraw(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount,
+        uint firstIndex, int vertexOffset, uint firstInstance, bool rebound)
+    {
         if (!_repeatArmed || !_repeatSealed || index.Handle == 0)
         {
             throw Fatal("A draw repeat has no sealed draw or no index buffer.");
@@ -169,6 +183,11 @@ internal sealed partial class MetalRenderHost
         _drawsInBuffer++;
         var started = DrawTimingStart();
         var entry = _repeatEntry!;
+        if (rebound)
+        {
+            ApplyDeltaBindings(entry);
+        }
+
         OcclusionAuditPrepareDraw();
         var indexType = MetalV2Formats.IndexType(type);
         _renderEncoder.DrawIndexed(
@@ -183,7 +202,6 @@ internal sealed partial class MetalRenderHost
         CountDraw(started);
         ProfileWork(entry, "draw-indexed", WorkShape.Indices(indexCount, instanceCount));
         _repeatIndexBinding = index;
-        SealDrawRepeat();
     }
 
     BufferBinding IRenderHost.BoundIndexBuffer => _repeatIndexBinding;
@@ -232,7 +250,7 @@ internal sealed partial class MetalRenderHost
             ("buffer_word_stages", (_bufferWordVertexStage?.Program.Hash, _bufferWordPixelStage?.Program.Hash)),
             ("vertex_buffers", _vertexBufferCount),
             ("prepared_stages", _preparedStageMask),
-            ("push", DescribePush()),
+            (PushEntry, DescribePush()),
         };
         for (var index = 0; index < _vertexBufferCount; index++)
         {
@@ -270,10 +288,13 @@ internal sealed partial class MetalRenderHost
                     System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(stage.CallRecordWords),
                 _ => bytes.Slice((int)field.ByteOffset, (int)field.ByteSize),
             };
-            state.Add(($"arguments[{stageIndex}].{field.Name}({field.FieldKind},{field.Kind})",
+            state.Add((ArgumentEntryName(stageIndex, field),
                 field.FieldKind == MslArgumentFieldKind.BufferPointers ? DescribePointers(value, stage) : Convert.ToHexString(value)));
         }
     }
+
+    private static string ArgumentEntryName(int stageIndex, MslArgumentField field) =>
+        $"arguments[{stageIndex}].{field.Name}({field.FieldKind},{field.Kind})";
 
     private string DescribePointers(ReadOnlySpan<byte> value, MetalStageBindings stage)
     {
@@ -290,6 +311,8 @@ internal sealed partial class MetalRenderHost
 
         return text.ToString();
     }
+
+    private const string PushEntry = "push";
 
     private string DescribePush() =>
         _hasPushData

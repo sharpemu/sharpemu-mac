@@ -1142,13 +1142,15 @@ internal sealed partial class MetalRenderHost
     // The stage's shader data from its own snapshot, as PrepareBindings builds it: the buffers' strides and formats are in it.
     private void WriteReboundShaderData(ReplayStage captured, in ShaderStageResources stage)
     {
-        var bindings = captured.Bindings;
-        var program = bindings.Program;
-        var layout = captured.Layout;
-        var words = bindings.ShaderData.AsSpan(0, (int)layout.ShaderDataDwordCount);
-        bindings.StageResources = stage;
+        captured.Bindings.StageResources = stage;
+        WriteStageWords(captured.Bindings.ShaderData, captured.Bindings.Program, captured.Layout, in stage);
+    }
+
+    private void WriteStageWords(uint[] shaderData, ShaderProgramInfo program, BindingLayout layout, in ShaderStageResources stage)
+    {
+        var words = shaderData.AsSpan(0, (int)layout.ShaderDataDwordCount);
         words.Clear();
-        if (!WriteStageShaderData(bindings.ShaderData, program, layout, program.Resources!.Info, stage.Resources, stage.ShaderBase))
+        if (!WriteStageShaderData(shaderData, program, layout, program.Resources!.Info, stage.Resources, stage.ShaderBase))
         {
             throw UserRegisterOutsideUserData(program, layout, stage.Resources);
         }

@@ -1,0 +1,152 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Metal;
+using SharpEmu.ShaderCompiler.Resources;
+
+namespace SharpEmu.Gpu.Metal.V2;
+
+/// <summary>
+/// Draw delta on the Metal host (DrawDelta, RenderRecorder.DrawDelta.cs): the sealed draw encoded again as a repeat is
+/// (MetalRenderHost.Repeat.cs) after the replay (MetalRenderHost.Replay.cs) bound the stages that differ.
+///
+/// Of what BeginPreparation does, a delta keeps the renewal of textures over replaced windows, which has to come before anything
+/// is bound (CheckDrawDelta), and the state a preparation starts from (OpenPreparation): the replay restores into it, and a
+/// commit inside it is noted. The rest is left out:
+/// <list type="bullet">
+/// <item>The commits. The command and upload budgets are asked, and a draw that meets one takes the full path, which commits.
+/// Both others only save latency: the coalesced flush waits for the end of a pass anyway, and CommitIfGpuDry (hand over the
+/// open buffer when the GPU has nothing to run) is asked again by the next full draw or dispatch.</item>
+/// <item>A new command buffer and room for an occlusion batch: the sealed draw's submission and pass are open, and no pass begins.</item>
+/// <item>The movie pump: a stage that samples a movie's planes is never captured; the next full preparation pumps.</item>
+/// <item>A new acquisition: no attachment is acquired, and the repeat's seal counts them.</item>
+/// </list>
+/// Stores a completion owes and a program with device addresses never get here (DrawRepeatStands, RefuseArm).
+/// </summary>
+internal sealed partial class MetalRenderHost
+{
+    DrawDelta.Refusal IRenderHost.CheckDrawDelta()
+    {
+        if (_recordedCommands >= MaximumRecordedCommands || RecordingTransientBytes >= TransientCommitBytes)
+        {
+            return DrawDelta.Refusal.CommitDue;
+        }
+
+        RenewReplacedWindowViews();
+        return DrawRepeatStands() == DrawRepeat.Refusal.Count ? DrawDelta.Refusal.Count : DrawDelta.Refusal.HostMoved;
+    }
+
+    IResourcePreparation IRenderHost.BeginDrawDelta()
+    {
+        if (_preparation is not null)
+        {
+            throw Fatal("A Metal resource preparation is already open.");
+        }
+
+        OpenPreparation();
+        return _preparation!;
+    }
+
+    void IRenderHost.DrawDeltaIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount,
+        uint firstIndex, int vertexOffset, uint firstInstance)
+    {
+        EncodeSealedDraw(index, type, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance, rebound: true);
+        if (VerifiesTemplates)
+        {
+            _repeatState = DescribeEncodedState();
+        }
+    }
+
+    // The part of ApplyGraphicsState a delta can change: the stages' buffers, and the pipeline's state when the words of
+    // the draw's buffers choose another variant. The vertex buffers are the ranges the encoder has (ReplayDraw confirmed each).
+    private void ApplyDeltaBindings(MetalPipelineEntry entry)
+    {
+        _requestedGraphicsPipeline = _repeatRequested;
+        _pendingGraphicsPipeline = entry;
+        var renderState = GraphicsStateOf(entry);
+        if (entry.BufferWordVariants is not null && _boundRenderState != renderState)
+        {
+            _renderEncoder.SetRenderPipelineState(renderState);
+            _boundRenderState = renderState;
+        }
+
+        ApplyStageBindings(graphics: true);
+    }
+
+    IReadOnlyList<(string Name, object? Value)> IRenderHost.DescribeDrawDeltaState(in ShaderStageResources vertex, in ShaderStageResources pixel,
+        bool pixelActive, bool vertexTable, bool pixelTable)
+    {
+        var state = new List<(string Name, object? Value)>(_repeatState);
+        SetEntry(state, PushEntry, DescribeDeltaPush(in vertex, in pixel, pixelActive));
+        if (vertexTable)
+        {
+            DescribeReboundArguments(state, StageVertex, in vertex);
+        }
+
+        if (pixelTable)
+        {
+            DescribeReboundArguments(state, StageFragment, in pixel);
+        }
+
+        return state;
+    }
+
+    private static void SetEntry(List<(string Name, object? Value)> state, string name, object? value)
+    {
+        for (var index = 0; index < state.Count; index++)
+        {
+            if (state[index].Name == name)
+            {
+                state[index] = (name, value);
+                return;
+            }
+        }
+
+        // The sealed draw had no such entry: the full path has one more, which StateDifferences reports.
+    }
+
+    // The push block of these stages alone, from nothing the replay kept.
+    private string DescribeDeltaPush(in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive)
+    {
+        var block = new uint[PushData.DwordCount];
+        var any = AddStagePush(block, in vertex);
+        any |= pixelActive && AddStagePush(block, in pixel);
+        return any ? Convert.ToHexString(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(block)) : "none";
+    }
+
+    private bool AddStagePush(uint[] block, in ShaderStageResources stage)
+    {
+        if (stage.Program is not { Bindings: { UsesPushData: true } layout } program)
+        {
+            return false;
+        }
+
+        var words = new uint[layout.ShaderDataDwordCount];
+        WriteStageWords(words, program, layout, in stage);
+        words.CopyTo(block.AsSpan((int)layout.PushDataStartDword));
+        return true;
+    }
+
+    // The entries of a stage bound again: its table is its own, its buffers' addresses and sizes are only known once bound, and
+    // everything else (textures, samplers) stays the sealed draw's.
+    private void DescribeReboundArguments(List<(string Name, object? Value)> state, int stageIndex, in ShaderStageResources stage)
+    {
+        foreach (var field in ArgumentPlanOf(stage.Program!.Bindings!).Fields)
+        {
+            object? value = (field.FieldKind, field.Kind) switch
+            {
+                (MslArgumentFieldKind.Pointer, DescriptorBindingKind.FlattenedResourceTable) =>
+                    Convert.ToHexString(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(stage.Resources.FlattenedResourceTable)),
+                (MslArgumentFieldKind.BufferPointers or MslArgumentFieldKind.BufferByteCounts, _) => DrawRepeat.Rebound,
+                _ => null,
+            };
+            if (value is not null)
+            {
+                SetEntry(state, ArgumentEntryName(stageIndex, field), value);
+            }
+        }
+    }
+}

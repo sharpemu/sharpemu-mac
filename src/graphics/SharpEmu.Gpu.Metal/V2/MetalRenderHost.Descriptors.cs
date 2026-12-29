@@ -203,6 +203,9 @@ internal sealed partial class MetalRenderHost
     private MetalResourcePreparation? _preparationHandle;
     private int _preparedStageMask;
 
+    // Commands recorded into one command buffer before the next draw or dispatch commits it.
+    private const long MaximumRecordedCommands = 2048;
+
     public IResourcePreparation BeginPreparation()
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawPreparationBegin);
@@ -218,7 +221,7 @@ internal sealed partial class MetalRenderHost
         // Keep each submission's command buffer bounded so completions and flips are
         // not stuck behind a frame's worth of recording, and so the rings and staging
         // a draw's uploads borrowed return before the next draw borrows more.
-        if (_recordedCommands >= 2048)
+        if (_recordedCommands >= MaximumRecordedCommands)
         {
             FlushCommandBuffer(MetalFlushCause.Budget);
         }
@@ -241,6 +244,19 @@ internal sealed partial class MetalRenderHost
         NativeOcclusionMakeRoom();
         _ = EnsureCommandBuffer();
         RenewReplacedWindowViews();
+        OpenPreparation();
+        // The attachment subresources are recorded as the draw acquires them, which
+        // happens inside this preparation.
+        _acquisitionSequence++;
+        _attachmentCount = 0;
+        _depthAttachmentLevel = 0;
+        _depthAttachmentSlice = 0;
+        return _preparation!;
+    }
+
+    // What every preparation starts from; a delta opens one over the bindings the encoder has (BeginDrawDelta).
+    private void OpenPreparation()
+    {
         // The handle holds only the host, and a draw disposes it before the next one begins:
         // one serves them all instead of a new object per draw.
         _preparation ??= SharpEmu.ShaderCompiler.WorkerScratch.Enabled
@@ -254,13 +270,6 @@ internal sealed partial class MetalRenderHost
         Array.Clear(_stageArgumentValid);
         Array.Clear(_stageUsesDeviceAddresses);
         _hasPushData = false;
-        // The attachment subresources are recorded as the draw acquires them, which
-        // happens inside this preparation.
-        _acquisitionSequence++;
-        _attachmentCount = 0;
-        _depthAttachmentLevel = 0;
-        _depthAttachmentSlice = 0;
-        return _preparation;
     }
 
     private void EndPreparation()
