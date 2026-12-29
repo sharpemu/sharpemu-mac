@@ -1336,6 +1336,30 @@ internal sealed partial class MetalRenderHost
         return count;
     }
 
+    // A storage binding gave its image another texture (a view over guest memory, or one without the storage usage, cannot
+    // be stored to), and a binding before it may have taken a view of the old one: the program would load what the image
+    // held before it, whatever it stores itself. Such a binding takes its view again.
+    private void RebindReadsOfStoredImages(MetalStageBindings stage)
+    {
+        for (var index = 0; index < stage.ImageCount; index++)
+        {
+            if (stage.IsStorage[index] || index == stage.MovieLuma || index == stage.MovieChroma)
+            {
+                continue;
+            }
+
+            for (var stored = 0; stored < stage.ImageCount; stored++)
+            {
+                if (stage.IsStorage[stored] && stage.Images[stored] == stage.Images[index])
+                {
+                    stage.Textures[index] = _imageCache.AcquireTextureView(
+                        stage.Images[index], stage.RequestAt(index) with { Role = ImageRole.Texture }, out stage.TextureIds[index]);
+                    break;
+                }
+            }
+        }
+    }
+
     public void BindResources(IPreparedBindings prepared)
     {
         // A dispatch that bound a written guest view and was never encoded stored nothing through it.
@@ -1353,6 +1377,7 @@ internal sealed partial class MetalRenderHost
         NoteReplayBindStart(stage);
         // A staged label read checks the stage's other bindings for writes over it (MetalRenderHost.LabelStagedReads.cs).
         BeginLabelStagedStage(stage.Program.Stage == ShaderStageKind.Compute ? stage : null);
+        var retextured = false;
         for (var index = 0; index < stage.ImageCount; index++)
         {
             if (index == stage.MovieLuma || index == stage.MovieChroma)
@@ -1382,15 +1407,18 @@ internal sealed partial class MetalRenderHost
 
             var request = stage.Requests[index];
             var identifier = stage.Images[index];
+            MetalCachedImage? image;
             using (var resolveScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingImageResolve))
             {
-                if (!_imageCache.TryGetImage(identifier, out _))
+                if (!_imageCache.TryGetImage(identifier, out image))
                 {
                     ResolveImageBinding(stage, info.Images[index], snapshot.Images[index], index);
                     request = stage.Requests[index];
                     identifier = stage.Images[index];
                 }
             }
+
+            var textureBefore = image?.Texture ?? 0;
 
             var role = stage.IsStorage[index] ? ImageRole.StorageImage : ImageRole.Texture;
             if (stage.IsStorage[index])
@@ -1426,9 +1454,15 @@ internal sealed partial class MetalRenderHost
                         identifier, request with { Role = role }, out stage.TextureIds[index]);
                 }
 
+                retextured |= stage.IsStorage[index] && image?.Texture != textureBefore;
                 NotePendingInputDump(stage.Textures[index], identifier, index, role, stage.Program.Stage == ShaderStageKind.Compute);
                 BindStorageMipViews(stage, info.Images[index], identifier, request with { Role = role }, index);
             }
+        }
+
+        if (retextured)
+        {
+            RebindReadsOfStoredImages(stage);
         }
 
         DumpDispatchInputs(stage, snapshot);
