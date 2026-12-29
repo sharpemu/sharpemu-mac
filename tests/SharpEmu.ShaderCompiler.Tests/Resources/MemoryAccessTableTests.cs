@@ -58,10 +58,8 @@ public sealed class MemoryAccessTableTests
     [Fact]
     public void AnAccessTakesAtMost64Bytes()
     {
-        Entry(0);
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        var entry = Entry(4);
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        MemoryAccessInfo? entry = null;
+        var bytes = AllocationMeasurement.LeastOnCurrentThread(() => entry = Entry(4));
 
         Assert.InRange(bytes, 1, 64);
         GC.KeepAlive(entry);
