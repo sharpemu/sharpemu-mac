@@ -23,6 +23,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// nobody takes, made once. The compile the worker waits for runs on a thread of its own, which the worker used to be
 /// (MetalPipelineCompiler.StartNow), so the wait itself is not longer.
 ///
+/// Most of the queue is not resolved at that moment: a label or a fill between two passes holds the resolution of every
+/// draw behind it, and does not run while the worker waits. The resolving thread goes on past it for the length of the wait,
+/// so the programs new to those draws are translated and compile too (ParallelProgramPrefetch.PastGates).
+///
 /// Nothing runs unless the worker is about to wait: once everything is compiled this costs nothing.
 /// SHARPEMU_METAL_V2_PIPELINES_AHEAD=0 waits without looking ahead, as before.
 /// </summary>
@@ -36,6 +40,18 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Whether the worker starts queued draws' pipelines while it waits for a compile; tests set it.</summary>
     internal bool PipelinesAhead { get; set; } = PipelinesAheadDefault;
+
+    /// <summary>Whether the resolver goes on past a closed gate during such a wait; tests set it, once the host has a stream.</summary>
+    internal bool LooksPastGates
+    {
+        set
+        {
+            if (_translation?.Prefetch is { } prefetch)
+            {
+                prefetch.PastGates = value;
+            }
+        }
+    }
 
     // The worker is inside an item of the command thread's queue and its draws' pipelines compile on the compiler threads.
     private bool LooksAhead =>
@@ -89,10 +105,12 @@ internal sealed partial class MetalRenderHost
     {
         _commandThread!.BeginDeepQueue();
         MetalCompileScheduler.Shared.WorkerWaitStarted();
+        _translation!.Prefetch?.BeginLookingPastGates();
     }
 
     private void EndLookingAhead()
     {
+        _translation!.Prefetch?.EndLookingPastGates();
         MetalCompileScheduler.Shared.WorkerWaitDone();
         _commandThread!.EndDeepQueue();
     }

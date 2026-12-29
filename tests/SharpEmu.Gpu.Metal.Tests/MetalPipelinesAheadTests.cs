@@ -416,6 +416,51 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         }
     }
 
+    // An end-of-pipe interrupt between two draws holds the resolution of the second until it ran, and nothing runs while the
+    // worker waits for the first one's library. The second's program is new too: it is translated and its library and pipeline
+    // start during that wait, which the draw then finds, and without looking past the gate not before the wait is over.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ANewProgramBehindAClosedGateIsStartedWhileTheWorkerWaitsInFrontOfIt(bool pastGates)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var host = rig.Host;
+        host.AsynchronousGraphics = true;
+        host.PipelinesAhead = true;
+        host.LooksPastGates = pastGates;
+        var target = rig.ColorTarget(Size, Size);
+        rig.Submit(rig.DrawMesh(new ScenePm4(), State(target), SceneDraws.Quad(0.5f, 0, 0, 1)));
+        _ = host.TakePipelinesAheadCounters();
+        var held = 0;
+        var during = -1L;
+        host.BeforeLibraryCompile = () =>
+        {
+            if (Interlocked.Increment(ref held) != 1)
+            {
+                return;
+            }
+
+            _ = SpinWait.SpinUntil(() => host.PeekPipelinesAhead(PipelineAheadResult.Started) != 0, pastGates ? Patience : TimeSpan.FromMilliseconds(300));
+            during = host.PeekPipelinesAhead(PipelineAheadResult.Started);
+        };
+
+        var stream = rig.DrawMesh(new ScenePm4(), State(target), Strip(0, 1, 0, 0), pixelProgram: PaddedColor);
+        stream.Packet(0x49, 0x28u | (5u << 8), 1u << 24, 0, 0, 0, 0, 0);
+        RunQueued(rig, rig.DrawMesh(stream, State(target), Strip(4, 0, 1, 0), pixelProgram: TwicePaddedColor));
+        host.BeforeLibraryCompile = null;
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(2, held);
+        Assert.Equal(pastGates ? 1 : 0, during);
+        var (_, taken, unused, failed) = host.TakePipelinesAheadCounters();
+        Assert.Equal((pastGates ? 1L : 0L, 0L, 0L), (taken, unused, failed));
+        var image = rig.ReadImage(target, Size, Size);
+        Assert.Equal(0x800000FFu, SceneDraws.Pixel(image, Size, 4, 2));
+        Assert.Equal(0x8000FF00u, SceneDraws.Pixel(image, Size, 4, 18));
+    }
+
     // The scene of the tests below: a first draw with a held library and, behind it, one draw with a new pipeline.
     private byte[] DrawBehindAHeldLibrary(SceneRig rig, ulong target, SceneState behind)
     {

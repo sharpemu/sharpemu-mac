@@ -891,6 +891,40 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         return false;
     }
 
+    /// <summary>
+    /// Whether any item queued before resolution job <paramref name="job"/> that names its range (a store, a fill, a copy, a
+    /// label), gated or not, still has to write bytes in this one: what a look past the job's gate must not read
+    /// (ParallelProgramPrefetch.ResolvePastGate). Any thread.
+    /// </summary>
+    public bool NamedStoreHolds(long job, ulong address, ulong size)
+    {
+        if ((_pendingRangeCount == 0 && _pendingWriteCount == 0) || size == 0)
+        {
+            return false;
+        }
+
+        lock (_writeLock)
+        {
+            foreach (var pending in _pendingRanges)
+            {
+                if (pending.JobsBefore <= job && address < pending.Address + pending.RangeSize && pending.Address < address + size)
+                {
+                    return true;
+                }
+            }
+
+            foreach (var pending in _pendingWrites)
+            {
+                if (pending.JobsBefore <= job && address < pending.Address + (ulong)pending.Data!.Length && pending.Address < address + size)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     // Under _writeLock.
     private void PublishUngatedRange(Item item, bool add)
     {
@@ -1108,6 +1142,10 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         _itemKinds.Clear();
     }
 
+    // A gated item the draws and dispatches after it resolve ahead of (DispatchGate).
+    private bool LookedOver(Item item) =>
+        item.IsDispatch || (item.GateKind == ParallelProgramPrefetch.GateItemKind.Collect && _prefetch is { LooksAheadOfCollects: true });
+
     private void Enqueue(Item item)
     {
         ThrowIfFailed();
@@ -1121,7 +1159,7 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         {
             item.JobsBefore = (_prefetch?.Submitted ?? 0) - (item.OwnsLastJob ? 1 : 0);
             _enqueuedNonDraw++;
-            if (!item.IsDispatch && !(item.GateKind == ParallelProgramPrefetch.GateItemKind.Collect && _prefetch is { LooksAheadOfCollects: true }))
+            if (!LookedOver(item))
             {
                 _dispatchGate = _enqueuedNonDraw;
             }
@@ -1386,6 +1424,12 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
         if (!item.Ungated || item.RangeSize != 0)
         {
             _prefetch?.WaitFinished(item.JobsBefore);
+        }
+
+        // Nor does one of the draws after an item that holds them read while it runs: a look past its gate ends first.
+        if (!item.Ungated && !LookedOver(item))
+        {
+            _prefetch?.WaitForLookPastGate();
         }
 
         try
