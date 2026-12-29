@@ -795,7 +795,10 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
         {
             if (variation == Variation.Deltas)
             {
-                results.Add(MeasureDeltas(rig, DeltaStream(), drawCount, warm, rounds, [.. targets.SelectMany(set => set)]));
+                var deltas = DeltaStream();
+                results.Add(MeasureDeltas(rig, deltas, drawCount, warm, rounds, [.. targets.SelectMany(set => set)]));
+                results.Add(MeasureResolveDeltas(rig, deltas, warm, rounds, [.. targets.SelectMany(set => set)],
+                    [.. materials.Select(static material => (Descriptors.Lo(material), Descriptors.Hi(material)))]));
                 continue;
             }
 
