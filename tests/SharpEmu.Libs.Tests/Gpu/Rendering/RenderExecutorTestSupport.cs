@@ -271,6 +271,20 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool LeavesOutMipStatisticsWhileCompiling { get; set; }
 
+    // As a host that says nothing of its own about them, unless a test does.
+    public bool? LeavesOutDepthOnly { get; set; }
+
+    public bool LeavesOutDepthOnlyWhileCompiling => LeavesOutDepthOnly ?? LeavesOutDepthWritesWhileCompiling;
+
+    // What the draw asked about does to its targets.
+    public (DynamicDrawState Draw, bool Blends)? AskedAboutDraw { get; private set; }
+
+    public bool MayLeaveOutWhileCompiling(in RenderingState rendering, in DynamicDrawState draw, bool blends)
+    {
+        AskedAboutDraw = (draw, blends);
+        return MayLeaveOutWhileCompiling(in rendering);
+    }
+
     // The host's say on the targets: true stands in for targets rebuilt every frame.
     public bool TargetsRebuiltEveryFrame { get; set; } = true;
 

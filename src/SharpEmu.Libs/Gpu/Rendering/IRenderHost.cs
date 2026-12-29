@@ -579,6 +579,9 @@ public interface IRenderHost
     // for the depth target as for the colour targets.
     bool LeavesOutDepthWritesWhileCompiling => false;
 
+    // True when one that writes depth or stencil may do so without a colour target too: a shadow map or a depth prepass.
+    bool LeavesOutDepthOnlyWhileCompiling => LeavesOutDepthWritesWhileCompiling;
+
     // True when such a draw may write mip statistics (texture-streaming feedback) too.
     bool LeavesOutMipStatisticsWhileCompiling => false;
 
@@ -591,6 +594,11 @@ public interface IRenderHost
     // only for targets it knows are rebuilt from nothing every frame, so that the frame being
     // recorded is the only one that misses the draw.
     bool MayLeaveOutWhileCompiling(in RenderingState rendering) => false;
+
+    // The same with what the draw does to its targets, for a host that knows more kinds of them. blends: it blends into every
+    // colour target, over what other draws put there.
+    bool MayLeaveOutWhileCompiling(in RenderingState rendering, in DynamicDrawState draw, bool blends) =>
+        MayLeaveOutWhileCompiling(in rendering);
 
     void BindResources(IPreparedBindings prepared);
 

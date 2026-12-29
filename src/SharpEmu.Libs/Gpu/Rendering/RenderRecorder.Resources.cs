@@ -271,7 +271,8 @@ internal sealed partial class RenderRecorder
     /// (IRenderHost.LeavesOutDepthWritesWhileCompiling): the depth target is what the rest of
     /// the frame tests and samples, and a missing occluder there shows in every later pass of
     /// the frame - but of that frame alone when the host's check below finds the depth target
-    /// rebuilt every frame as well;</item>
+    /// rebuilt every frame as well. One without a colour target is asked about apart
+    /// (IRenderHost.LeavesOutDepthOnlyWhileCompiling): a shadow map may be kept for many frames;</item>
     /// <item>and the host's own say on the targets (IRenderHost.MayLeaveOutWhileCompiling),
     /// which leaves out only draws into targets it saw cleared or overwritten whole in this
     /// frame and in the frames before it, so a look-up table, a shadow or virtual-texture
@@ -304,7 +305,25 @@ internal sealed partial class RenderRecorder
             return false;
         }
 
-        return _host.MayLeaveOutWhileCompiling(in rendering);
+        return _host.MayLeaveOutWhileCompiling(in rendering, in record.Dynamic, BlendsEveryColorTarget(record, ref state));
+    }
+
+    private static bool BlendsEveryColorTarget(ResolvedDraw record, ref DrawState state)
+    {
+        if (state.Programs.DisableBlending)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < state.ColorCount; index++)
+        {
+            if (!record.Context.BlendControls[(int)state.Colors[index].Slot].Enable)
+            {
+                return false;
+            }
+        }
+
+        return state.ColorCount != 0;
     }
 
     // The part of MayLeaveOutWhileCompiling the draw knows before it acquires anything. False
@@ -346,11 +365,19 @@ internal sealed partial class RenderRecorder
                 return false;
             }
 
-            if ((!state.Depth.LoadState.IsReadOnly(depth.Target.Format) || depth.State.DepthWriteEnabled) &&
-                !_host.LeavesOutDepthWritesWhileCompiling)
+            if (!state.Depth.LoadState.IsReadOnly(depth.Target.Format) || depth.State.DepthWriteEnabled)
             {
-                _host.NoteLeaveOutRefused("depth-write");
-                return false;
+                if (!_host.LeavesOutDepthWritesWhileCompiling)
+                {
+                    _host.NoteLeaveOutRefused("depth-write");
+                    return false;
+                }
+
+                if (state.ColorCount == 0 && !_host.LeavesOutDepthOnlyWhileCompiling)
+                {
+                    _host.NoteLeaveOutRefused("depth-only");
+                    return false;
+                }
             }
         }
 

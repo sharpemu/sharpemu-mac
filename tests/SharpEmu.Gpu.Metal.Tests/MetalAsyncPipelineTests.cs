@@ -445,6 +445,7 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
         var host = rig.Host;
         host.AsynchronousGraphics = true;
         host.AsynchronousWide = wide;
+        host.AsynchronousKeptTargets = false;
         var depth = new MetalRenderHost.TargetSubresource(0x2000, 0, 0);
         var missedOne = new MetalRenderHost.TargetSubresource(0x2000, 0, 1);
         for (var frame = 0; frame < MetalRenderHost.RebuiltFrames; frame++)
@@ -460,6 +461,116 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
         Assert.Equal(wide, host.DepthClearedEveryFrame(depth));
         Assert.False(host.DepthClearedEveryFrame(missedOne));
         Assert.False(host.RebuiltEveryFrame(depth));
+    }
+
+    // What the draw behind the held compiler does, and what the frames before it did.
+    public enum KeptCase
+    {
+        // An object into a G-buffer: tested against a depth every frame clears, written.
+        Object,
+        // Over what stands there: tested, not written, blended.
+        Decal,
+        // Tested, neither written nor blended: it shades what a prepass put there.
+        ShadesPrepass,
+        // Tested for the very depth a prepass wrote.
+        EqualDepth,
+        NoDepthTest,
+        // Its viewport is not the one the frames before drew the target through: the next piece of a sheet.
+        OtherViewport,
+        DepthKept,
+        ColorMissedAFrame,
+        // SHARPEMU_METAL_V2_ASYNC_GRAPHICS=1.
+        Off,
+    }
+
+    // A colour target no frame clears, under a depth target every frame clears: an object or a decal is left out while its
+    // pipeline compiles and drawn by a later frame. Whatever could leave the last frame's pixels under this frame's depth, or
+    // a hole in something that is filled once, waits for its pipeline.
+    [Theory]
+    [InlineData(KeptCase.Object, true)]
+    [InlineData(KeptCase.Decal, true)]
+    [InlineData(KeptCase.ShadesPrepass, false)]
+    [InlineData(KeptCase.EqualDepth, false)]
+    [InlineData(KeptCase.NoDepthTest, false)]
+    [InlineData(KeptCase.OtherViewport, false)]
+    [InlineData(KeptCase.DepthKept, false)]
+    [InlineData(KeptCase.ColorMissedAFrame, false)]
+    [InlineData(KeptCase.Off, false)]
+    public void ADrawIntoAKeptColourTargetIsLeftOutOnlyUnderADepthThatMarksItsPixelsEmpty(KeptCase what, bool leftOut)
+    {
+        using var gate = new ManualResetEventSlim(false);
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const uint size = 16;
+        const uint red = 0xFF0000FFu;
+        var host = rig.Host;
+        host.AsynchronousGraphics = true;
+        host.AsynchronousWide = false;
+        host.AsynchronousKeptTargets = what != KeptCase.Off;
+        var target = rig.ColorTarget(size, size);
+        var other = rig.ColorTarget(size, size);
+        var depth = rig.Memory.Allocate(0x100000, 0x10000);
+        SceneState Target(ulong color) => new SceneState(size, size).ColorTarget(0, color, size, size).DepthTarget(depth, size, size, 3);
+        var state = Target(target).DepthControl(
+            test: what != KeptCase.NoDepthTest,
+            write: what is not (KeptCase.Decal or KeptCase.ShadesPrepass or KeptCase.NoDepthTest),
+            what == KeptCase.EqualDepth ? CompareFunc.Equal : CompareFunc.GreaterEqual);
+        state.Context[Cx.CbBlend0Control] = what == KeptCase.Decal ? 1u | (1u << 8) | (1u << 16) | (1u << 30) : 0;
+        if (what == KeptCase.OtherViewport)
+        {
+            state.Viewport(0, 0, size, size / 2);
+        }
+
+        // s_nop in front: a program, and so a pipeline, of its own that draws the same.
+        uint[] paddedColor = [0xBF800000, .. ScenePrograms.InterpolatedColor];
+        void Frame(int index, bool more)
+        {
+            host.NoteFlipForCompilingDraws();
+            var clear = Target(index == 1 && what == KeptCase.ColorMissedAFrame ? other : target).DepthControl(true, true, CompareFunc.Always);
+            clear.Context[Cx.DbRenderControl] = index != 0 && what == KeptCase.DepthKept ? 0u : 1u;
+            var pm4 = rig.DrawMesh(new ScenePm4(), clear, SceneDraws.Quad(0.5f, 1, 0, 0));
+            rig.Submit(more ? rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, 0, 1, 0), pixelProgram: paddedColor) : pm4);
+        }
+
+        for (var frame = 0; frame < MetalRenderHost.RebuiltFrames; frame++)
+        {
+            Frame(frame, more: false);
+        }
+
+        var waitsBefore = host.CompilingDrawCounters.Waits;
+        host.PipelineCompiler.Gate = gate;
+        Frame(MetalRenderHost.RebuiltFrames, more: true);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal((leftOut ? 1L : 0L, leftOut ? 0L : 1L), (host.CompilingDrawCounters.Skipped, host.CompilingDrawCounters.Waits - waitsBefore));
+        var picture = SceneDraws.Pixel(rig.ReadImage(target, size, size), size, size / 2, size / 4);
+        gate.Set();
+        if (!leftOut)
+        {
+            return;
+        }
+
+        Assert.Equal(red, picture);
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            Frame(MetalRenderHost.RebuiltFrames, more: true);
+            return SceneDraws.Pixel(rig.ReadImage(target, size, size), size, size / 2, size / 4) != red;
+        }, Patience));
+        Assert.Empty(rig.Fatals);
+    }
+
+    // A draw without a colour target may fill a shadow map that is kept: it waits, though every frame clears that depth.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADepthOnlyDrawIsLeftOutInWideModeAlone(bool wide)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.AsynchronousGraphics = true;
+        rig.Host.AsynchronousKeptTargets = true;
+        rig.Host.AsynchronousWide = wide;
+        Assert.True(rig.Host.LeavesOutDepthWritesWhileCompiling);
+        Assert.Equal(wide, rig.Host.LeavesOutDepthOnlyWhileCompiling);
     }
 
     // Without wide mode the same target, never cleared, waits for the pipeline.
