@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -66,6 +67,72 @@ public sealed class StoredDescriptorSceneTests(ITestOutputHelper output) : Scene
 
         Assert.Equal((Untouched, 123u, Descriptors.Lo(after)),
             (rig.Read<uint>(before, 1)[0], rig.Read<uint>(after, 1)[0], rig.Read<uint>(record + 16, 1)[0]));
+    }
+
+    // A record that holds an offset into itself. s[0:1] the record; the dword at record + 16 becomes 128 and is loaded back, and the
+    // V# 123 is stored through is the record's address plus that offset.
+    private static readonly uint[] StoreThroughStoredOffset =
+    [
+        0xBE840300,                // s_mov_b32 s4, s0
+        0x8805FF01, 0x00040000,    // s_or_b32 s5, s1, 0x40000
+        0xBE8603C0,                // s_mov_b32 s6, 64
+        0xBE8703FF, 0x00016204,    // s_mov_b32 s7, 0x16204
+        0x7E0402FF, 0x00000080,    // v_mov_b32_e32 v2, 128
+        0xE0700010, 0x80010200,    // buffer_store_dword v2, off, s[4:7], 0 offset:16
+        0xBBFD0000,                // s_waitcnt_vscnt null, 0x0
+        0xF4800000, 0x00000000,    // s_dcache_inv
+        0xF4000200, 0xFA000010,    // s_load_dword s8, s[0:1], 0x10
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0x80080008,                // s_add_u32 s8, s8, s0
+        0x82090180,                // s_addc_u32 s9, 0, s1
+        0x8809FF09, 0x00040000,    // s_or_b32 s9, s9, 0x40000
+        0xBE8A0381,                // s_mov_b32 s10, 1
+        0xBE8B03FF, 0x00016204,    // s_mov_b32 s11, 0x16204
+        0x7E0602FF, 0x0000007B,    // v_mov_b32_e32 v3, 123
+        0xE0700000, 0x80020300,    // buffer_store_dword v3, off, s[8:11], 0
+        0xBF810000,                // s_endpgm
+    ];
+
+    // With the planner as the Metal backend sets it up (MetalGpuBackend.ConfigureSharedGpuCode), which the scene rig does not do,
+    // and as it is by default.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoreGoesThroughAnAddressMadeOfAStoredOffset(bool addressWordsAreMemory)
+    {
+        var configured = ResourceTracker.UnvalidatedAddressWordsAreMemory;
+        ResourceTracker.UnvalidatedAddressWordsAreMemory = addressWordsAreMemory;
+        try
+        {
+            StoreThroughAStoredOffset();
+        }
+        finally
+        {
+            ResourceTracker.UnvalidatedAddressWordsAreMemory = configured;
+        }
+    }
+
+    private void StoreThroughAStoredOffset()
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+
+        var record = rig.Memory.Allocate(256, 256);
+        rig.Memory.Write<uint>(record, Enumerable.Repeat(Untouched, 64).ToArray());
+        rig.Memory.Write<uint>(record + 16, [64u]);
+
+        var state = new SceneState(1, 1);
+        state.Context.Clear();
+        state.Uconfig.Clear();
+        state.ComputeShader(rig.Program(StoreThroughStoredOffset), 1, 1, 1, [Descriptors.Lo(record), Descriptors.Hi(record)]);
+        var pm4 = new ScenePm4();
+        state.Emit(pm4).DispatchDirect(1, 1, 1, 0x8001u);
+        pm4.Event(ScenePm4.EventCsPartialFlush);
+        rig.Submit(pm4);
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal((Untouched, 123u, 128u),
+            (rig.Read<uint>(record + 64, 1)[0], rig.Read<uint>(record + 128, 1)[0], rig.Read<uint>(record + 16, 1)[0]));
     }
 
     // s[0:3] the record's V#, s[4:7] the result's, s8 a store offset, s9 the value stored. The record starts with a T#, which is

@@ -13,6 +13,12 @@ using SharpEmu.ShaderCompiler.Vulkan;
 
 const ulong ProgramAddress = 0x100000;
 
+// The corpus commands plan and translate a game's shaders as the Metal host does (MetalGpuBackend).
+if (args.Length >= 1 && args[0].TrimStart('-').StartsWith("corpus", StringComparison.Ordinal))
+{
+    ResourceTracker.UnvalidatedAddressWordsAreMemory = false;
+}
+
 if (args.Length >= 1 && string.Equals(args[0], "corpus", StringComparison.Ordinal))
 {
     Environment.ExitCode = CorpusCommand.Run(args[1..]);
