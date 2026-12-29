@@ -55,6 +55,33 @@ public static partial class KernelMemoryCompatExports
         return direct & ~(OrbisPageSize - 1);
     }
 
+    /// <summary>
+    /// Makes sure that the title can still allocate a block of direct memory, and adds one to its budget if it cannot.
+    /// For memory the title needs only because the emulator has it do something a PS5 does not. It has to be called when
+    /// the title asks for the size of the block: a title may take all the direct memory there is at start-up, however much
+    /// that is.
+    /// </summary>
+    internal static void EnsureDirectMemory(ulong length, ulong alignment)
+    {
+        lock (_memoryGate)
+        {
+            if (_directAllocations.TryFindAvailableRange(0, _directMemoryBudget, alignment, out _, out var free) && free >= length)
+                return;
+
+            var direct = AlignUp(_directMemoryBudget, alignment) + AlignUp(length, OrbisPageSize);
+            if (direct > GuestMemoryLayout.BackingBytes - _flexibleMemoryBudget)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] Direct memory cannot grow by 0x{length:X} bytes: 0x{_directMemoryBudget:X} are in use and the backing is full.");
+                return;
+            }
+
+            _directAllocations.GrowTo(direct);
+            _directMemoryBudget = direct;
+            Console.Error.WriteLine($"[LOADER][INFO] Direct memory grows to 0x{direct:X}: the title has none left for the upscaler.");
+        }
+    }
+
     // Applies the title budget before the title allocates anything. A null or zero size keeps
     // the default; a size the backing object cannot hold beside direct memory is clamped.
     public static void ConfigureMemoryBudget(ulong? flexibleMemorySize)

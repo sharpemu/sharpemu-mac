@@ -24,6 +24,10 @@ public sealed partial record GamePatch(
 {
     public string PatchVersion { get; init; } = string.Empty;
     public bool Recommended { get; init; }
+
+    /// <summary>What the upscaler outputs, for an upscaling entry; null for any other patch.</summary>
+    public (uint Width, uint Height)? UpscaledSize { get; init; }
+
     public bool IsPatternVersion => string.Equals(AppVersion, "mask", StringComparison.OrdinalIgnoreCase);
 
     public bool MatchesVersion(string? version) =>
@@ -61,7 +65,7 @@ public sealed partial record GamePatch(
             if (number is { } known) value.Value = known.ToString(CultureInfo.InvariantCulture);
         }
 
-        return Parse(fileName, metadata);
+        return Parse(fileName, metadata) with { UpscaledSize = (plan.OutputWidth, plan.OutputHeight) };
     }
 
     internal static GamePatch Parse(string fileName, XElement metadata)

@@ -75,4 +75,21 @@ public sealed class SuperResolutionSettingsTests
         Assert.Equal(SuperResolutionBackend.MetalFxTemporal, SuperResolutionSettings.Choose(SuperResolutionUpscaler.Auto, HostSystemInfo.GpuVendor));
         Assert.False(SuperResolutionSettings.WantsDlss);
     }
+
+    // On a Retina screen the plan was made for every pixel of the panel, 3600x2024, while the game had a 1080p display.
+    [Theory]
+    [InlineData(3600, 2252, 1920u, 1080u, 1280u, 720u, 1920u, 1080u)]
+    [InlineData(3600, 2252, 3840u, 2160u, 2432u, 1368u, 3600u, 2024u)]
+    [InlineData(1280, 720, 1920u, 1080u, 832u, 468u, 1280u, 720u)]
+    [InlineData(0, 0, 1920u, 1080u, 1280u, 720u, 1920u, 1080u)]
+    public void ThePlanIsForTheScreenButNotMoreThanTheGamesDisplay(
+        int screenWidth, int screenHeight, uint guestWidth, uint guestHeight, uint renderWidth, uint renderHeight, uint outputWidth, uint outputHeight)
+    {
+        (int, int)? screen = screenWidth == 0 ? null : (screenWidth, screenHeight);
+        var (width, height) = SuperResolutionSettings.PlannedDisplay(screen, (guestWidth, guestHeight));
+
+        Assert.Equal(
+            new SuperResolutionPlan(renderWidth, renderHeight, outputWidth, outputHeight),
+            SuperResolutionPlan.Create(SuperResolutionQuality.Quality, width, height, 3840, 2160));
+    }
 }

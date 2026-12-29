@@ -24,6 +24,21 @@ public sealed class DirectMemoryAllocationMapTests
     }
 
     [Fact]
+    public void AddedMemoryJoinsAFreeRangeAtTheEnd()
+    {
+        var allocations = new DirectMemoryAllocationMap(64);
+        Allocate(allocations, 0, 48);
+        allocations.GrowTo(96);
+        Assert.Equal(96UL, allocations.Capacity);
+        Assert.Equal(48UL, allocations.AvailableBytes);
+        Assert.Equal((48UL, 48UL), allocations.FreeRangeContaining(80));
+        Allocate(allocations, 48, 48);
+        allocations.GrowTo(128);
+        Assert.Equal((96UL, 32UL), allocations.FreeRangeContaining(96));
+        Assert.Throws<ArgumentOutOfRangeException>(() => allocations.GrowTo(128));
+    }
+
+    [Fact]
     public void AvailableQuerySelectsLargestAlignedSpanAndKeepsFirstTie()
     {
         var allocations = new DirectMemoryAllocationMap(64);

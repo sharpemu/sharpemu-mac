@@ -6,6 +6,7 @@ using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Upscaling;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Libs.Psml;
@@ -416,6 +417,13 @@ public static partial class PsmlExports
         if (requirement == 0)
         {
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        }
+
+        // On a PS5 Pro the title has memory left for this. In PS5 mode it asks because a patch makes it, and it may hold
+        // all of a PS5's memory already.
+        if (!ConsoleHardware.IsPro && SuperResolutionSettings.Enabled)
+        {
+            KernelMemoryCompatExports.EnsureDirectMemory(PhysicalBlockSize * PhysicalBlockCount, PhysicalBlockAlignment);
         }
 
         if (!ctx.TryWriteUInt64(requirement, PhysicalBlockSize) ||

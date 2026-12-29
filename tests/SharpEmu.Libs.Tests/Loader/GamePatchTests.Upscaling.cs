@@ -68,6 +68,8 @@ public sealed partial class GamePatchTests
             (width, height) => SuperResolutionPlan.Create(SuperResolutionQuality.Dlaa, 2560, 1440, width, height)));
 
         Assert.NotEqual(quality.Id, dlaa.Id);
+        Assert.Equal((2560u, 1440u), quality.UpscaledSize);
+        Assert.Null(Assert.Single(Repository.Load("PPSA00001")).UpscaledSize);
     }
 
     [Theory]

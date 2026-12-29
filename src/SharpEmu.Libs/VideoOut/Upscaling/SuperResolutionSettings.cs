@@ -198,19 +198,23 @@ public static class SuperResolutionSettings
 
     public static SuperResolutionPlan CreatePlan(SuperResolutionQuality quality, uint gameWidth, uint gameHeight)
     {
-        if (HostVideoHost.QueryDisplaySize() is not var (displayWidth, displayHeight))
-        {
-            (displayWidth, displayHeight) = ((int)gameWidth, (int)gameHeight);
-            Console.Error.WriteLine($"[PSSR][WARN] The display's size is unknown; upscaling is planned for the game's own {gameWidth}x{gameHeight}.");
-        }
-
-        var plan = SuperResolutionPlan.Create(quality, (uint)displayWidth, (uint)displayHeight, gameWidth, gameHeight);
+        var (displayWidth, displayHeight) = PlannedDisplay(HostVideoHost.QueryDisplaySize(), HostVideoHost.CurrentOptions.GuestDisplaySize);
+        var plan = SuperResolutionPlan.Create(quality, displayWidth, displayHeight, gameWidth, gameHeight);
         Plan = plan;
         Console.Error.WriteLine(
             $"[PSSR][INFO] {Backend} {quality} for a {displayWidth}x{displayHeight} display: the game renders " +
             $"{plan.RenderWidth}x{plan.RenderHeight}, the upscaler outputs {plan.OutputWidth}x{plan.OutputHeight}.");
         return plan;
     }
+
+    /// <summary>
+    /// The display the upscaler works for: the screen, but not more than the game is told it has. That one is 1080p unless
+    /// the user asks for more, and the pixels of a Retina screen are over three times as many.
+    /// </summary>
+    internal static (uint Width, uint Height) PlannedDisplay((int Width, int Height)? screen, (uint Width, uint Height) guest) =>
+        screen is var (width, height)
+            ? (Math.Min((uint)Math.Max(width, 1), guest.Width), Math.Min((uint)Math.Max(height, 1), guest.Height))
+            : guest;
 }
 
 public static class SuperResolutionStartup
