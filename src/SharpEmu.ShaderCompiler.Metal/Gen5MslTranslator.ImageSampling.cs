@@ -338,6 +338,34 @@ public static partial class Gen5MslTranslator
                 : Temp("float", $"0.5f * log2(max(dot({x}, {x}), dot({y}, {y})))");
         }
 
+        // A compute sample or gather that names no level, and gives no derivatives to make one of.
+        private bool TakesLevelFromLanes(Gen5ImageOp flags) =>
+            _stage == Gen5MslStage.Compute && HasRealWaveLanes &&
+            (flags & (Gen5ImageOp.Derivatives | Gen5ImageOp.LodZero | Gen5ImageOp.Lod)) == 0;
+
+        // The hardware samples four consecutive lanes of a wave as a 2x2 quad whatever the stage, so a compute sample that
+        // names no level takes it from the differences between lanes 4n and 4n+1 (x) and 4n and 4n+2 (y), as upstream's
+        // ComputeQuadGradients does. A quad never crosses the halves of a wave64. The registers of a lane that is off
+        // in EXEC still count, as on the hardware; one that was never launched has none, and its difference is zero.
+        // A bias scales both differences by 2^bias, as for the derivatives an instruction gives.
+        private (string X, string Y) LaneQuadGradients(string coordinates, MslImageClass imageClass, string? bias)
+        {
+            var type = imageClass.SpatialComponents == 1 ? "float" : imageClass.FloatCoordinateType;
+            var first = Temp("uint", "sharpemu_lane & 28u");
+            var launched = Temp("uint", $"sharpemu_ballot(true) >> {first}");
+            var origin = Temp(type, $"simd_shuffle({coordinates}, (ushort)(({launched} & 1u) != 0u ? {first} : (sharpemu_lane & 31u)))");
+            var scale = bias is null ? null : Temp("float", $"metal::exp2({bias})");
+            string Toward(uint lane)
+            {
+                var present = Temp("bool", $"({launched} & {1u | (1u << (int)lane)}u) == {1u | (1u << (int)lane)}u");
+                var other = Temp(type, $"simd_shuffle({coordinates}, (ushort)({present} ? {first} + {lane}u : (sharpemu_lane & 31u)))");
+                var difference = $"({present} ? {other} - {origin} : {type}(0.0f))";
+                return Temp(type, scale is null ? difference : $"{difference} * {scale}");
+            }
+
+            return (Toward(1), Toward(2));
+        }
+
         private string NearestMip(string level, string texture) =>
             Temp("uint", $"min((uint)max(rint({level}), 0.0f), {texture}.get_num_mip_levels() - 1u)");
 
@@ -469,9 +497,17 @@ public static partial class Gen5MslTranslator
 
             var coordinates = SampleCoordinates(image, address, imageClass);
             var layerArgument = SampleLayerArgument(image, address, imageClass, texture);
-            // Implicit-LOD and bias sampling need the derivatives a fragment quad provides,
-            // so Metal only offers them in a fragment function. Outside one the level is
-            // explicit, which is what the SPIR-V backend does for the same reason.
+            var fromLanes = TakesLevelFromLanes(flags) && !unorm;
+            if (fromLanes)
+            {
+                var levelBias = samplerBias is null ? hasBias ? bias : null : hasBias ? $"{bias} + {samplerBias}" : samplerBias;
+                (gradientX, gradientY) = LaneQuadGradients(coordinates, imageClass, levelBias);
+                hasGradients = true;
+            }
+
+            // Implicit-LOD and bias sampling need the derivatives a fragment quad provides, so Metal only offers them
+            // in a fragment function. A compute sample takes them from its lanes (LaneQuadGradients); in the other
+            // stages the level is explicit, which is what the SPIR-V backend does for the same reason.
             // Unnormalized coordinates address mip 0 only: the level is forced to zero.
             var useGradients = hasGradients && !unorm;
             var explicitLod = unorm || hasGradients || hasZeroLod || hasLod || _stage != Gen5MslStage.Pixel;
@@ -558,7 +594,9 @@ public static partial class Gen5MslTranslator
                     ? lod
                     : _stage == Gen5MslStage.Pixel && imageClass.SupportsSampleLod
                         ? Temp("float", $"{texture}.calculate_clamped_lod({samplerName}, {(spatialComponents == 1 ? $"float2({coordinates}, 0.5f)" : coordinates)})")
-                        : "0.0f";
+                        : fromLanes && imageClass.SupportsSampleLod
+                            ? GradientLod(texture, imageClass, gradientX, gradientY)
+                            : "0.0f";
                 (coordinates, var nativeOffset) = SplitSampleOffset(
                     coordinates, offset, imageClass, texture, NearestMip(foldLevel, texture));
                 offsetArgument = $", {nativeOffset}";
@@ -842,8 +880,8 @@ public static partial class Gen5MslTranslator
             var oneDimensional = imageClass.SpatialComponents == 1;
             var planar = oneDimensional ? Temp("float2", $"float2({coordinates}, 0.5f)") : coordinates;
 
-            // The float level, or null for level zero. Outside a fragment function there are
-            // no quad derivatives: the computed LOD is that of a zero gradient, below every level.
+            // The float level, or null for level zero. A compute gather computes its level from its lanes; in the other
+            // stages without derivatives it is that of a zero gradient, below every level.
             string? level = null;
             if (!image.Unorm && (flags & Gen5ImageOp.LodZero) == 0)
             {
@@ -854,6 +892,11 @@ public static partial class Gen5MslTranslator
                 else if (_stage == Gen5MslStage.Pixel)
                 {
                     level = Temp("float", $"{texture}.calculate_unclamped_lod({samplerName}, {planar}) + {bias}");
+                }
+                else if (TakesLevelFromLanes(flags) && imageClass.SupportsSampleLod)
+                {
+                    var (gradientX, gradientY) = LaneQuadGradients(coordinates, imageClass, null);
+                    level = Temp("float", $"{GradientLod(texture, imageClass, gradientX, gradientY)} + {bias}");
                 }
 
                 // The S# LOD_BIAS raises the given or computed LOD, as for a sample.

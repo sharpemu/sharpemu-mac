@@ -244,11 +244,12 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
         Assert.Contains(">> 3u) << 1u)", shader.Source);
     }
 
-    // The _CL clamp: with an explicit LOD (a compute stage has no derivatives) the clamp raises the LOD itself, as
-    // upstream's SPIR-V takes FMax(lod, minLod) and drops the MinLod operand; with implicit derivatives it is the
-    // sample's min_lod_clamp.
+    // The _CL clamp: with an explicit LOD (a vertex stage has no derivatives) the clamp raises the LOD itself, as
+    // upstream's SPIR-V takes FMax(lod, minLod) and drops the MinLod operand; with implicit derivatives, those of a
+    // compute lane's quad or given ones it is the sample's min_lod_clamp.
     [Theory]
-    [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute, false)]
+    [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Vertex, false)]
+    [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute, true)]
     [InlineData("ImageSampleCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, true)]
     [InlineData("ImageSampleDCl", SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute, true)]
     public void AClampWithAnExplicitLodRaisesTheLevelInsteadOfClampingTheSample(string opcode,
@@ -355,7 +356,8 @@ public sealed class MslImageDimensionTests(ITestOutputHelper output)
     {
         // S# word 0 DEPTH_COMPARE_FUNC (bits 14:12) = 3, less-or-equal.
         Assert.True(Gen5ImageFixtures.TryCompile(opcode, Gen5ImageFixtures.ImageType2D, out var shader, out var error,
-            samplerWords: [3u << 12, 0, 0, 0]), error);
+            stage: SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, samplerWords: [3u << 12, 0, 0, 0]), error);
+        // A compute sample without a level has gradients of its own (its lanes' differences): a pixel one only those it reads.
         Assert.Equal(gradients, shader!.Source.Contains("gradient2d(", StringComparison.Ordinal));
         // A colour-format image compares the filtered value with the S# function it reads
         // at run time (RuntimeDepthCompare), so the reference shows up in the function-mask
