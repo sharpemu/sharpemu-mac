@@ -178,7 +178,8 @@ public sealed class GuestPageTrackerTests : IDisposable
     [NativePageProtectionFact]
     public void ADirtyRunExtendsAroundTheRequestWithinTheBoundsAndTheBudget()
     {
-        var address = Allocate(8);
+        // A run ends with its tracking block, so the pages may not lie across the end of one.
+        var address = AllocateAligned(Page * 8, Page * 8);
         Assert.True(_tracker.HasCpuDirtyPages(address, Page * 8));
         _tracker.ForEachUploadRange(address + Page * 6, Page * 2, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
 
