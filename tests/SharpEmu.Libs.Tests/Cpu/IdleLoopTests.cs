@@ -319,6 +319,109 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }
     }
 
+    // A round that makes a work call never sleeps, so whoever looks for its reason must be able to see the loop. Translated
+    // code shows a thread at a jump or a call back, and most of those of such a round lead to the stubs.
+    [GuestExecutionFact]
+    public Task EveryLookAtAnInstalledLoopSeesTheLoop() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(EveryLookAtAnInstalledLoopSeesTheLoop), LookAtAnInstalledLoop);
+
+    private void LookAtAnInstalledLoop()
+    {
+        const int stopOffset = 32;
+        const int looks = 2000;
+        // The stubs of a first call make their room above it. The loop goes above that, so that its calls go back to its stubs.
+        var first = Assemble(static a =>
+        {
+            var call = a.CreateLabel();
+            var target = a.CreateLabel();
+            a.Label(ref call);
+            a.call(target);
+            a.Label(ref target);
+            a.ret();
+            return [call];
+        });
+        Assert.True(IdleWaitHooks.TryInstall(new IdleLoop(2, [first[0]], []), IdleWaitHooks.SingleWaiter));
+        var stubs = StubOf(first[0]);
+        var code = (byte*)DirectExecutionBackend.TryAllocateNear(stubs + CodeBytes * 256, CodeBytes);
+        Assert.True((ulong)code > stubs);
+        var calls = AssembleAt(code, a =>
+        {
+            var again = a.CreateLabel();
+            var wait = a.CreateLabel();
+            var work = a.CreateLabel();
+            var poll = a.CreateLabel();
+            a.push(rbx);
+            a.mov(rbx, (ulong)_data);
+            a.Label(ref again);
+            a.nop();
+            a.Label(ref wait);
+            a.call(poll);
+            a.nop();
+            a.Label(ref work);
+            a.call(poll);
+            a.cmp(__dword_ptr[rbx + stopOffset], 0);
+            a.je(again);
+            a.pop(rbx);
+            a.ret();
+            a.Label(ref poll);
+            a.mov(rax, __qword_ptr[rbx + WorkOffset]);
+            a.ret();
+            return [wait, work];
+        });
+        Assert.True(IdleWaitHooks.TryInstall(new IdleLoop(20, [calls[0]], [calls[1]]), IdleWaitHooks.SingleWaiter));
+        Assert.All(calls, call => Assert.True(StubOf(call) < call));
+        var threadId = 0;
+        var entry = (nint)code;
+        var spinner = new Thread(() =>
+        {
+            Volatile.Write(ref threadId, unchecked((int)DirectExecutionPlatform.Current.CurrentThreadId));
+            _caller.Call(entry);
+        });
+        spinner.Start();
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
+            using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
+            Assert.NotNull(handle);
+            var thread = new IdleThreadMonitor.GuestThread(threadId, 0, 0, 0, "test spinner");
+            IReadOnlyList<(ulong, ulong)> ranges = [((ulong)code, _codeEnd)];
+            var monitor = new IdleThreadMonitor(() => [thread], () => ranges, uint.MaxValue);
+            // Its first round attaches the thread to the stubs, once.
+            Assert.True(
+                SpinWait.SpinUntil(() => IdleWaitHooks.IsInUse && monitor.FindLoop(thread, handle, out _) is not null, 5000),
+                "the loop was never seen");
+            var refused = new Dictionary<string, int>();
+            var seen = 0;
+            for (var look = 0; look < looks; look++)
+            {
+                var loop = monitor.FindLoop(thread, handle, out var reason);
+                if (loop is not null)
+                {
+                    Assert.Contains(calls[0], loop.WaitCalls);
+                    Assert.Contains(calls[1], loop.RoundCalls);
+                    seen++;
+                }
+                else
+                {
+                    refused[reason] = refused.GetValueOrDefault(reason) + 1;
+                }
+            }
+
+            // A thread that the host has not run for a while does not answer.
+            refused.Remove(IdleThreadMonitor.NoRegisters);
+            Assert.Empty(refused);
+            Assert.InRange(seen, looks / 2, looks);
+        }
+        finally
+        {
+            Volatile.Write(ref *(int*)(_data + stopOffset), 1);
+            spinner.Join();
+            HostMemory.Free(code, 0, HostMemory.MEM_RELEASE);
+        }
+
+        static ulong StubOf(ulong call) => call + 5 + (ulong)(long)*(int*)(call + 1);
+    }
+
     // The whole way: a thread that polls for work takes up a core, is found, proven to wait and put to sleep, and still
     // does every piece of work it is given.
     [GuestExecutionFact]
@@ -678,14 +781,16 @@ public sealed unsafe class IdleLoopTests : IDisposable
         return 0;
     }
 
-    private ulong[] Assemble(Func<Assembler, Label[]> emit)
+    private ulong[] Assemble(Func<Assembler, Label[]> emit) => AssembleAt(_code, emit);
+
+    private ulong[] AssembleAt(byte* code, Func<Assembler, Label[]> emit)
     {
         var a = new Assembler(64);
         var labels = emit(a);
         using var stream = new MemoryStream();
-        var result = a.Assemble(new StreamCodeWriter(stream), (ulong)_code, BlockEncoderOptions.ReturnNewInstructionOffsets);
-        stream.ToArray().CopyTo(new Span<byte>(_code, CodeBytes));
-        _codeEnd = (ulong)_code + (ulong)stream.Length;
+        var result = a.Assemble(new StreamCodeWriter(stream), (ulong)code, BlockEncoderOptions.ReturnNewInstructionOffsets);
+        stream.ToArray().CopyTo(new Span<byte>(code, CodeBytes));
+        _codeEnd = (ulong)code + (ulong)stream.Length;
         return labels.Select(label => result.GetLabelRIP(label)).ToArray();
     }
 }

@@ -24,6 +24,8 @@ internal sealed class IdleThreadMonitor(
     /// <summary>SHARPEMU_LOG_IDLE_THREADS=1 says why a busy thread was not taken for a waiting one, and counts the sleeps.</summary>
     internal const string LogEnvironmentVariable = "SHARPEMU_LOG_IDLE_THREADS";
 
+    internal const string NoRegisters = "its registers cannot be read";
+
     private const int PeriodsPerSleepReport = 100;
     private const int StopMilliseconds = 2000;
 
@@ -127,22 +129,31 @@ internal sealed class IdleThreadMonitor(
         suspect.Backoff = Math.Min(suspect.Backoff * 2, LongestBackoffPeriods);
     }
 
-    private bool TryHandle(in GuestThread thread, DirectExecutionBackend.HostThreadHandle handle)
+    /// <summary>The loop in which a thread waits, or null and why it does not.</summary>
+    internal IdleLoop? FindLoop(in GuestThread thread, DirectExecutionBackend.HostThreadHandle handle, out string reason)
     {
         var state = new GuestMachineState();
         if (!DirectExecutionBackend.TryCaptureGuestState(handle, state))
         {
-            return Refuse(thread, "its registers cannot be read");
+            reason = NoRegisters;
+            return null;
         }
 
+        // Translated code shows a thread at a jump or a call back. The calls of an installed loop often go back to their stubs.
+        state.InstructionPointer = IdleWaitHooks.ResolveTarget(state.InstructionPointer);
         if (!IsGuestCode(state.InstructionPointer))
         {
-            return Refuse(thread, "it runs host code");
+            reason = "it runs host code";
+            return null;
         }
 
         var stack = thread.StackAround(state.StackPointer);
-        var loop = IdleLoopProver.Prove(CreateMachine(thread, state), stack.Start, stack.End, out var reason);
-        if (loop is null)
+        return IdleLoopProver.Prove(CreateMachine(thread, state), stack.Start, stack.End, out reason);
+    }
+
+    private bool TryHandle(in GuestThread thread, DirectExecutionBackend.HostThreadHandle handle)
+    {
+        if (FindLoop(thread, handle, out var reason) is not { } loop)
         {
             return Refuse(thread, reason);
         }
