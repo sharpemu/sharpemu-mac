@@ -237,6 +237,10 @@ public static class LiveSwitches
     // The command thread submits no resolution for a draw it expects to repeat (AgcExports.DeferWholeDraw).
     public static readonly LiveSwitch DrawRepeatWithoutJobs = Add(Flag("SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS"));
 
+    // A draw that differs from the one before it in the user data alone is encoded from that one's template, with the stages
+    // whose buffers or table differ bound again (DrawDelta.DeltaMode order).
+    public static readonly LiveSwitch DrawDelta = Add(Verified("SHARPEMU_DRAW_DELTA"));
+
     // Whether a program resolution made ahead of its draw or dispatch still stands at its take. Both are read on the
     // worker alone, at the take or while a dispatch is consumed: what the resolving thread records does not depend on them.
     public static readonly LiveSwitch TakeOwnedShortcut = Add(Verified("SHARPEMU_TAKE_OWNED_SHORTCUT"));

@@ -609,6 +609,7 @@ public static partial class AgcExports
                 {
                     RepeatVerification? repeatVerification = null;
                     _followsRepeatable = false;
+                    _deltaTake = DeltaTake.NotAsked;
                     if (DrawRepeat.Mode != DrawRepeat.RepeatMode.Off && _recorder is not null &&
                         TryRepeatPendingDraw(draw, out repeatVerification))
                     {
@@ -624,11 +625,18 @@ public static partial class AgcExports
                     RecordKnownColorTargets(draw.State, draw.Banks);
                     if (_parallel is not null)
                     {
-                        _parallel.Current = draw.Job;
+                        // A job gives its result once: a delta that asked for it leaves the full path the programs it took, or a
+                        // resolution of its own.
+                        _parallel.Current = _deltaTake == DeltaTake.NotAsked ? draw.Job : null;
                     }
 
                     var arguments = EnterArgumentWindow(draw.Arguments);
                     OfferPreviousPrograms(draw);
+                    if (_deltaTake == DeltaTake.Taken)
+                    {
+                        _executor!.CarryTakenPrograms(draw.Banks);
+                    }
+
                     _directCandidate = draw.Candidate;
                     try
                     {

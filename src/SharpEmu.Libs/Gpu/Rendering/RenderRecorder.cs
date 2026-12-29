@@ -950,6 +950,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var pixelTable = false;
         var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput, in emission,
             out vertexTable, out pixelTable);
+        LastReplay = new ReplayOutcome(replayCandidate, false, vertexTable, pixelTable);
         // One that repeats an earlier draw instead of the last (DrawRecipes) is drawn the same way, for the same reasons.
         var recipe = replayCandidate || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
         var expectedRecipe = DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify ? recipe : null;
@@ -1033,6 +1034,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw, vertexTable, pixelTable, recipe))
         {
             issuedRun = record.IndirectOffsets is not null;
+            LastReplay = LastReplay with { Replayed = true };
             return;
         }
 

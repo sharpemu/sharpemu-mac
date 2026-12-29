@@ -33,6 +33,9 @@ internal sealed partial class RenderRecorder
     private IndexSource _repeatIndex;
     private bool _repeatSetBindDebug;
     private bool _repeatSetAutoDebug;
+    // The pipeline the draw was drawn with and the interpolator words it was found by, for a delta (DrawDelta).
+    private PipelineHandle _repeatPipeline;
+    private uint[] _repeatInterpolators = [];
 
     // Templates armed so far (CommandStreamTranslation: the draw it ran armed one).
     internal long RepeatArms { get; private set; }
@@ -82,6 +85,8 @@ internal sealed partial class RenderRecorder
         _repeatIndex = record.Index;
         _repeatSetBindDebug = record.SetBindDebug;
         _repeatSetAutoDebug = record.SetAutoDebug;
+        _repeatPipeline = _pipeline.Handle;
+        _repeatInterpolators = state.PixelActive ? pixelInput.InterpolatorSettings : [];
         _repeatArmed = true;
         RepeatArms++;
     }

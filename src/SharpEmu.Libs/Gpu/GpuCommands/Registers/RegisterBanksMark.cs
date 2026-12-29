@@ -11,6 +11,10 @@ internal readonly struct RegisterBanksMark(RegisterBanks? banks)
 
     public bool IsNone => banks is null;
 
+    public bool IsSameAs(in RegisterBanksMark other) => banks is not null && ReferenceEquals(other.Banks, banks) && other._serial == _serial;
+
+    private RegisterBanks? Banks => banks;
+
     public bool Is(RegisterBanks? other) =>
         other is not null && ReferenceEquals(other, banks) && other.SnapshotSerial == _serial;
 }

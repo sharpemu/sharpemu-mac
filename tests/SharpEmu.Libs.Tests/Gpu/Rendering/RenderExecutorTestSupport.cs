@@ -724,6 +724,11 @@ internal sealed class RecordingRenderHost : IRenderHost
     // Draw replay: off unless a test asks for it, so the draws of other tests take the full path as before.
     public bool AcceptDrawReplay { get; set; }
 
+    // Whether a recorded draw may arm the repeat's template (the host cannot encode one: CheckDrawRepeat refuses).
+    public bool AcceptDrawRepeat { get; set; }
+
+    public bool ArmDrawRepeat() => AcceptDrawRepeat;
+
     public bool ReplaysTableDraws { get; set; }
 
     void IRenderHost.SealDrawReplay() => Calls.Add("seal_draw");

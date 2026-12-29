@@ -702,18 +702,12 @@ public sealed partial class RenderExecutor
 
         TraceDrawState(submitId, banks, in draw, in state);
         var indirect = arguments.OffsetSource == DrawOffsetSource.IndirectArguments;
-        // An offset the indirect packet passes in a named register is 0 in the arguments; a fetch the host replaced adds it
-        // from that register (ResolveVertexOffset(0, ...) and ResolveInstanceOffset are 0 for a program that fetches itself).
-        var vertexOffset = indirect
-            ? arguments.BaseVertex + (arguments.BaseVertexInRegister ? ResolveVertexOffset(0, state.Programs.VertexInput) : 0)
-            : ResolveVertexOffset(userConfig.IndexOffset, state.Programs.VertexInput) + arguments.BaseVertex;
+        var (vertexOffset, firstInstance) = ResolveIndexedOffsets(userConfig.IndexOffset, in arguments, state.Programs.VertexInput);
         var emission = new DrawEmission(
             true,
             vertexOffset,
             0,
-            indirect
-                ? arguments.FirstInstance + (arguments.FirstInstanceInRegister ? ResolveInstanceOffset(state.Programs.VertexInput) : 0)
-                : ResolveInstanceOffset(state.Programs.VertexInput),
+            firstInstance,
             arguments.IndirectArgumentsAddress,
             arguments.UnboundedIndexBuffer ? uint.MaxValue : arguments.IndexCount,
             triangleListIndices);

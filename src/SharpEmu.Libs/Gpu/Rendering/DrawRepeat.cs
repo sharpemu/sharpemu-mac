@@ -52,6 +52,8 @@ public static class DrawRepeat
     {
         // Not a candidate: another draw kind or no draw just before.
         NotAdjacent,
+        // Other registers. One that differs in the user data alone may still be drawn as a delta (DrawDelta), and is not
+        // counted here then.
         OtherBanks,
         OtherKind,
         // One of the two is direct and the other indirect, or a run of indirect draws in one item.
@@ -140,6 +142,9 @@ public static class DrawRepeat
     /// <summary>The place entry that names the open submission.</summary>
     public const string SubmissionEntry = PlacePrefix + "submission";
 
+    /// <summary>The value of an entry a delta binds again (IRenderHost.DescribeDrawDeltaState): the full path's is not compared.</summary>
+    public static readonly object Rebound = new();
+
     internal static void NoteVerified(bool apart)
     {
         _verified.Increment();
@@ -153,7 +158,8 @@ public static class DrawRepeat
     /// What differs between the state a repeat stands on and the state its full path left (verify). The full path may
     /// commit the open command buffer before it records (the stream's caps, a flush the preparation asks for); a repeat
     /// leaves that to the next draw. The place entries then differ and say nothing about the state, so they are compared
-    /// only within one submission; <paramref name="apart"/> says that they were not. Everything else is compared always.
+    /// only within one submission; <paramref name="apart"/> says that they were not. Everything else is compared always,
+    /// but for an entry a delta binds again without knowing its value (<see cref="Rebound"/>).
     /// </summary>
     internal static List<string> StateDifferences(IReadOnlyList<(string Name, object? Value)> repeat,
         IReadOnlyList<(string Name, object? Value)> full, out bool apart)
@@ -177,7 +183,7 @@ public static class DrawRepeat
             {
                 differences.Add($"entry {index}: {full[index].Name} != {repeat[index].Name}");
             }
-            else if (!Equals(full[index].Value, repeat[index].Value) &&
+            else if (!ReferenceEquals(repeat[index].Value, Rebound) && !Equals(full[index].Value, repeat[index].Value) &&
                      !(apart && full[index].Name.StartsWith(PlacePrefix, StringComparison.Ordinal)))
             {
                 differences.Add($"{full[index].Name}: {full[index].Value} != {repeat[index].Value}");
@@ -209,7 +215,7 @@ public static class DrawRepeat
     /// The counters since the last call: draws seen at the worker, candidates (same register snapshot, same kind, the
     /// item right after the previous draw), draws repeated (or, under census and verify, that would have been) and
     /// those among them that draw nothing, draws deferred without a resolution and what became of the ones that did not
-    /// repeat, the refusals by reason, and why recorded draws armed no template.
+    /// repeat, the refusals by reason, and why recorded draws armed no template; then those of the deltas (DrawDelta).
     /// </summary>
     public static string TakeReport()
     {
@@ -220,10 +226,12 @@ public static class DrawRepeat
         builder.Append(") unarmed=(");
         // Prefixed, so that a name both lists have (zero_count) is one counter each.
         AppendCounts(builder, ArmRefusalNames, _armRefusals, "arm_");
-        return builder.Append(')').ToString();
+        builder.Append(')');
+        DrawDelta.AppendReport(builder);
+        return builder.ToString();
     }
 
-    private static void AppendCounts(StringBuilder builder, string[] names, ThreadCounter[] counters, string prefix)
+    internal static void AppendCounts(StringBuilder builder, string[] names, ThreadCounter[] counters, string prefix)
     {
         var first = true;
         for (var index = 0; index < names.Length; index++)

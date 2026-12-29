@@ -434,6 +434,25 @@ public interface IRenderHost
     // SHARPEMU_DRAW_REPEAT=verify: the same range, or two staged copies with the same bytes.
     bool SameBufferBytes(BufferBinding left, BufferBinding right, ulong size) => left == right;
 
+    // Draw delta (DrawDelta, RenderRecorder.DrawDelta.cs): right after CheckDrawRepeat passed, whether the draw may be bound
+    // through the replay without a preparation of its own (Count), or what its full path has to do first (CommitDue) or finds
+    // moved (HostMoved).
+    DrawDelta.Refusal CheckDrawDelta() => DrawDelta.Refusal.HostMoved;
+
+    // Opens the preparation a replay restores into (TryReplayDraw, TryReplayDrawTables), with no commit and none of the work a
+    // new draw's preparation begins with: CheckDrawDelta refused where one is due.
+    IResourcePreparation BeginDrawDelta() => throw Fatal("This host draws no delta.");
+
+    // Encodes the sealed draw again with what the replay just bound, from this index range with these counts and offsets.
+    // ResetBindings and SealDrawRepeat follow.
+    void DrawDeltaIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount, uint firstIndex,
+        int vertexOffset, uint firstInstance) => throw Fatal("This host draws no delta.");
+
+    // SHARPEMU_DRAW_DELTA=verify: DescribeDrawRepeatState as a draw with these stages leaves it. An entry of a stage bound
+    // again (vertexTable, pixelTable) whose value only the binding gives holds DrawRepeat.Rebound.
+    IReadOnlyList<(string Name, object? Value)> DescribeDrawDeltaState(in ShaderStageResources vertex, in ShaderStageResources pixel,
+        bool pixelActive, bool vertexTable, bool pixelTable) => [];
+
     void SealDispatchReplay()
     {
     }

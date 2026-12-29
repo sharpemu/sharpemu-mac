@@ -43,17 +43,21 @@ public static partial class AgcExports
         private bool _followsRepeatable;
         private long _repeatItem;
         private long _repeatRecords;
+        // Its registers by value, for a draw under another snapshot (AgcExports.DrawDelta.cs).
+        private DrawDelta.SnapshotCopy _repeatSnapshot;
         // It armed the recorder's template (one record, recorded as a plain draw).
         private bool _repeatTemplate;
 
         private long _repeatReportAt = Stopwatch.GetTimestamp();
         private uint _repeatReportDraws;
 
-        // SHARPEMU_DRAW_REPEAT=verify: what the fast path would have done for the draw now taking the full path.
+        // SHARPEMU_DRAW_REPEAT=verify or SHARPEMU_DRAW_DELTA=verify: what the fast path would have done for the draw now
+        // taking the full path. Delta: the stages a delta binds again; null for a repeat.
         private sealed record RepeatVerification(
             IReadOnlyList<(string Name, object? Value)> Before,
             RenderRecorder.RepeatedDraw Repeated,
-            GuestPrimitiveType PrimitiveType);
+            GuestPrimitiveType PrimitiveType,
+            (bool Vertex, bool Pixel)? Delta = null);
 
         private enum DrawKind : byte
         {
@@ -142,7 +146,7 @@ public static partial class AgcExports
 
             if (!_repeatBanks.Is(draw.Banks))
             {
-                return DrawRepeat.Refuse(DrawRepeat.Refusal.OtherBanks);
+                return TryDrawPendingDelta(draw, kind, item, out verification) || DrawRepeat.Refuse(DrawRepeat.Refusal.OtherBanks);
             }
 
             _followsRepeatable = true;
@@ -173,15 +177,7 @@ public static partial class AgcExports
             }
 
             ref readonly var arguments = ref draw.IndexedArguments;
-            var previous = _repeatArguments;
-            if ((arguments with
-                {
-                    IndexAddress = previous.IndexAddress,
-                    IndexCount = previous.IndexCount,
-                    PacketAddress = previous.PacketAddress,
-                    MustExecute = previous.MustExecute,
-                    IndirectArgumentsAddress = previous.IndirectArgumentsAddress,
-                }) != previous)
+            if (!RepeatsArguments(in arguments))
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.Arguments);
             }
@@ -271,6 +267,20 @@ public static partial class AgcExports
             return true;
         }
 
+        // Whether the draw's arguments are the previous draw's but for its index range and its indirect record.
+        private bool RepeatsArguments(in DrawIndexedArguments arguments)
+        {
+            var previous = _repeatArguments;
+            return (arguments with
+            {
+                IndexAddress = previous.IndexAddress,
+                IndexCount = previous.IndexCount,
+                PacketAddress = previous.PacketAddress,
+                MustExecute = previous.MustExecute,
+                IndirectArgumentsAddress = previous.IndirectArgumentsAddress,
+            }) == previous;
+        }
+
         // After the full path ran the draw: it is the previous draw for the next one, and a template when it recorded
         // exactly one record that armed one.
         private void NoteRepeatedDrawRan(PendingDraw draw, long recordsBefore, long armsBefore, RepeatVerification? verification)
@@ -284,6 +294,7 @@ public static partial class AgcExports
             }
 
             _repeatBanks = new RegisterBanksMark(draw.Banks);
+            _repeatSnapshot = new DrawDelta.SnapshotCopy(draw.Banks);
             _repeatState = draw.State;
             _repeatSubmitId = draw.SubmitId;
             _repeatIndexed = draw.Indexed;
@@ -308,6 +319,22 @@ public static partial class AgcExports
         {
             var renderHost = _host.RenderHost!;
             var differences = new List<string>();
+            if (expected.Delta is { } tables)
+            {
+                var replay = _recorder!.LastReplay;
+                if (!replay.Offered || (replay.VertexTable, replay.PixelTable) != tables)
+                {
+                    differences.Add($"replay: {replay} != a replay with vertex={tables.Vertex} pixel={tables.Pixel}");
+                }
+                else if (!replay.Replayed)
+                {
+                    // The host's replay refused the draw: it would have refused the delta too, which then takes this path. What
+                    // the draw bound anew is its own.
+                    DrawDelta.NoteVerifyMissed();
+                    return;
+                }
+            }
+
             if (records != 1)
             {
                 differences.Add($"records={records}");
@@ -334,11 +361,21 @@ public static partial class AgcExports
             if (differences.Count != 0)
             {
                 throw _host.Fatal(
-                    $"SHARPEMU_DRAW_REPEAT=verify: the full path of a repeatable draw differs from its repeat: submit={draw.SubmitId} " +
+                    (expected.Delta is null
+                        ? "SHARPEMU_DRAW_REPEAT=verify: the full path of a repeatable draw differs from its repeat: "
+                        : "SHARPEMU_DRAW_DELTA=verify: the full path of a draw differs from its delta: ") +
+                    $"submit={draw.SubmitId} " +
                     $"index=0x{draw.IndexedArguments.IndexAddress:X16} count={draw.IndexedArguments.IndexCount}: {string.Join("; ", differences)}.");
             }
 
-            DrawRepeat.NoteVerified(apart);
+            if (expected.Delta is null)
+            {
+                DrawRepeat.NoteVerified(apart);
+            }
+            else
+            {
+                DrawDelta.NoteVerified();
+            }
         }
 
         private void ReportDrawRepeat()
