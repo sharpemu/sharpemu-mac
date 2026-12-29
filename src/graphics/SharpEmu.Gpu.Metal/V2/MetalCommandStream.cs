@@ -1115,6 +1115,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
         TraceDmaTransfer(address, size, $"fill mem=0x{address:X} size=0x{size:X} value=0x{value:X}");
         FillGuestMemory(address, size, value);
+        // After the fill, which ends what earlier fills of the words said.
+        NoteHtileFill(address, size, value);
     }
 
     public void CopyBuffer(ulong destination, ulong source, ulong size, bool destinationIsGds, bool sourceIsGds)
@@ -2990,10 +2992,12 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             pattern = pattern[..(int)(size / sizeof(uint))];
             pattern.Fill(value);
             RecordCommandProcessorWrite(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(pattern), "DMA_FILL");
+            NoteHtileFill(address, size, value);
             return;
         }
 
         FillGuestMemory(address, size, value, allowHost: false);
+        NoteHtileFill(address, size, value);
     }
 
     /// <summary>A DMA copy between guest ranges that lands in record order with the labels.</summary>

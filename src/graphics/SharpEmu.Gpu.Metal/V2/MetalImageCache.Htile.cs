@@ -37,7 +37,7 @@ internal sealed partial class MetalImageCache
     private long _htileSlicesRefused;
 
     // Masked HTILE depth clears by HTile address, kept for a registration made after the clear.
-    private readonly Dictionary<ulong, (ulong Size, float Depth)> _maskedHtileDepthClears = new();
+    private readonly Dictionary<ulong, (ulong Size, float Depth, bool Stencil)> _maskedHtileDepthClears = new();
 
     /// <summary>HTile slices generated from depth textures since the last call, and slices that could not be.</summary>
     internal (long Generated, long Refused) TakeHtileGenerationCounters() =>
@@ -351,16 +351,22 @@ internal sealed partial class MetalImageCache
     /// <summary>
     /// A dispatch the shared engine recognised as a masked HTILE depth clear (RenderExecutor.DecodeMaskedHtileClear) cleared
     /// the HTile at [address, address + size) to <paramref name="depth"/>: the depth surface behind a single-slice HTile of that
-    /// size loads as cleared at its next bind, and a sample before that bind reads the clear.
+    /// size loads as cleared at its next bind, and a sample before that bind reads the clear. With <paramref name="stencil"/> the
+    /// words' stencil field is cleared too: the next bind that uses stencil loads that clear.
     /// </summary>
-    public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+    public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil = false)
     {
         using var held = _lock.Hold();
+        var registered = _surfaceMetadata.TryGetValue(address, out var metadata) && metadata.Kind == SurfaceMetadataKind.HTile;
+        // A clear of the depth alone keeps the stencil bits of the words, so a stencil clear no bind has loaded stays pending.
+        stencil |= registered
+            ? (metadata!.StencilClearMask & 1) != 0
+            : _maskedHtileDepthClears.TryGetValue(address, out var earlier) && earlier.Size == size && earlier.Stencil;
         ForgetMaskedHtileDepthClearsLocked(address, size);
-        _maskedHtileDepthClears[address] = (size, depth);
-        if (_surfaceMetadata.TryGetValue(address, out var metadata) && metadata.Kind == SurfaceMetadataKind.HTile)
+        _maskedHtileDepthClears[address] = (size, depth, stencil);
+        if (registered)
         {
-            ApplyMaskedHtileDepthClearLocked(address, metadata);
+            ApplyMaskedHtileDepthClearLocked(address, metadata!);
         }
     }
 
@@ -385,6 +391,11 @@ internal sealed partial class MetalImageCache
         metadata.SetSliceClear(0, true);
         metadata.DepthClearValue = clear.Depth;
         metadata.HasDepthClearValue = true;
+        if (clear.Stencil)
+        {
+            metadata.StencilClearMask |= 1;
+        }
+
         NoteHtileClearPendingLocked();
     }
 
@@ -408,9 +419,10 @@ internal sealed partial class MetalImageCache
         }
     }
 
-    // A guest write over the words, or the clear being taken, ends a masked clear. Caller holds the lock.
+    // A guest write over the words, or the clear being taken, ends a masked clear and a fill of part of a slice. Caller holds the lock.
     private void ForgetMaskedHtileDepthClearsLocked(ulong address, ulong size)
     {
+        ForgetPartialHtileFillsLocked(address, size);
         if (_maskedHtileDepthClears.Count == 0)
         {
             return;

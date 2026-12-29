@@ -796,6 +796,67 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 1, 1);
     }
 
+    // A fill hands over the word and the bytes it fills where its decode knows them: which depth layers an HTile fill clears, and
+    // whether their stencil is, depends on both (upstream 51a4401e9, 84f5fb3df). One the host does not take as a clear runs, and
+    // tells the host the same (upstream 041ecb6c2): a layer's part of an array's HTile is no metadata surface of its own.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void MetadataFill_CarriesTheWordAndTheBytesItKnows(bool decoded, bool taken)
+    {
+        if (taken)
+        {
+            _host.MetadataAddresses.Add(MetadataAddress);
+            _host.ClearableMetadata.Add(MetadataAddress);
+        }
+
+        static SharpEmu.Libs.Gpu.Pipelines.FillWord User(uint register) =>
+            new(SharpEmu.Libs.Gpu.Pipelines.FillWordSource.UserData, register, 0, 0);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 0xF112, Buffers = [new BufferResourceInfo(false, true, false, false, false, 4)],
+            BoundedFill = decoded
+                ? new SharpEmu.Libs.Gpu.Pipelines.BoundedFill(8, User(4), null, 0xFFFC00F0, null, [User(0), User(1), User(2), User(3)], true)
+                : null,
+        };
+        const uint Records = 0x400;
+        // The buffer is larger than what the dispatch fills of it.
+        var destination = BufferDescriptor(MetadataAddress, 4, Records * 2, format: Format32UInt);
+        _pipelines.Compute = new ComputeProgram
+        {
+            Program = new ShaderProgram(0x33),
+            Input = new ComputeInputInfo
+            {
+                ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1, GroupIdX = true, ThreadIdCount = 1, WaveSize = 64, WorkgroupRegister = 8,
+                Stage = Stage(program, buffers: [destination], userData: [.. destination, Records]),
+            },
+        };
+        _executor.Dispatch(1, Banks(), 16, 1, 1, 0x41);
+
+        if (taken)
+        {
+            Assert.Equal(decoded ? 0xFFFC00F0u : null, Assert.Single(_host.MetadataClearWords));
+            Assert.Equal(decoded ? Records * 4ul : Records * 8ul, Assert.Single(_host.MetadataClearSizes));
+            Assert.Empty(_host.HtileFills);
+            AssertNotDispatched();
+            return;
+        }
+
+        Assert.Equal((MetadataAddress, Records * 4ul, 0xFFFC00F0u), Assert.Single(_host.HtileFills));
+        Assert.Empty(_host.MetadataClearWords);
+        AssertDispatched(16, 1, 1);
+    }
+
+    [Fact]
+    public void MetadataStore_NamesTheBytesOfItsBuffer()
+    {
+        var readWrite = new BufferResourceInfo(true, true, false, false, false, 4, 0);
+        _pipelines.Compute = ComputeProgram(Stage(Program(ShaderStageKind.Compute, buffers: [readWrite]), buffers: [BufferDescriptor(MetadataAddress, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+        Assert.Equal((MetadataAddress, 64ul), Assert.Single(_host.HtileStores));
+    }
+
     [Fact]
     public void MetadataFill_TheHostRefusesAsAClearRunsAsAStore()
     {
