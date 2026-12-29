@@ -646,7 +646,7 @@ internal sealed partial class MetalRenderHost
 
     private void DumpGuestRanges()
     {
-        foreach (var (address, bytes) in _dumpGuestRanges)
+        foreach (var (address, bytes) in _triggeredGuestRanges ?? _dumpGuestRanges)
         {
             var data = new byte[bytes];
             if (!TryReadGuest(address, data))
@@ -664,9 +664,13 @@ internal sealed partial class MetalRenderHost
 
     // SHARPEMU_METAL_V2_DUMP_TRIGGER=<file>: dump the frame after the one during which the file
     // appears, then delete it - a script that has just pointed the camera at the broken object
-    // creates the file instead of guessing a flip count.
+    // creates the file instead of guessing a flip count. A file that lists ranges (in the form
+    // of DUMP_GUEST_RANGES) dumps those instead, so a script can follow the addresses it found
+    // in the ranges of an earlier trigger.
     private static readonly string? _dumpTriggerPath =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DUMP_TRIGGER") is { Length: > 0 } trigger ? trigger : null;
+
+    private static (ulong Address, int Bytes)[]? _triggeredGuestRanges;
 
     private static bool TakeDumpTrigger()
     {
@@ -677,6 +681,8 @@ internal sealed partial class MetalRenderHost
 
         try
         {
+            var ranges = ParseGuestRanges(File.ReadAllText(_dumpTriggerPath!).Trim());
+            _triggeredGuestRanges = ranges.Length > 0 ? ranges : null;
             File.Delete(_dumpTriggerPath!);
         }
         catch (IOException)
