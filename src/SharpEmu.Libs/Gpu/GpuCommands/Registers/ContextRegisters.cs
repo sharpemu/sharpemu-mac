@@ -131,6 +131,8 @@ public struct RasterModeRegisters
     public bool VertexWindowOffsetEnable;
     public bool ProvokingVertexLast;
     public bool PerspectiveCorrectionDisable;
+    // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL: a triangle covers every pixel it touches (upstream 71626a72d).
+    public bool OverRasterize;
 
     public static RasterModeRegisters Decode(uint value) => new()
     {
