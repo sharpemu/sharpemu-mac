@@ -3,6 +3,7 @@
 
 using System.Collections.Generic;
 using System.Linq;
+using SharpEmu.ShaderCompiler.Ir;
 
 namespace SharpEmu.ShaderCompiler.Resources;
 
@@ -1988,6 +1989,10 @@ public sealed partial class ScalarValueGraph
                             return _graph.Select(state.Exec, _graph.Constant(0u), _graph.Constant(1u));
                         case 253:
                             return _graph.Select(state.Scc, _graph.Constant(1u), _graph.Constant(0u));
+                        // The hardware changes it while a program waits on it (Gen5PixelOrder). As a constant it made that
+                        // wait endless, so that nothing behind the wait was bound (ResourceBranchBlock).
+                        case Gen5PixelOrder.ExitingWaveId:
+                            return _graph.Undefined(ScalarValueType.U32);
                     }
 
                     // An aperture keeps its identity: a FLAT address built from it

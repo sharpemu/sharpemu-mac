@@ -1272,6 +1272,7 @@ internal sealed partial class MetalRenderHost
             }
 
             WaitForPreviousEncoder(_renderEncoder, render: true);
+            _renderEncoder.SetBuffer(MetalStage.Fragment, _guestMemory.PixelOrderGate, 0, Gen5MslArgumentLayout.PixelOrderGateBufferIndex);
         }
         finally
         {

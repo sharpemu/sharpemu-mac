@@ -868,6 +868,11 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
+                if (!TryPlanPixelOrder(out error))
+                {
+                    return false;
+                }
+
                 {
                     DeclareLayoutBindings();
                     PlanShaderCalls();
@@ -1371,6 +1376,7 @@ public static partial class Gen5MslTranslator
 
             {
                 EmitResourceParameters(source);
+                EmitPixelOrderParameter(source);
             }
 
             if (_stage == Gen5MslStage.Mesh)
@@ -1766,7 +1772,9 @@ public static partial class Gen5MslTranslator
 
             plan.RewriteInto(source, initialStateText);
             source.AppendLine();
+            EmitPixelOrderBegin(source);
             plan.RewriteInto(source, structuredBuilder ?? body);
+            EmitPixelOrderEnd(source);
             if (_stage == Gen5MslStage.Mesh)
             {
                 source.AppendLine();
@@ -2847,6 +2855,11 @@ public static partial class Gen5MslTranslator
             }
 
             BeginInstruction(instruction);
+            if (TryEmitPixelOrderTest(instruction))
+            {
+                return true;
+            }
+
             if (instruction.Control is ShaderCallEntryControl callEntry)
             {
                 EmitShaderCallEntry(callEntry);
