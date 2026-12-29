@@ -168,7 +168,7 @@ internal sealed partial class MetalRenderHost
         // hair normals (one draw into the normal, flag and velocity targets, coverage from the hair
         // texture) drawn joined left a shell of the last frame's head lit around Michael's hair in
         // its opening cutscene; drawn in a pass of its own, as before the join, they do not.
-        if (description.PixelInfo is { SampleMaskExportEnable: true })
+        if (description.PixelInfo?.WritesSampleMask() == true)
         {
             return RefuseSubsetJoin("coverage");
         }

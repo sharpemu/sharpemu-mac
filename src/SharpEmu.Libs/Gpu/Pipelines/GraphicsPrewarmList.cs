@@ -484,7 +484,8 @@ public sealed class GraphicsPrewarmList : IDisposable
         // Never written here (Record).
         (type == typeof(ShaderCorpusHostFlags) && property == nameof(ShaderCorpusHostFlags.BindlessHeap)) ||
         // A draw's own value, set after the program is found; and what only compute programs have.
-        (type == typeof(ShaderStageResources) && property == nameof(ShaderStageResources.ObjectId)) ||
+        (type == typeof(ShaderStageResources) &&
+            property is nameof(ShaderStageResources.ObjectId) or nameof(ShaderStageResources.QuadCoverage)) ||
         (type == typeof(ShaderProgramInfo) && property == nameof(ShaderProgramInfo.HtileMaskedFill)) ||
         // What only the mesh programs of the shared engine have; a host that keeps this list runs none.
         (type == typeof(GuestGeometryConfiguration) &&

@@ -67,7 +67,7 @@ public static partial class Gen5MslTranslator
             // A helper invocation's memory accesses have no effect; it must not spin on the lock either.
             if (_stage == Gen5MslStage.Pixel)
             {
-                guards.Add("!simd_is_helper_thread()");
+                guards.Add($"!{HelperThread}");
             }
 
             NotePairLock();

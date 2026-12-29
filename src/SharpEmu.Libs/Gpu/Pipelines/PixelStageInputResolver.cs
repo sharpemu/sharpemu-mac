@@ -106,9 +106,10 @@ public static class PixelStageInputResolver
         bool stencilAspectBound = false,
         PixelInputArrays? reuse = null,
         uint[]? semantics = null,
-        bool stencilBound = true)
+        bool stencilBound = true,
+        QuadDrop quadDrop = QuadDrop.None)
         => ResolveWithPrior(context, shader, shaderInterface, targetOutputModes, targetExportMapping, inputCount, semantics, stencilBound, null,
-            depthAspectBound, stencilAspectBound, reuse);
+            depthAspectBound, stencilAspectBound, reuse, quadDrop);
 
     // prior: an earlier result of the same program, returned as it is when these registers describe the same inputs.
     internal static PixelInputInfo ResolveWithPrior(
@@ -123,7 +124,8 @@ public static class PixelStageInputResolver
         PixelInputInfo? prior,
         bool depthAspectBound = true,
         bool stencilAspectBound = false,
-        PixelInputArrays? reuse = null)
+        PixelInputArrays? reuse = null,
+        QuadDrop quadDrop = QuadDrop.None)
     {
         var activeInputs = shaderInterface.PixelInputEnable & shaderInterface.PixelInputAddress;
         var semanticCount = Math.Min(Math.Min(shader.InputSemanticsCount, inputCount), (uint)PixelInputInfo.InterpolatorCount);
@@ -168,7 +170,13 @@ public static class PixelStageInputResolver
         SharpEmu.ShaderCompiler.Gen5ColorExportFormat? depthFormat = shaderInterface.DepthExportFormat is var zFormat and > 0 and <= 9
             ? (SharpEmu.ShaderCompiler.Gen5ColorExportFormat)zFormat
             : null;
-        var early = TestsDepthBeforeShader(control, shaderInterface.AlphaToMask, stencilExport);
+        // A test ahead of the shader would write the depth of a pixel the program drops for its quad mask, so such a draw tests
+        // early only when its tests write nothing. One that drops single samples never does: Metal takes the coverage before an
+        // early test, and the program's sample mask no longer changes it (measured on an M4, macOS 27). RenderExecutor reports
+        // the draw this matters to, whose program stores.
+        var early = TestsDepthBeforeShader(control, shaderInterface.AlphaToMask, stencilExport) &&
+            (quadDrop is QuadDrop.None or (QuadDrop.Pixels | QuadDrop.OnlyTests));
+        quadDrop &= ~QuadDrop.OnlyTests;
         // The caller checks the program, output bindings, IEEE mode and PixelInputEnable; the address only widens it.
         if (prior is not null && prior.InputCount == inputCount && prior.SystemInputBase == systemBase &&
             prior.PerspectiveCenterRegister == perspectiveCenter && prior.CustomInterpolationMask == customMask &&
@@ -176,7 +184,7 @@ public static class PixelStageInputResolver
             prior.KillEnable == control.KillEnable && prior.DepthExportEnable == depthExport &&
             prior.StencilExportEnable == stencilWrite && prior.DepthExportFormat == depthFormat &&
             prior.StencilRefExportEnable == stencilExport && prior.SampleMaskExportEnable == control.MaskExportEnable &&
-            prior.ExecuteOnNoop == control.ExecuteOnNoop && prior.EarlyDepth == early &&
+            prior.ExecuteOnNoop == control.ExecuteOnNoop && prior.EarlyDepth == early && prior.QuadDrop == quadDrop &&
             interpolators[..(int)inputCount].SequenceEqual(prior.InterpolatorSettings.AsSpan(0, (int)inputCount)) &&
             outputModes.SequenceEqual(prior.TargetOutputModes) && mappings.SequenceEqual(prior.TargetExportMappings) &&
             shaderInterface.TargetOutputModes.AsSpan().SequenceEqual(prior.TargetExportFormats))
@@ -205,6 +213,7 @@ public static class PixelStageInputResolver
             DepthExportEnable = depthExport,
             StencilExportEnable = stencilWrite,
             StencilRefExportEnable = stencilExport,
+            QuadDrop = quadDrop,
             SampleMaskExportEnable = control.MaskExportEnable,
             DepthExportFormat = depthFormat,
             EarlyDepth = early,

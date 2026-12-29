@@ -6,6 +6,7 @@ using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
@@ -374,7 +375,12 @@ internal sealed partial class ShaderProgramCache
     private readonly IShaderPipelineHost _host;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ProgramKey, ProgramSourceEntry> _programs = new(ProgramKeyComparer.Instance);
     private readonly Dictionary<(ProgramKey Key, string Library), ProgramSourceEntry> _linkedPrograms = new();
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), Gen5ShaderProgram> _decoded = new();
+    // The pixel stage of a draw that has none but drops pixels of its quads: a program that ends at once.
+    internal static readonly ShaderSource EmptyPixel = new(new RegisteredShader(0, 0, sizeof(uint), 0, 0, 0, 0), 0xBF81_0000, [], 0, ShaderStage.Pixel);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), Gen5ShaderProgram> _decoded = new()
+    {
+        [(EmptyPixel.Hash, EmptyPixel.CodeSize, 0)] = new(0, [new(0, Gen5ShaderEncoding.Sopp, "SEndpgm", [0xBF81_0000], [], [], null)]),
+    };
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), ShaderCodeCapture> _codeCaptures = new();
     private readonly object _gate = new();
     [ThreadStatic]
@@ -3522,6 +3528,7 @@ internal sealed partial class ShaderProgramCache
                     usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
                     usesTessellationData: options.TessellationInfo is not null || options.TessellationHull is not null,
                     usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
+                    usesQuadCoverage: options.PixelInfo is { QuadDrop: not QuadDrop.None },
                     usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
                         SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes),
                     usesMeshLocalDataPool: UsesMeshLocalDataPool(_host, options.MeshInfo));
@@ -3977,6 +3984,7 @@ internal sealed partial class ShaderProgramCache
             SupportsShaderStencilExport = host.ShaderStencilExportSupported,
             PixelSampleMaskExportEnable = info.SampleMaskExportEnable,
             PixelEarlyDepth = info.EarlyDepth,
+            PixelQuadSamples = info.QuadDrop.HasFlag(QuadDrop.Samples),
             PixelInputEnable = options.PixelInputEnable,
             PixelPerPixelSampleInputs = options.PixelPerPixelSampleInputs,
             PixelSampleZeroState = options.PixelSampleZeroState,
@@ -4066,7 +4074,8 @@ internal sealed partial class ShaderProgramCache
     private static BindingLayout AllocateLayout(Gen5ShaderProgram program, ShaderResourcePlan plan, SpecializedResourceInfo resources,
         uint userDataBase, uint userDataCount, uint pushDataCursor, bool usesDispatchThreadLimits, bool usesMeshDrawParameters = false,
         bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false,
-        bool usesObjectId = false, bool usesLocalDataShareSpill = false, bool usesMeshLocalDataPool = false) =>
+        bool usesObjectId = false, bool usesLocalDataShareSpill = false, bool usesMeshLocalDataPool = false,
+        bool usesQuadCoverage = false) =>
         BindingLayout.Allocate(
             resources.Info,
             BindingLayout.CollectUserDataRegisters(program, userDataBase, userDataCount, plan.Graph.ExcludedUserDataRegisters),
@@ -4081,7 +4090,7 @@ internal sealed partial class ShaderProgramCache
             pushDataAtTop: pushDataAtTop,
             usesBufferLengths: usesBufferLengths,
             usesTessellationData: usesTessellationData, tableBlock: tableBlocks, usesObjectId: usesObjectId,
-            usesLocalDataShareSpill: usesLocalDataShareSpill, usesMeshLocalDataPool: usesMeshLocalDataPool);
+            usesLocalDataShareSpill: usesLocalDataShareSpill, usesMeshLocalDataPool: usesMeshLocalDataPool, usesQuadCoverage: usesQuadCoverage);
 
     // A compute program whose LDS does not fit the device's shared memory keeps it in device memory (LocalDataShareSpill).
     // A merged hull program keeps its LDS ring path. What a backend's own wave emulation adds to shared memory is not
@@ -4160,6 +4169,7 @@ internal sealed partial class ShaderProgramCache
             var layout = AllocateLayout(entry.Program, entry.Plan, resources, source.UserDataBase, (uint)source.UserData.Length,
                 record.PushDataCursor, source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
                 usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
+                usesQuadCoverage: options.PixelInfo is { QuadDrop: not QuadDrop.None },
                 usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
                     SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, cache._host.MaxComputeSharedMemoryBytes));
             request = cache.BuildRequest(source, options, entry, resources, layout);
@@ -4542,7 +4552,8 @@ internal sealed partial class ShaderProgramCache
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
                 tableBlocks: UsesTableBlocks(host, ShaderStage.Pixel),
-                usesObjectId: record.Outputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None));
+                usesObjectId: record.Outputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
+                usesQuadCoverage: record.Info.QuadDrop != QuadDrop.None);
             var options = new StageCompileOptions
             {
                 PixelInfo = record.Info,

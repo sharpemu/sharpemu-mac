@@ -61,7 +61,9 @@ public sealed class ShaderPipelineCacheAllocationTests(ITestOutputHelper output)
         // to 664 and 1168.
         // The upstream merge 5cbb9a34e adds 8 bytes per stage, in fields only: the packed instance count and the local data pool
         // of the stage's mesh draw parameters (MeshDrawParameters.PackedInstanceCount, LocalDataPool), to 672 and 1184.
-        Assert.True(perDraw[^1] <= (pixelActive ? 1184 : 672), $"bytes={perDraw[^1]}");
+        // The draw's quad mask adds 8 bytes per stage, in one field (ShaderStageResources.QuadCoverage: 4 pixels of up to 8 samples
+        // need all of its 32 bits, and the padding beside ObjectId holds 3 bytes), to 680 and 1200.
+        Assert.True(perDraw[^1] <= (pixelActive ? 1200 : 680), $"bytes={perDraw[^1]}");
         var first = cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,
             banks.Context, mappings, pixelActive, depthBound: false, depthAspectBound: false);
         var second = cache.GetGraphicsPrograms(banks.Shader.Vertex, banks.Shader.Pixel, banks.Context.ShaderInterface,

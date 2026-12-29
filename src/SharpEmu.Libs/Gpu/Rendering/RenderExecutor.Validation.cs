@@ -129,6 +129,35 @@ public sealed partial class RenderExecutor
     }
 
     internal const string OverRasterizationWarning = "over-rasterization";
+    internal const string QuadMaskLateDepthWarning = "quad-mask-late-depth";
+    internal const string QuadMaskClearWarning = "quad-mask-clear";
+
+    // What a draw with a quad mask (PA_SC_AA_MASK) still does to the pixels the mask leaves out, or to hidden ones.
+    private void ReportQuadMask(ContextRegisters context, in DrawState state)
+    {
+        var pixel = state.Programs.PixelInput;
+        if (pixel.QuadDrop == QuadDrop.None)
+        {
+            return;
+        }
+
+        if (!pixel.EarlyDepth && !ShaderCompilerWarnings.WasReported(QuadMaskLateDepthWarning) && DrawWritesMemory(pixel.Stage) &&
+            Pipelines.PixelStageInputResolver.TestsDepthBeforeShader(context.ShaderInterface.DepthShaderControl,
+                context.ShaderInterface.AlphaToMask, pixel.StencilRefExportEnable))
+        {
+            ShaderCompilerWarnings.WarnOnce(QuadMaskLateDepthWarning,
+                "A draw with a quad mask (PA_SC_AA_MASK) that stores to memory is tested behind its shader, as it writes depth or " +
+                $"leaves out single samples: pixels the depth test hides store too. shader=0x{pixel.Stage.Program?.Hash ?? 0:X16} (reported once).");
+        }
+
+        if ((context.DepthTarget.DepthClearEnabled || context.DepthTarget.StencilClearEnabled) && state.Depth.HasTarget &&
+            !ShaderCompilerWarnings.WasReported(QuadMaskClearWarning))
+        {
+            ShaderCompilerWarnings.WarnOnce(QuadMaskClearWarning,
+                "A draw with a quad mask (PA_SC_AA_MASK) clears its depth or stencil target, which clears the pixels the mask " +
+                "leaves out too (reported once).");
+        }
+    }
 
     // The request changes filled triangles only: points, lines and the outlines of a polygon mode are drawn as they are.
     internal static bool OverRasterizesTriangles(in RasterModeRegisters mode, GuestPrimitiveType primitive) =>

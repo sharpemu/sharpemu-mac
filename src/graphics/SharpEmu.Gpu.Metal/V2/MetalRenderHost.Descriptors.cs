@@ -681,6 +681,7 @@ internal sealed partial class MetalRenderHost
         stage.WriteDispatchThreadLimits(shaderData.AsSpan(0, shaderDwords));
         stage.WriteCallData(shaderData.AsSpan(0, shaderDwords));
         stage.WriteObjectId(shaderData.AsSpan(0, shaderDwords));
+        stage.WriteQuadCoverage(shaderData.AsSpan(0, shaderDwords));
         PrepareCallRecords(prepared, program, stage);
         if (packet is not null)
         {

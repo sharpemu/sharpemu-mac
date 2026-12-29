@@ -108,9 +108,9 @@ public sealed class ProgramInputDependenciesTests : IDisposable
         var maps = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
         // Bind the public signature, including every optional parameter.
         Func<CpuContext, RegisteredShader, ShaderInterfaceRegisters, ReadOnlySpan<byte>, ReadOnlySpan<ColorComponentMap>,
-            uint, bool, bool, PixelInputArrays?, uint[]?, bool, PixelInputInfo> resolve = PixelStageInputResolver.Resolve;
+            uint, bool, bool, PixelInputArrays?, uint[]?, bool, QuadDrop, PixelInputInfo> resolve = PixelStageInputResolver.Resolve;
         Assert.True(resolve.Method.IsPublic);
-        var info = resolve(_context, Shader(), registers, modes, maps, 2, true, false, null, [0], true);
+        var info = resolve(_context, Shader(), registers, modes, maps, 2, true, false, null, [0], true, QuadDrop.None);
         registers.PixelInterpolatorSettings[0] = 9;
         registers.TargetOutputModes[0] = modes[0] = 0;
         maps[0] = default;

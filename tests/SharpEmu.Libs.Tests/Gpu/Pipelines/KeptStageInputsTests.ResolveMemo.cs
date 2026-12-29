@@ -419,15 +419,44 @@ public sealed partial class KeptStageInputsTests
             "NoPerspective", "PerspectiveCenterRegister", "PositionW", "PositionX", "PositionY", "PositionZ", "SampleMaskExportEnable",
             "SampleShading", "ScratchDwords", "Stage", "StencilExportEnable", "StencilRefExportEnable", "SystemInputBase", "TargetExportFormats",
             "TargetExportMappings", "TargetOutputModes"], Names(typeof(PixelInputInfo)));
-        // ObjectId is the draw's own value: the recorder sets it on each draw's copy of the stage, and it is 0 in a resolution.
+        // ObjectId and QuadCoverage are the draw's own values: the recorder sets them on each draw's copy of the stage, and they are
+        // 0 in a resolution.
         Assert.Equal(["CallArguments", "CallRecordRanges", "CallRecords", "CallTargets", "CompileFallback", "GpuThreadLimits", "MeshDraw", "ObjectId",
-            "Program", "Resources", "ShaderBase", "TessellationData", "ThreadLimits"], Names(typeof(ShaderStageResources)));
+            "Program", "QuadCoverage", "Resources", "ShaderBase", "TessellationData", "ThreadLimits"], Names(typeof(ShaderStageResources)));
         // Origin and BindingPacket are the snapshot's bookkeeping, not what the draw binds; so is CompactImageSpecialization
         // (upstream 3b5896ee4), the specialization the stage's program was compiled with, which the comparer covers through
         // the program's identity.
         Assert.Equal(["BindingPacket", "BindlessImages", "Buffers", "CompactImageSpecialization", "DeviceAddressRanges", "FlattenedResourceTable", "Heaps", "Images",
             "MipStatistics", "Origin", "Samplers", "UserData"], Names(typeof(ResourceSnapshot)));
     }
+
+    // The quad mask (PA_SC_AA_MASK, a pipeline-state register) is another: a draw that starts to drop pixels takes a program built
+    // for it, and one without a pixel stage a stage that does only that, kept programs or memo alike.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void KeptAndMemoPrograms_FollowTheQuadMask(bool memo, bool pixelActive)
+    {
+        var cache = MemoCache(memo ? ResolveMemoMode.On : ResolveMemoMode.Off);
+        _ = Programs(cache, pixelActive: pixelActive);
+        var whole = Programs(cache, pixelActive: pixelActive);
+        Assert.Same(whole, Programs(cache, pixelActive: pixelActive));
+        Assert.Equal(pixelActive, whole.Pixel.IsValid);
+        WriteContext(ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0xFFFE_FFFF);
+        for (var draw = 0; draw < 3; draw++)
+        {
+            var masked = Programs(cache, pixelActive: pixelActive);
+            Assert.True(masked.Pixel.IsValid);
+            Assert.NotEqual(whole.Pixel, masked.Pixel);
+            Assert.Equal(QuadDrop.Pixels, masked.PixelInput.QuadDrop);
+        }
+
+        WriteContext(ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, uint.MaxValue);
+        Assert.Equal(whole.Pixel, Programs(cache, pixelActive: pixelActive).Pixel);
+    }
+
     // The two pixel-program inputs the kept stamps and the memo key do not cover (ShaderPipelineCache.KeptFlags): a draw
     // whose provoking vertex moves (PA_SU_SC_MODE_CNTL, a pipeline-state register) takes a pixel program built for it,
     // kept programs or memo alike.

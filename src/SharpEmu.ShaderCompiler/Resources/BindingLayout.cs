@@ -406,6 +406,10 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // as BufferWordCount is and why.
     public bool UsesObjectId;
 
+    // The pixel program drops the pixels the draw's quad mask leaves out: one byte of samples for each pixel of a quad at
+    // QuadCoverageDword(). A field and a method, as BufferWordCount is and why.
+    public bool UsesQuadCoverage;
+
     // The mesh program keeps its local data share in MeshLocalDataPool, whose address follows the draw parameters at
     // MeshLocalDataPoolDword(). A field and a method, as BufferWordCount is and why.
     public bool UsesMeshLocalDataPool;
@@ -492,10 +496,13 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint SamplerBiasesDword() => StorageImageWidthsDword + ImageStoreWidth.DwordCount(StorageImageWidthCount);
 
-    // The draw's VGT_OBJECT_ID of a pixel program that writes the ObjPrimID output, last in the shader data.
+    // The draw's VGT_OBJECT_ID of a pixel program that writes the ObjPrimID output.
     public uint ObjectIdDword() => SamplerBiasesDword() + RuntimeSamplerBias.DwordCount(SamplerBiasCount);
 
-    public uint ShaderDataDwordCount => ObjectIdDword() + (UsesObjectId ? 1u : 0u);
+    // The draw's quad coverage, last in the shader data.
+    public uint QuadCoverageDword() => ObjectIdDword() + (UsesObjectId ? 1u : 0u);
+
+    public uint ShaderDataDwordCount => QuadCoverageDword() + (UsesQuadCoverage ? 1u : 0u);
 
     // Word 3 of each buffer whose format the shader reads (BufferResource.FormatSlot), as the materializer reads the V#: one
     // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did.
@@ -776,7 +783,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool usesTessellationData = false,
         bool usesObjectId = false,
         bool usesLocalDataShareSpill = false,
-        bool usesMeshLocalDataPool = false)
+        bool usesMeshLocalDataPool = false,
+        bool usesQuadCoverage = false)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
@@ -807,7 +815,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
             ImageStoreWidth.DwordCount(storageImageWidthCount) + RuntimeSamplerBias.DwordCount(samplerBiasCount) +
-            (usesObjectId ? 1u : 0u);
+            (usesObjectId ? 1u : 0u) + (usesQuadCoverage ? 1u : 0u);
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -932,6 +940,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             BindlessImageTableCount = bindlessImageTableCount,
             UsesMeshDrawParameters = usesMeshDrawParameters,
             UsesObjectId = usesObjectId,
+            UsesQuadCoverage = usesQuadCoverage,
             UsesMeshLocalDataPool = usesMeshLocalDataPool,
             CallArgumentCount = callArgumentCount,
             CallTargetCount = callTargetCount,
@@ -974,6 +983,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             BindlessImageTableCount != other.BindlessImageTableCount ||
             UsesMeshDrawParameters != other.UsesMeshDrawParameters ||
             UsesObjectId != other.UsesObjectId ||
+            UsesQuadCoverage != other.UsesQuadCoverage ||
             UsesMeshLocalDataPool != other.UsesMeshLocalDataPool ||
             CallArgumentCount != other.CallArgumentCount ||
             CallTargetCount != other.CallTargetCount ||
@@ -1037,7 +1047,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public override int GetHashCode() => HashCode.Combine(PushDataStartDword, MemoryOffsetDword, MemoryOffsetCount,
         BufferWordCount, Descriptors.Count, UsesDispatchThreadLimits, UsesMeshDrawParameters,
-        HashCode.Combine(UsesBufferLengths, UsesTessellationData, UsesTableBlock, UsesObjectId));
+        HashCode.Combine(UsesBufferLengths, UsesTessellationData, UsesTableBlock, UsesObjectId, UsesQuadCoverage));
 }
 
 // Recomputes the layout an emitter was given from the same inputs and the same push
@@ -1064,6 +1074,11 @@ public static class BindingLayoutValidator
             throw new ResourcePlanException("Only a pixel shader can use the object id.");
         }
 
+        if (layout.UsesQuadCoverage && stage != ShaderStage.Pixel)
+        {
+            throw new ResourcePlanException("Only a pixel shader can use the quad coverage.");
+        }
+
         if (layout.UsesMeshDrawParameters && stage != ShaderStage.Mesh)
         {
             throw new ResourcePlanException("Only a mesh shader can use mesh draw parameters.");
@@ -1075,7 +1090,7 @@ public static class BindingLayoutValidator
             pushDataAtTop: layout.PushDataAtTop, portableBuffers: layout.BufferWordCount != 0,
             tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths, usesTessellationData: layout.UsesTessellationData,
             usesObjectId: layout.UsesObjectId, usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null,
-            usesMeshLocalDataPool: layout.UsesMeshLocalDataPool);
+            usesMeshLocalDataPool: layout.UsesMeshLocalDataPool, usesQuadCoverage: layout.UsesQuadCoverage);
         if (!expected.Equals(layout))
         {
             throw new ResourcePlanException(

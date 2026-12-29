@@ -1044,7 +1044,7 @@ public static partial class Gen5MslTranslator
                 if (_pixelSampleMaskExport && MrtzSampleMask(instruction) is { } maskValue)
                 {
                     const string coverage = "sharpemu_out.sharpemu_coverage";
-                    Line($"{coverage} = {ExecSelect(maskValue, coverage)};");
+                    Line($"{coverage} = {ExecSelect(_request.PixelQuadSamples ? $"(({maskValue}) & {QuadSamples})" : maskValue, coverage)};");
                 }
 
                 return true;

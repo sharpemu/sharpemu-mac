@@ -819,6 +819,7 @@ public sealed partial class RenderExecutor
         var record = _pool.RentDraw();
         record.CopyFrom(template);
         record.ObjectId = banks.UserConfig.ObjectId;
+        record.QuadCoverage = banks.Context.QuadCoverage;
         record.Debug = new DebugInformation(RecordedOperation.DrawIndex, submitId, drawn.IndexCount, 0, 1, drawn.InstanceCount, drawn.IndexAddress);
         record.SubmitId = submitId;
         record.Draw = new DrawCall("DrawIndexed", RecordedOperation.DrawIndex, indexCount, drawn.InstanceCount, drawn.FirstInstance);
@@ -1214,7 +1215,10 @@ public sealed partial class RenderExecutor
         var context = banks.ShareContext();
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
+        // A draw without a pixel stage takes one that only drops pixels (ShaderProgramCache.EmptyPixel).
+        state.PixelActive |= pixelInput.QuadDrop != QuadDrop.None;
         var pixelProgram = state.PixelActive ? pixelInput.Stage.Program : null;
+        ReportQuadMask(context, in state);
         LearnPixelVertexOrder(banks, in state);
         var writeStages = GpuPipelineStage.None;
         if (HasBufferWrites(vertexInput.Stage))
@@ -1235,6 +1239,7 @@ public sealed partial class RenderExecutor
         record.PrimitiveRestart = primitiveRestart;
         record.PrimitiveType = (GuestPrimitiveType)banks.UserConfig.PrimitiveType;
         record.ObjectId = banks.UserConfig.ObjectId;
+        record.QuadCoverage = banks.Context.QuadCoverage;
         record.Emission = emission;
         record.Index = indexSource;
         record.Context = context;

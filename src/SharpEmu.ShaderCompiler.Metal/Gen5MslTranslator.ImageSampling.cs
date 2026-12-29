@@ -309,7 +309,7 @@ public static partial class Gen5MslTranslator
             _indent++;
             var lod = requestedLod();
             Line($"sharpemu_mip_stats({ResourcesName}.{Gen5MslArgumentLayout.MipStatisticsName}, {field}, {lod}, " +
-                 $"{ExecCondition("!simd_is_helper_thread()")});");
+                 $"{ExecCondition($"!{HelperThread}")});");
             _indent--;
             Line("}");
             if (UsesMipStatisticsConstant)
