@@ -134,6 +134,7 @@ internal static unsafe class IdleWaitHooks
     private static bool CountsAsWork((ulong Call, ulong Mark) work, IdleLoop round) =>
         Volatile.Read(ref *(ulong*)work.Mark) != 0 && round.RoundCalls.Contains(work.Call);
 
+    /// <summary>What a redirected call called. A thread at the first instruction of a stub has the registers for that.</summary>
     internal static ulong ResolveTarget(ulong target)
     {
         lock (_gate)
@@ -436,17 +437,7 @@ internal static unsafe class IdleWaitHooks
         a.cmp(rdx, __qword_ptr[rcx + YieldOffset]);
         a.jae(longWait);
 
-        a.Label(ref done);
-        foreach (var register in _checkRegisters.Reverse())
-        {
-            a.pop(register);
-        }
-
-        a.pop(rax);
-        a.add(al, 0x7F);
-        a.sahf();
-        a.pop(rax);
-        EmitJump(a, target);
+        a.jmp(done);
 
         a.Label(ref restart);
         a.mov(__qword_ptr[r8 + PlaceOffset], rdx);
@@ -485,7 +476,20 @@ internal static unsafe class IdleWaitHooks
         a.bt(__qword_ptr[r8 + AwakeLoopsOffset], (byte)AwakeLoopBit(identifier));
         a.jc(done);
         EmitLongWait(a);
-        a.jmp(done);
+
+        // Last, so that every way here goes forward: translated code shows a thread's registers at a jump back, and those of
+        // a stub say nothing about the loop.
+        a.Label(ref done);
+        foreach (var register in _checkRegisters.Reverse())
+        {
+            a.pop(register);
+        }
+
+        a.pop(rax);
+        a.add(al, 0x7F);
+        a.sahf();
+        a.pop(rax);
+        EmitJump(a, target);
         return Assemble(a);
     }
 
