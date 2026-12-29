@@ -755,18 +755,29 @@ internal sealed partial class MetalRenderHost
                 // Fast math off (the translated GCN float semantics do not survive
                 // it) and an explicit MSL version, so texture atomics are available.
                 MetalNative.ApplyMslCompileOptions(options);
-                if (usesPerVertexInputs)
-                {
-                    MetalNative.SetMslLanguageVersion(options, Gen5MslShader.PerVertexInputsLanguageVersion);
-                }
-
+                var version = Gen5MslShader.LanguageVersionOf(source, usesPerVertexInputs);
+                MetalNative.SetMslLanguageVersion(options, version);
                 nint compileError = 0;
                 var text = MetalNative.NsString(source);
-                var library = MetalCompilerService.Run(
+                nint Compile(ref nint failure) => MetalCompilerService.Run(
                     (ref nint next) => MetalNative.Send(
                         device, MetalNative.Selector("newLibraryWithSource:options:error:"), text, options, ref next),
                     $"a library of {source.Length} characters",
-                    ref compileError);
+                    ref failure);
+                var library = Compile(ref compileError);
+                if (library == 0 && version == Gen5MslShader.TextureLanguageVersion &&
+                    MetalNative.DescribeError(compileError) is var refused && !MetalCompilerService.IsFailure(refused))
+                {
+                    MetalNative.SetMslLanguageVersion(options);
+                    compileError = 0;
+                    library = Compile(ref compileError);
+                    if (library != 0)
+                    {
+                        MetalV2Diagnostics.WarnOnce("msl-version",
+                            $"A translated program needs MSL 3.2 for more than its fences, so it compiled twice (Gen5MslShader.LanguageVersionOf): {refused}");
+                    }
+                }
+
                 if (library == 0)
                 {
                     error = MetalNative.DescribeError(compileError);
