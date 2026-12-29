@@ -106,6 +106,19 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
             pm4.IndexType(0);
         }
 
+        // The same with a vertex program and user data of the caller's.
+        public void Programs(ScenePm4 pm4, ulong vertex, uint[] vertexUserData, uint[] program, uint[] userData)
+        {
+            _state.VertexShader(vertex, vertexUserData);
+            _state.PixelShader(_rig.Program(program), userData);
+            _state.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.IndexType(0);
+        }
+
+        // The stripes' vertices, four each, as the float4 positions of a vertex buffer.
+        public float[] Positions => [.. _vertices.SelectMany(vertex => new[] { vertex.X, vertex.Y, vertex.Z, 1f })];
+
         // The same stripes in other buffers, each quad's upper vertices at another height.
         public uint[] MeshWithTop(float top) =>
             _rig.UploadMesh([.. _vertices.Select((vertex, index) => index % 4 < 2 ? vertex : SceneVertex.At(_vertices[index].X, top, 0.5f, 0, 0, 0))]);

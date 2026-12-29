@@ -234,12 +234,20 @@ internal sealed unsafe class SceneMemory : IGuestBackedSpace, ICpuMemory, IDispo
 
     public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
     {
+        if (View.Size != 0 && address >= View.Address && address + size <= View.Address + View.Size)
+            address = View.Target + (address - View.Address);
         alias = IsBackedRange(address, size) ? (ulong)_block + (address - Origin) : 0;
         return alias != 0;
     }
 
     /// <summary>A mapped range with no backing alias: the CPU reads and writes it, IsBackedRange answers false.</summary>
     public (ulong Address, ulong Size) NoAlias { get; set; }
+
+    /// <summary>
+    /// A range the GPU sees the backing of another through, as a title maps one physical range at two addresses. The CPU
+    /// side does not follow: a scene writes and fills through Target.
+    /// </summary>
+    public (ulong Address, ulong Target, ulong Size) View { get; set; }
 
     private bool MeetsNoAlias(ulong address, ulong size) =>
         NoAlias.Size != 0 && address < NoAlias.Address + NoAlias.Size && NoAlias.Address < address + size;
