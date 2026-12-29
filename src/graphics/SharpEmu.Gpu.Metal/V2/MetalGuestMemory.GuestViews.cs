@@ -1,11 +1,13 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
+
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
-/// Guest views: no-copy buffers over the guest's own mapping of a range, for reads of a
-/// range no window covers.
+/// Guest views: no-copy buffers over a private mapping of a range's pages in guest order, for
+/// ranges no window covers.
 ///
 /// <para>
 /// A window is a slice of the canonical alias, so it can hold only a range that is one run
@@ -13,9 +15,20 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// (Demon's Souls BatchMaps 64 KiB pages) makes ranges that are contiguous to the guest and
 /// to the host - the backed views are mapped at their guest addresses - but not in the
 /// backing, and every such binding used to be copied: into the ring per bind, or into the
-/// staged-range cache, which grew to half a gigabyte. A buffer over the guest mapping reads
-/// the same physical pages the windows map, in guest order, with no copy and no page watch:
+/// staged-range cache, which grew to half a gigabyte. A buffer over the pages
+/// mapped in guest order reads the same memory the windows map, with no copy and no page watch:
 /// what the GPU reads is guest memory when the work runs, as through a window.
+/// </para>
+///
+/// <para>
+/// The buffer is not made over the guest's own mapping. Its pages are read-only while a CPU store to
+/// them is watched, and a buffer made over a range with one such page is read-only for the GPU as a
+/// whole, for good: every store through it was dropped, with no error. An open-world title builds the
+/// BVHs it streams in on the GPU, and those of more than 4 MiB, whose passes write through a view
+/// (MetalRenderHost.WrittenGuestViews.cs), kept the packed leaves of the file: rays went through the
+/// largest buildings, and the light that comes in off them was missing, in most starts but not in all.
+/// So the pages are mapped once more from the canonical alias, which nothing protects
+/// (<see cref="MetalPrivateMapping"/>); a range that is one run of the backing is used in the alias itself.
 /// </para>
 ///
 /// <para>
@@ -35,8 +48,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// was replaced afterwards still read the old pages. So a view is dropped as soon as the
 /// guest unmaps any of its range (<see cref="OnGuestUnmap"/>) or maps it again
 /// (<see cref="OnGuestMapped"/>), and its buffer is released
-/// once the submissions that bound it have completed. Making a view over a PROT_NONE page
-/// fails; the binding is then staged as before. Views are cached by range and reused by any
+/// once the submissions that bound it have completed. No view is made over a chunk a texture holds
+/// in place of the backing (single copy); the binding is then staged. Views are cached by range and reused by any
 /// binding inside one, named only by the submissions that bind them, released after
 /// <see cref="IdleWindowSerials"/> idle submissions, and, past a budget
 /// (SHARPEMU_METAL_V2_GUEST_VIEW_MB, default 1024), least recently used first.
@@ -71,6 +84,12 @@ internal sealed partial class MetalGuestMemory
         public ulong End;
         public nint Buffer;
         public ulong GpuAddress;
+
+        // The private mapping the buffer is made over, unmapped after it; 0 when it is made over the alias itself.
+        public ulong Mapping;
+
+        // The backing bytes it maps, as offsets, for the discard guard.
+        public (ulong Offset, ulong Length)[] Runs = [];
         public ulong LastUseSerial;
         public bool Touched;
 
@@ -79,7 +98,8 @@ internal sealed partial class MetalGuestMemory
 
     private readonly object _viewLock = new();
     private readonly Dictionary<(ulong Start, ulong End), GuestView> _views = new();
-    private readonly List<(nint Buffer, ulong Bytes, ulong Serial)> _retiredViews = new();
+    private readonly List<GuestView> _retiredViews = new();
+    private readonly List<(ulong Source, ulong Length)> _viewRuns = new();
 
     // The views the submission being recorded bound: worker only.
     private readonly List<GuestView> _touchedViews = new();
@@ -93,6 +113,8 @@ internal sealed partial class MetalGuestMemory
     private long _viewInvalidations;
     private long _viewCreateFailures;
     private long _viewsUnbacked;
+    private long _viewRunsMapped;
+    private long _viewCreateTicks;
 
     /// <summary>
     /// Guest views alive and the bytes they map, created and released since startup, binds
@@ -112,6 +134,10 @@ internal sealed partial class MetalGuestMemory
         }
     }
 
+    /// <summary>Runs of the backing the views made so far were put together from, and the time making them took.</summary>
+    public (long Runs, double Milliseconds) GuestViewCreateCost =>
+        (Interlocked.Read(ref _viewRunsMapped), Interlocked.Read(ref _viewCreateTicks) * 1000.0 / Stopwatch.Frequency);
+
     /// <summary>Dropped views whose buffers wait for a submission to complete: count, bytes, oldest serial (zero when none).</summary>
     public (int Count, ulong Bytes, ulong OldestSerial) RetiredViewCounts
     {
@@ -121,10 +147,10 @@ internal sealed partial class MetalGuestMemory
             {
                 ulong bytes = 0;
                 var oldest = ulong.MaxValue;
-                foreach (var (_, size, serial) in _retiredViews)
+                foreach (var view in _retiredViews)
                 {
-                    bytes += size;
-                    oldest = Math.Min(oldest, serial);
+                    bytes += view.Size;
+                    oldest = Math.Min(oldest, view.LastUseSerial);
                 }
 
                 return (_retiredViews.Count, bytes, _retiredViews.Count == 0 ? 0 : oldest);
@@ -159,10 +185,10 @@ internal sealed partial class MetalGuestMemory
         GuestViewsEnabled && !StageEverything && size >= GuestViewMinBytes && size <= _maxWindowBytes;
 
     /// <summary>
-    /// A read-only binding of a range no window covers, over the guest's own mapping of it;
+    /// A binding of a range no window covers, over a mapping of its pages in guest order;
     /// false when the range is not wholly backed views or the device refuses the buffer. The
-    /// caller must not bind it for a write, nor where the command buffer being recorded has
-    /// already written the bytes (see the type's remarks).
+    /// caller must not bind it where the command buffer being recorded has already written the
+    /// bytes, and for a write only as MetalRenderHost.WrittenGuestViews.cs does (see the type's remarks).
     /// </summary>
     public bool TryResolveGuestView(ulong gpuVa, ulong size, out MetalGuestRange range)
     {
@@ -267,30 +293,43 @@ internal sealed partial class MetalGuestMemory
     // Caller holds _viewLock.
     private GuestView? CreateView(ulong start, ulong end)
     {
+        var began = Stopwatch.GetTimestamp();
         var viewStart = start & ~(GuestViewPageBytes - 1);
         var viewEnd = (end + GuestViewPageBytes - 1) & ~(GuestViewPageBytes - 1);
         var length = viewEnd - viewStart;
-        if (!_backing.TryResolveBackedHostView(viewStart, length, out var host) || (host & (GuestViewPageBytes - 1)) != 0)
+        if (!_backing.TryResolveBackedHostView(viewStart, length, out _) || !TryCollectViewRuns(viewStart, length))
         {
             _viewsUnbacked++;
+            return null;
+        }
+
+        // One run: the alias is read-write and holds the range as it is.
+        ulong mapping = 0;
+        if (_viewRuns.Count > 1 && !MetalPrivateMapping.TryCreate(_viewRuns, length, out mapping))
+        {
+            _viewCreateFailures++;
+            MetalV2Diagnostics.InfoOnce(
+                "guest-view-unmapped",
+                "The pages of a guest range could not be mapped side by side; the range is staged instead: " +
+                $"address=0x{viewStart:X16} size=0x{length:X} runs={_viewRuns.Count}.");
             return null;
         }
 
         var buffer = MetalV2Native.SendNewBufferNoCopy(
             _device,
             SelNewBufferNoCopy,
-            (nint)host,
+            (nint)(mapping != 0 ? mapping : _viewRuns[0].Source),
             (nuint)length,
             Mtl.ResourceStorageModeShared | HazardTrackingMode,
             0);
         MetalBufferLiveness.NoteCreated(buffer);
         if (buffer == 0)
         {
-            // A page of it is not readable (PROT_NONE) or not mapped at all.
+            MetalPrivateMapping.Release(mapping, length);
             _viewCreateFailures++;
             MetalV2Diagnostics.InfoOnce(
                 "guest-view-refused",
-                "The device refused a no-copy buffer over a guest mapping; the range is staged instead: " +
+                "The device refused a no-copy buffer over a guest range; the range is staged instead: " +
                 $"address=0x{viewStart:X16} size=0x{length:X}.");
             return null;
         }
@@ -301,6 +340,8 @@ internal sealed partial class MetalGuestMemory
             Start = viewStart,
             End = viewEnd,
             Buffer = buffer,
+            Mapping = mapping,
+            Runs = _viewRuns.ConvertAll(run => (run.Source - _aliasBase, run.Length)).ToArray(),
             GpuAddress = MetalNative.SendGpuAddress(buffer, SelGpuAddress),
         };
         _views[(viewStart, viewEnd)] = view;
@@ -313,7 +354,80 @@ internal sealed partial class MetalGuestMemory
             CommitResidency();
         }
 
+        Interlocked.Add(ref _viewRunsMapped, _viewRuns.Count);
+        Interlocked.Add(ref _viewCreateTicks, Stopwatch.GetTimestamp() - began);
         return view;
+    }
+
+    // Caller holds _viewLock. The runs of the backing behind a range of whole host pages, as addresses in the canonical
+    // alias, into _viewRuns. False when a page has no backing, lies unaligned in it, or is held by a texture.
+    private bool TryCollectViewRuns(ulong start, ulong length)
+    {
+        _viewRuns.Clear();
+        for (ulong done = 0; done < length;)
+        {
+            var size = ContiguousBackedPrefix(start + done, length - done, GuestViewPageBytes);
+            if (size == 0 || !_backing.TryResolveBackingAliasSpan(start + done, size, out var alias) || !InAlias(alias, size) ||
+                (alias & (GuestViewPageBytes - 1)) != 0 ||
+                (_singleCopy is { } singleCopy && singleCopy.AnyReleased(alias - _aliasBase, size)))
+            {
+                return false;
+            }
+
+            _viewRuns.Add((alias, size));
+            done += size;
+        }
+
+        return _viewRuns.Count != 0;
+    }
+
+    // Whether a submission not yet completed bound a view, dropped since or not, over any of the backing bytes [offset, end).
+    // The view lock is only tried, as the window lock is.
+    private bool GpuMayReadThroughView(ulong offset, ulong end)
+    {
+        if (!Monitor.TryEnter(_viewLock, 50))
+        {
+            return true;
+        }
+
+        try
+        {
+            var completed = Volatile.Read(ref _completedSerial);
+            foreach (var view in _views.Values)
+            {
+                if (view.LastUseSerial > completed && MapsBacking(view, offset, end))
+                {
+                    return true;
+                }
+            }
+
+            foreach (var view in _retiredViews)
+            {
+                if (view.LastUseSerial > completed && MapsBacking(view, offset, end))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            Monitor.Exit(_viewLock);
+        }
+    }
+
+    private static bool MapsBacking(GuestView view, ulong offset, ulong end)
+    {
+        foreach (var (start, length) in view.Runs)
+        {
+            if (start < end && offset < start + length)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // Caller holds _viewLock. The buffer stays until the last submission that bound it completes.
@@ -326,7 +440,7 @@ internal sealed partial class MetalGuestMemory
 
         Volatile.Write(ref _viewCount, _views.Count);
         _viewBytes -= view.Size;
-        _retiredViews.Add((view.Buffer, view.Size, view.LastUseSerial));
+        _retiredViews.Add(view);
         Interlocked.Add(ref _retiredBytes, (long)view.Size);
     }
 
@@ -404,21 +518,22 @@ internal sealed partial class MetalGuestMemory
     {
         for (var index = _retiredViews.Count - 1; index >= 0; index--)
         {
-            var (buffer, size, serial) = _retiredViews[index];
-            if (serial > _completedSerial)
+            var view = _retiredViews[index];
+            if (view.LastUseSerial > _completedSerial)
             {
                 continue;
             }
 
-            Interlocked.Add(ref _retiredBytes, -(long)size);
+            Interlocked.Add(ref _retiredBytes, -(long)view.Size);
 
             if (_windowsInSet)
             {
-                RemoveResident(buffer);
+                RemoveResident(view.Buffer);
             }
 
-            MetalBufferLiveness.NoteRelease(buffer, $"view last_used={serial} completed={_completedSerial} recording={_submissionSerial}");
-            MetalNative.SendVoid(buffer, SelRelease);
+            MetalBufferLiveness.NoteRelease(view.Buffer, $"view last_used={view.LastUseSerial} completed={_completedSerial} recording={_submissionSerial}");
+            MetalNative.SendVoid(view.Buffer, SelRelease);
+            MetalPrivateMapping.Release(view.Mapping, view.Size);
             _viewsReleased++;
             _retiredViews.RemoveAt(index);
         }
@@ -431,12 +546,14 @@ internal sealed partial class MetalGuestMemory
             foreach (var view in _views.Values)
             {
                 MetalNative.SendVoid(view.Buffer, SelRelease);
+                MetalPrivateMapping.Release(view.Mapping, view.Size);
             }
 
-            foreach (var (buffer, size, _) in _retiredViews)
+            foreach (var view in _retiredViews)
             {
-                MetalNative.SendVoid(buffer, SelRelease);
-                Interlocked.Add(ref _retiredBytes, -(long)size);
+                MetalNative.SendVoid(view.Buffer, SelRelease);
+                MetalPrivateMapping.Release(view.Mapping, view.Size);
+                Interlocked.Add(ref _retiredBytes, -(long)view.Size);
             }
 
             _views.Clear();

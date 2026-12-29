@@ -5,8 +5,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
 /// Written guest views: a compute dispatch's large written storage range that no window covers is bound through a guest
-/// view - guest memory itself - instead of being staged. Staging a written range copies it into the ring and into a
-/// pristine twin and diffs it back after the dispatch: Black Myth: Wukong binds a 128 MiB written range over scattered
+/// view - its pages themselves, through a mapping of their own - instead of being staged. Staging a written range copies
+/// it into the ring and into a pristine twin and diffs it back after the dispatch: Black Myth: Wukong binds a 128 MiB written range over scattered
 /// backing about 1.6 times a frame, some 200 MB of copies a frame.
 ///
 /// A guest view is a second GPU address for those pages, and two buffers over the same pages are not coherent inside one

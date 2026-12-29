@@ -39,8 +39,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// begins;</item>
 /// <item>a range that is backed but not contiguous in the backing (pages mapped one by one
 /// from scattered offsets), or that crosses a cut this command buffer may no longer move, is
-/// read through a guest view: a no-copy buffer over the guest's
-/// own mapping of it (MetalGuestMemory.GuestViews.cs), when nothing in the command buffer
+/// read through a guest view: a no-copy buffer over a mapping of its
+/// pages in guest order (MetalGuestMemory.GuestViews.cs), when nothing in the command buffer
 /// being recorded writes those bytes through another address;</item>
 /// <item>anything else no window covers is staged through the per-submission upload ring;
 /// a binding is staged whole up to the largest window (<see cref="DefaultMaxWindowBytes"/>),

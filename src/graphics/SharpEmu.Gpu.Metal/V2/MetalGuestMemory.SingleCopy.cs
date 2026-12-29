@@ -400,7 +400,7 @@ internal sealed partial class MetalGuestMemory
         }
     }
 
-    // Guest views (buffers over the guest's own mapping) over a punched chunk would keep
+    // Guest views (buffers over the guest's pages) over a punched chunk would keep
     // reading the real chunk: they go, and none is made over it while it is watched.
     private void DropSingleCopyGuestViews()
     {

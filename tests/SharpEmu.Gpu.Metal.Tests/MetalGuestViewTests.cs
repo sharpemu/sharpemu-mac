@@ -354,6 +354,104 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
         Assert.Equal(1L, memory.GuestViewCounts.Released);
     }
 
+    // A guest page is read-only while a CPU store to it is watched, and a page the guest may not touch is not even that. A
+    // no-copy buffer takes the protection of the pages it is made over, one page for all of them and for as long as it
+    // lives, so a view over the guest's own mapping dropped every store of the GPU without an error.
+    // Both kinds of view: pages put together from many runs of the backing, and one run used in the alias itself.
+    [Theory]
+    [InlineData(ShmScatteredBacking.ProtRead, 5, false)]
+    [InlineData(ShmScatteredBacking.ProtNone, 5, false)]
+    [InlineData(ShmScatteredBacking.ProtRead, 0, false)]
+    [InlineData(ShmScatteredBacking.ProtRead, 5, true)]
+    [InlineData(ShmScatteredBacking.ProtNone, 0, true)]
+    public void StoresThroughAViewMadeWhileAGuestPageWasProtectedReachGuestMemory(int protection, int piece, bool oneRun)
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        backing.FillAliasPattern(0x9E3779B1u);
+        using var harness = new MetalTransferHarness(Device.Value);
+        using var memory = Memory(backing);
+        const ulong size = 4 * Mib;
+        var stores = MetalTileOracle.Pattern((int)size, 0xC0FFEE);
+        var source = harness.Buffer(stores);
+
+        if (oneRun)
+        {
+            for (var next = 0; next < (int)(size / ShmScatteredBacking.Piece); next++)
+            {
+                backing.Remap(next, (ulong)next * ShmScatteredBacking.Piece);
+            }
+        }
+
+        harness.Begin();
+        memory.BeginSubmission(1, 0);
+        backing.Protect(piece, protection);
+        Assert.True(memory.TryResolveGuestView(backing.Base, size, out var view), $"Guest-view counters: {memory.GuestViewCounts}");
+        Assert.Equal(oneRun ? 1L : (long)(size / ShmScatteredBacking.Piece), memory.GuestViewCreateCost.Runs);
+        var store = harness.CommandBuffer.BlitEncoder();
+        store.CopyBuffer(source, 0, view.Buffer, (nuint)view.Offset, (nuint)size);
+        store.EndEncoding();
+        harness.Submit();
+
+        backing.Protect(piece, ShmScatteredBacking.ProtRead | ShmScatteredBacking.ProtWrite);
+        var bytes = new byte[size];
+        Assert.True(backing.TryRead(backing.Base, bytes));
+        AssertEqualBytes(stores, bytes);
+    }
+
+    // The guest frees memory once its own view of the GPU says the work is done, which can be ahead of the GPU here. The
+    // unmap ahead of the release drops the view, but its buffer is still read, so the pages must stay until the submission
+    // has completed.
+    [Fact]
+    public void TheBackingUnderAViewIsNotEmptiedBeforeTheSubmissionsThatBoundItComplete()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        using var memory = Memory(backing);
+        const ulong size = 2 * Mib;
+        var inside = backing.BackingOffsetOf(backing.Base + (7 * ShmScatteredBacking.Piece));
+        var outside = backing.BackingOffsetOf(backing.Base + size);
+
+        memory.BeginSubmission(1, 0);
+        Assert.False(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
+        Assert.True(memory.TryResolveGuestView(backing.Base, size, out _), $"Guest-view counters: {memory.GuestViewCounts}");
+        Assert.True(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
+        Assert.False(memory.GpuMayReadBacking(outside, ShmScatteredBacking.Piece));
+
+        memory.OnGuestUnmap(backing.Base, size);
+        Assert.Equal(1L, memory.GuestViewCounts.Invalidated);
+        Assert.True(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
+
+        memory.NoteCompleted(1);
+        Assert.False(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
+    }
+
+    // A page with no run of the backing behind it cannot be in a view; the range around it is left to staging.
+    [Fact]
+    public void ARangeWithAPageOutsideTheBackingGetsNoView()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        using var memory = Memory(backing);
+        backing.Unback(9);
+        memory.BeginSubmission(1, 0);
+        Assert.False(memory.TryResolveGuestView(backing.Base, 2 * Mib, out _));
+        Assert.True(memory.TryResolveGuestView(backing.Base + (10 * ShmScatteredBacking.Piece), 2 * Mib, out _));
+        Assert.Equal(1L, memory.GuestViewCounts.Unbacked);
+    }
+
     // The host unmaps of a streamed range follow while the GPU worker runs on: a bind behind the notice of the unmap and
     // ahead of the unmap itself makes a view over the old pages. The mapping that follows has to drop it.
     [Fact]
@@ -502,9 +600,9 @@ internal sealed unsafe class ShmScatteredBacking : IGuestBackedSpace, ICpuMemory
 {
     public const ulong Piece = 64 * 1024;
 
-    private const int ProtNone = 0;
-    private const int ProtRead = 1;
-    private const int ProtWrite = 2;
+    public const int ProtNone = 0;
+    public const int ProtRead = 1;
+    public const int ProtWrite = 2;
     private const int MapShared = 0x1;
     private const int MapPrivate = 0x2;
     private const int MapFixed = 0x10;
@@ -574,6 +672,15 @@ internal sealed unsafe class ShmScatteredBacking : IGuestBackedSpace, ICpuMemory
         }
 
         _offsets[piece] = backingOffset;
+    }
+
+    /// <summary>Protects one guest page, as a write watch or the guest does; the alias stays as it is.</summary>
+    public void Protect(int piece, int protection)
+    {
+        if (mprotect((nint)(Base + ((ulong)piece * Piece)), (nuint)Piece, protection) != 0)
+        {
+            throw new InvalidOperationException($"mprotect of a guest page failed: errno={Marshal.GetLastPInvokeError()}");
+        }
     }
 
     /// <summary>Takes one guest page out of the backing: the CPU still reads and writes it, no window can hold it.</summary>
@@ -682,6 +789,9 @@ internal sealed unsafe class ShmScatteredBacking : IGuestBackedSpace, ICpuMemory
 
     [DllImport("libc", SetLastError = true)]
     private static extern nint mmap(nint address, nuint length, int protection, int flags, int descriptor, long offset);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int mprotect(nint address, nuint length, int protection);
 
     [DllImport("libc", SetLastError = true)]
     private static extern int munmap(nint address, nuint length);
