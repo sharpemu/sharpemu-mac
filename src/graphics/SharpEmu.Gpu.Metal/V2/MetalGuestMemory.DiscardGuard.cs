@@ -7,7 +7,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 // The Metal answer to GuestBackingDiscardGuard: a window over the backing bytes that a submission not yet completed
 // uses (its LastUsedSerial: a binding resolved through it, or the device-address windows an encoder named), or a window a
-// cut replaced whose buffer waits for a submission still running, may still be read by the GPU, so those chunks must not
+// cut replaced whose buffer waits for a submission still running, or a guest view over them (one the unmap that comes ahead
+// of the release has dropped included), may still be read by the GPU, so those chunks must not
 // be emptied yet. One title's page faults (kIOGPUCommandBufferCallbackErrorPageFault, compute 0x9DA57B4C) lost
 // whole command buffers, and the work after them read the garbage they left.
 internal sealed partial class MetalGuestMemory
@@ -66,12 +67,12 @@ internal sealed partial class MetalGuestMemory
                     return true;
                 }
             }
-
-            return false;
         }
         finally
         {
             Monitor.Exit(_windowLock);
         }
+
+        return GpuMayReadThroughView(offset, end);
     }
 }

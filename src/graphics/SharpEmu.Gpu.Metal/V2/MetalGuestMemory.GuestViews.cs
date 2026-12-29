@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
+
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
@@ -85,6 +87,9 @@ internal sealed partial class MetalGuestMemory
 
         // The private mapping the buffer is made over, unmapped after it; 0 when it is made over the alias itself.
         public ulong Mapping;
+
+        // The backing bytes it maps, as offsets, for the discard guard.
+        public (ulong Offset, ulong Length)[] Runs = [];
         public ulong LastUseSerial;
         public bool Touched;
 
@@ -93,7 +98,7 @@ internal sealed partial class MetalGuestMemory
 
     private readonly object _viewLock = new();
     private readonly Dictionary<(ulong Start, ulong End), GuestView> _views = new();
-    private readonly List<(nint Buffer, ulong Bytes, ulong Mapping, ulong Serial)> _retiredViews = new();
+    private readonly List<GuestView> _retiredViews = new();
     private readonly List<(ulong Source, ulong Length)> _viewRuns = new();
 
     // The views the submission being recorded bound: worker only.
@@ -108,6 +113,8 @@ internal sealed partial class MetalGuestMemory
     private long _viewInvalidations;
     private long _viewCreateFailures;
     private long _viewsUnbacked;
+    private long _viewRunsMapped;
+    private long _viewCreateTicks;
 
     /// <summary>
     /// Guest views alive and the bytes they map, created and released since startup, binds
@@ -127,6 +134,10 @@ internal sealed partial class MetalGuestMemory
         }
     }
 
+    /// <summary>Runs of the backing the views made so far were put together from, and the time making them took.</summary>
+    public (long Runs, double Milliseconds) GuestViewCreateCost =>
+        (Interlocked.Read(ref _viewRunsMapped), Interlocked.Read(ref _viewCreateTicks) * 1000.0 / Stopwatch.Frequency);
+
     /// <summary>Dropped views whose buffers wait for a submission to complete: count, bytes, oldest serial (zero when none).</summary>
     public (int Count, ulong Bytes, ulong OldestSerial) RetiredViewCounts
     {
@@ -136,10 +147,10 @@ internal sealed partial class MetalGuestMemory
             {
                 ulong bytes = 0;
                 var oldest = ulong.MaxValue;
-                foreach (var (_, size, _, serial) in _retiredViews)
+                foreach (var view in _retiredViews)
                 {
-                    bytes += size;
-                    oldest = Math.Min(oldest, serial);
+                    bytes += view.Size;
+                    oldest = Math.Min(oldest, view.LastUseSerial);
                 }
 
                 return (_retiredViews.Count, bytes, _retiredViews.Count == 0 ? 0 : oldest);
@@ -282,6 +293,7 @@ internal sealed partial class MetalGuestMemory
     // Caller holds _viewLock.
     private GuestView? CreateView(ulong start, ulong end)
     {
+        var began = Stopwatch.GetTimestamp();
         var viewStart = start & ~(GuestViewPageBytes - 1);
         var viewEnd = (end + GuestViewPageBytes - 1) & ~(GuestViewPageBytes - 1);
         var length = viewEnd - viewStart;
@@ -329,6 +341,7 @@ internal sealed partial class MetalGuestMemory
             End = viewEnd,
             Buffer = buffer,
             Mapping = mapping,
+            Runs = _viewRuns.ConvertAll(run => (run.Source - _aliasBase, run.Length)).ToArray(),
             GpuAddress = MetalNative.SendGpuAddress(buffer, SelGpuAddress),
         };
         _views[(viewStart, viewEnd)] = view;
@@ -341,6 +354,8 @@ internal sealed partial class MetalGuestMemory
             CommitResidency();
         }
 
+        Interlocked.Add(ref _viewRunsMapped, _viewRuns.Count);
+        Interlocked.Add(ref _viewCreateTicks, Stopwatch.GetTimestamp() - began);
         return view;
     }
 
@@ -366,6 +381,55 @@ internal sealed partial class MetalGuestMemory
         return _viewRuns.Count != 0;
     }
 
+    // Whether a submission not yet completed bound a view, dropped since or not, over any of the backing bytes [offset, end).
+    // The view lock is only tried, as the window lock is.
+    private bool GpuMayReadThroughView(ulong offset, ulong end)
+    {
+        if (!Monitor.TryEnter(_viewLock, 50))
+        {
+            return true;
+        }
+
+        try
+        {
+            var completed = Volatile.Read(ref _completedSerial);
+            foreach (var view in _views.Values)
+            {
+                if (view.LastUseSerial > completed && MapsBacking(view, offset, end))
+                {
+                    return true;
+                }
+            }
+
+            foreach (var view in _retiredViews)
+            {
+                if (view.LastUseSerial > completed && MapsBacking(view, offset, end))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        finally
+        {
+            Monitor.Exit(_viewLock);
+        }
+    }
+
+    private static bool MapsBacking(GuestView view, ulong offset, ulong end)
+    {
+        foreach (var (start, length) in view.Runs)
+        {
+            if (start < end && offset < start + length)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // Caller holds _viewLock. The buffer stays until the last submission that bound it completes.
     private void RemoveViewLocked(GuestView view)
     {
@@ -376,7 +440,7 @@ internal sealed partial class MetalGuestMemory
 
         Volatile.Write(ref _viewCount, _views.Count);
         _viewBytes -= view.Size;
-        _retiredViews.Add((view.Buffer, view.Size, view.Mapping, view.LastUseSerial));
+        _retiredViews.Add(view);
         Interlocked.Add(ref _retiredBytes, (long)view.Size);
     }
 
@@ -454,22 +518,22 @@ internal sealed partial class MetalGuestMemory
     {
         for (var index = _retiredViews.Count - 1; index >= 0; index--)
         {
-            var (buffer, size, mapping, serial) = _retiredViews[index];
-            if (serial > _completedSerial)
+            var view = _retiredViews[index];
+            if (view.LastUseSerial > _completedSerial)
             {
                 continue;
             }
 
-            Interlocked.Add(ref _retiredBytes, -(long)size);
+            Interlocked.Add(ref _retiredBytes, -(long)view.Size);
 
             if (_windowsInSet)
             {
-                RemoveResident(buffer);
+                RemoveResident(view.Buffer);
             }
 
-            MetalBufferLiveness.NoteRelease(buffer, $"view last_used={serial} completed={_completedSerial} recording={_submissionSerial}");
-            MetalNative.SendVoid(buffer, SelRelease);
-            MetalPrivateMapping.Release(mapping, size);
+            MetalBufferLiveness.NoteRelease(view.Buffer, $"view last_used={view.LastUseSerial} completed={_completedSerial} recording={_submissionSerial}");
+            MetalNative.SendVoid(view.Buffer, SelRelease);
+            MetalPrivateMapping.Release(view.Mapping, view.Size);
             _viewsReleased++;
             _retiredViews.RemoveAt(index);
         }
@@ -485,11 +549,11 @@ internal sealed partial class MetalGuestMemory
                 MetalPrivateMapping.Release(view.Mapping, view.Size);
             }
 
-            foreach (var (buffer, size, mapping, _) in _retiredViews)
+            foreach (var view in _retiredViews)
             {
-                MetalNative.SendVoid(buffer, SelRelease);
-                MetalPrivateMapping.Release(mapping, size);
-                Interlocked.Add(ref _retiredBytes, -(long)size);
+                MetalNative.SendVoid(view.Buffer, SelRelease);
+                MetalPrivateMapping.Release(view.Mapping, view.Size);
+                Interlocked.Add(ref _retiredBytes, -(long)view.Size);
             }
 
             _views.Clear();

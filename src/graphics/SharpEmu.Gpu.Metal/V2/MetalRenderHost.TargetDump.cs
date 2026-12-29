@@ -639,7 +639,7 @@ internal sealed partial class MetalRenderHost
             .Select(entry => entry.Split(':'))
             .Where(parts => parts.Length == 2 &&
                 ulong.TryParse(parts[0].Replace("0x", string.Empty), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _) &&
-                int.TryParse(parts[1].Replace("0x", string.Empty), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _))
+                int.TryParse(parts[1].Replace("0x", string.Empty), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var bytes) && bytes > 0)
             .Select(parts => (ulong.Parse(parts[0].Replace("0x", string.Empty), NumberStyles.HexNumber, CultureInfo.InvariantCulture),
                 int.Parse(parts[1].Replace("0x", string.Empty), NumberStyles.HexNumber, CultureInfo.InvariantCulture)))
             .ToArray();

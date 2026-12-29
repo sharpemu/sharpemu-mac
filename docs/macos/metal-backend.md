@@ -143,8 +143,10 @@ pages for that command buffer, so the windows are kept small:
   default). A range inside one window binds it. A range across a cut moves the
   cut (`MetalWindowPartition`, `MetalWindowSet`).
 - A range that is backed but not contiguous in the backing is read through a
-  guest view, a no-copy buffer over the guest's own mapping
-  (`MetalGuestMemory.GuestViews.cs`).
+  guest view, a no-copy buffer over a private mapping of the same pages in guest
+  order (`MetalGuestMemory.GuestViews.cs`). It is not made over the guest's own
+  mapping: Metal gives the GPU a buffer read-only, without an error, when one of its
+  pages is read-only at creation, and watched guest pages are.
 - Anything else is staged through a per-submission upload ring
   (`MetalStagingPool`, `MetalStagedStorage`, `MetalStagedRangeCache`).
 - Windows are `hazardTrackingModeUntracked`. A submission names only the windows

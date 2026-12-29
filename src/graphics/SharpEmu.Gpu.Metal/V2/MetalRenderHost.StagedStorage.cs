@@ -389,8 +389,9 @@ internal sealed partial class MetalRenderHost
     private string GuestViewCounters()
     {
         var v = _guestMemory.GuestViewCounts;
+        var cost = _guestMemory.GuestViewCreateCost;
         return $" guest_views={v.Alive} guest_view_mb={v.Bytes / (1024 * 1024)} guest_views_created={v.Created} " +
-            $"guest_views_released={v.Released} guest_view_binds={v.Binds} guest_view_bind_mb={v.BindBytes / (1024 * 1024)} " +
+            $"guest_view_runs={cost.Runs} guest_view_create_ms={cost.Milliseconds:F1} guest_views_released={v.Released} guest_view_binds={v.Binds} guest_view_bind_mb={v.BindBytes / (1024 * 1024)} " +
             $"guest_view_unmapped={v.Invalidated} guest_view_refused={v.CreateFailures} guest_view_unbacked={v.Unbacked} " +
             $"guest_view_refused_writes={Interlocked.Read(ref _guestViewRefusedWrites)} " +
             WrittenGuestViewCounters() + " " + SharedStagingCounters() + " " + UnmapCounters() + " " +

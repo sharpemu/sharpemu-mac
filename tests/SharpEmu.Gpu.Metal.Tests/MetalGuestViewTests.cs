@@ -357,11 +357,14 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
     // A guest page is read-only while a CPU store to it is watched, and a page the guest may not touch is not even that. A
     // no-copy buffer takes the protection of the pages it is made over, one page for all of them and for as long as it
     // lives, so a view over the guest's own mapping dropped every store of the GPU without an error.
+    // Both kinds of view: pages put together from many runs of the backing, and one run used in the alias itself.
     [Theory]
-    [InlineData(ShmScatteredBacking.ProtRead, 5)]
-    [InlineData(ShmScatteredBacking.ProtNone, 5)]
-    [InlineData(ShmScatteredBacking.ProtRead, 0)]
-    public void StoresThroughAViewMadeWhileAGuestPageWasProtectedReachGuestMemory(int protection, int piece)
+    [InlineData(ShmScatteredBacking.ProtRead, 5, false)]
+    [InlineData(ShmScatteredBacking.ProtNone, 5, false)]
+    [InlineData(ShmScatteredBacking.ProtRead, 0, false)]
+    [InlineData(ShmScatteredBacking.ProtRead, 5, true)]
+    [InlineData(ShmScatteredBacking.ProtNone, 0, true)]
+    public void StoresThroughAViewMadeWhileAGuestPageWasProtectedReachGuestMemory(int protection, int piece, bool oneRun)
     {
         if (!RequireDevice())
         {
@@ -376,10 +379,19 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
         var stores = MetalTileOracle.Pattern((int)size, 0xC0FFEE);
         var source = harness.Buffer(stores);
 
+        if (oneRun)
+        {
+            for (var next = 0; next < (int)(size / ShmScatteredBacking.Piece); next++)
+            {
+                backing.Remap(next, (ulong)next * ShmScatteredBacking.Piece);
+            }
+        }
+
         harness.Begin();
         memory.BeginSubmission(1, 0);
         backing.Protect(piece, protection);
         Assert.True(memory.TryResolveGuestView(backing.Base, size, out var view), $"Guest-view counters: {memory.GuestViewCounts}");
+        Assert.Equal(oneRun ? 1L : (long)(size / ShmScatteredBacking.Piece), memory.GuestViewCreateCost.Runs);
         var store = harness.CommandBuffer.BlitEncoder();
         store.CopyBuffer(source, 0, view.Buffer, (nuint)view.Offset, (nuint)size);
         store.EndEncoding();
@@ -389,6 +401,37 @@ public sealed unsafe partial class MetalGuestViewTests(ITestOutputHelper output)
         var bytes = new byte[size];
         Assert.True(backing.TryRead(backing.Base, bytes));
         AssertEqualBytes(stores, bytes);
+    }
+
+    // The guest frees memory once its own view of the GPU says the work is done, which can be ahead of the GPU here. The
+    // unmap ahead of the release drops the view, but its buffer is still read, so the pages must stay until the submission
+    // has completed.
+    [Fact]
+    public void TheBackingUnderAViewIsNotEmptiedBeforeTheSubmissionsThatBoundItComplete()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var backing = new ShmScatteredBacking(BackingBytes, ViewBytes);
+        using var memory = Memory(backing);
+        const ulong size = 2 * Mib;
+        var inside = backing.BackingOffsetOf(backing.Base + (7 * ShmScatteredBacking.Piece));
+        var outside = backing.BackingOffsetOf(backing.Base + size);
+
+        memory.BeginSubmission(1, 0);
+        Assert.False(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
+        Assert.True(memory.TryResolveGuestView(backing.Base, size, out _), $"Guest-view counters: {memory.GuestViewCounts}");
+        Assert.True(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
+        Assert.False(memory.GpuMayReadBacking(outside, ShmScatteredBacking.Piece));
+
+        memory.OnGuestUnmap(backing.Base, size);
+        Assert.Equal(1L, memory.GuestViewCounts.Invalidated);
+        Assert.True(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
+
+        memory.NoteCompleted(1);
+        Assert.False(memory.GpuMayReadBacking(inside, ShmScatteredBacking.Piece));
     }
 
     // A page with no run of the backing behind it cannot be in a view; the range around it is left to staging.
