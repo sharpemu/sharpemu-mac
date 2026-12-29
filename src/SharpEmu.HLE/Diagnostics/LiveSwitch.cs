@@ -269,6 +269,10 @@ public static class LiveSwitches
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
 
+    // How long the GPU worker keeps its core busy for a draw's or dispatch's programs that a resolving thread is working on,
+    // before it yields and sleeps (ParallelProgramPrefetch.WaitSpin.cs), in microseconds. Read at each such wait.
+    public static readonly LiveSwitch PrefetchWaitSpin = Add(Count("SHARPEMU_PREFETCH_WAIT_SPIN_US", unset: 30, most: 1000));
+
     // Memory the title has given back is cut out of the guest windows that stay wired (MetalGuestMemory.DeadPieces.cs). Read as a
     // command buffer begins; the windows follow within seconds, a few at a time.
     public static readonly LiveSwitch DeadPieces = Add(Verified("SHARPEMU_METAL_V2_DEAD_PIECES"));

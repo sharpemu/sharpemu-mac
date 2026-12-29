@@ -14,7 +14,7 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // in issue order of its own jobs, while the render thread interprets and records. The render thread takes a result for
 // the draw it runs only when the resolution completed, used the inputs the draw derives and still matches the host's
 // GPU-ownership state; otherwise it resolves the draw itself.
-public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
+public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 {
     public sealed class Job
     {
@@ -1641,6 +1641,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             $"frontier={Interlocked.Exchange(ref _unresolvedFrontier, 0)},behind={Interlocked.Exchange(ref _unresolvedBehind, 0)}," +
             $"frontier_wait_ms={Milliseconds(Interlocked.Exchange(ref _unresolvedFrontierWaitTicks, 0)).ToString("F1", culture)}," +
             $"behind_wait_ms={Milliseconds(Interlocked.Exchange(ref _unresolvedBehindWaitTicks, 0)).ToString("F1", culture)}) " +
+            $"{TakeWaitSpinReport()} " +
             $"unresolved_by_gate=({FormatByKind(_unresolvedByGate)}) gate_bound_by_gate=({FormatByKind(_gateBoundByGate)}) " +
             $"unresolved_wait_ms_by_gate=({FormatByKind(_unresolvedWaitTicksByGate, ticks => Milliseconds(ticks).ToString("F1", culture))}) " +
             $"draw_gate_raises=({FormatByKind(_drawGateRaises)}) {TakeDrawLookaheadReport()} resolver_jobs={resolverJobs} " +
@@ -1717,6 +1718,12 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchWait);
         var traced = FrameTrace.Begin();
+        if (SpinForStarted(job))
+        {
+            FrameTrace.Wait(FrameTraceWait.Job, traced, (ulong)job.Index);
+            return;
+        }
+
         var spinner = new SpinWait();
         for (var spin = 0; spin < 64 && job.State == 0; spin++)
         {
