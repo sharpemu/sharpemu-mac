@@ -52,12 +52,13 @@ public static partial class AgcExports
         private uint _repeatReportDraws;
 
         // SHARPEMU_DRAW_REPEAT=verify or SHARPEMU_DRAW_DELTA=verify: what the fast path would have done for the draw now
-        // taking the full path. Delta: the stages a delta binds again; null for a repeat.
+        // taking the full path. Delta: the stages a delta binds again, and the host's item sequence it was checked at; null for
+        // a repeat.
         private sealed record RepeatVerification(
             IReadOnlyList<(string Name, object? Value)> Before,
             RenderRecorder.RepeatedDraw Repeated,
             GuestPrimitiveType PrimitiveType,
-            (bool Vertex, bool Pixel)? Delta = null);
+            (bool Vertex, bool Pixel, long Sequence)? Delta = null);
 
         private enum DrawKind : byte
         {
@@ -216,6 +217,11 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.IndexUnmapped);
             }
 
+            if (!_recorder.RepeatIndexClearOfHeldFills(in repeated))
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.HeldFills);
+            }
+
             switch (DrawRepeat.Mode)
             {
                 case DrawRepeat.RepeatMode.Census:
@@ -319,12 +325,25 @@ public static partial class AgcExports
         {
             var renderHost = _host.RenderHost!;
             var differences = new List<string>();
-            if (expected.Delta is { } tables)
+            // Of a delta this compares what the full path left with what the delta should leave; the delta's own encode does not
+            // run. So the pipeline variant it would choose for its buffers' words is not covered, nor is a buffer of a stage bound
+            // again that the read-binding memo has no answer for beforehand (DescribeDrawDeltaState leaves those open), nor when
+            // either path commits.
+            if (expected.Delta is { } delta)
             {
                 var replay = _recorder!.LastReplay;
-                if (!replay.Offered || (replay.VertexTable, replay.PixelTable) != tables)
+                // A sequence of 0: the full path never compared the draw, which is a difference.
+                if (!(replay.Offered && replay.Replayed) && ((replay.Sequence != 0 && replay.Sequence != delta.Sequence) ||
+                    !Equals(SubmissionOf(expected.Before), SubmissionOf(renderHost.DescribeDrawRepeatState()))))
                 {
-                    differences.Add($"replay: {replay} != a replay with vertex={tables.Vertex} pixel={tables.Pixel}");
+                    // Another thread's command ran, or a commit, after the check: the delta finds that too and is refused.
+                    DrawDelta.NoteVerifyMissed();
+                    return;
+                }
+
+                if (!replay.Offered || (replay.VertexTable, replay.PixelTable) != (delta.Vertex, delta.Pixel))
+                {
+                    differences.Add($"replay: {replay} != a replay with vertex={delta.Vertex} pixel={delta.Pixel}");
                 }
                 else if (!replay.Replayed)
                 {
@@ -376,6 +395,16 @@ public static partial class AgcExports
             {
                 DrawDelta.NoteVerified();
             }
+        }
+
+        private static object? SubmissionOf(IReadOnlyList<(string Name, object? Value)> state)
+        {
+            foreach (var (name, value) in state)
+            {
+                if (name == DrawRepeat.SubmissionEntry) return value;
+            }
+
+            return null;
         }
 
         private void ReportDrawRepeat()

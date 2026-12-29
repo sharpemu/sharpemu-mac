@@ -266,6 +266,13 @@ internal sealed partial class RenderRecorder
         _host.ClampMappedIndexSize(repeated.Index.Address, repeated.Index.Size) == repeated.Index.Size;
 
     /// <summary>
+    /// Whether no fill the open pass holds can be under the draw's indices: the template's own full path checked its range by
+    /// backing (BeginRendering), so another range is drawn from only while the pass holds none.
+    /// </summary>
+    internal bool RepeatIndexClearOfHeldFills(in RepeatedDraw repeated) =>
+        repeated.DrawsNothing || repeated.Index == _repeatIndex || !_host.HoldsPassFills;
+
+    /// <summary>
     /// Encodes the armed template again as <paramref name="repeated"/> (CheckRepeat passed just before). False, with
     /// nothing drawn and the template disarmed, when obtaining the index range moved the host's state (then the full
     /// path runs and obtains the same range again).

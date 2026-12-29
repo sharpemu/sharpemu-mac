@@ -13,8 +13,8 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 internal sealed partial class RenderRecorder
 {
     // What the last recorded draw's replay came to (SHARPEMU_DRAW_DELTA=verify): offered to the host with these stages bound
-    // again, and replayed by it.
-    internal readonly record struct ReplayOutcome(bool Offered, bool Replayed, bool VertexTable, bool PixelTable);
+    // again, and replayed by it. Sequence: the host's item sequence as the draw was compared.
+    internal readonly record struct ReplayOutcome(long Sequence, bool Offered, bool Replayed, bool VertexTable, bool PixelTable);
 
     internal ReplayOutcome LastReplay { get; private set; }
 

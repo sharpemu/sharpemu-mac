@@ -62,6 +62,8 @@ public static class DrawDelta
         Empty,
         // The open command buffer is due to be committed (its command or upload budget), which only a full path does.
         CommitDue,
+        // The open pass holds a guest fill, which the full path lands first when the draw may read its bytes.
+        HeldFills,
         // What the sealed replay stands on besides the programs.
         NoReplay,
         Targets,
@@ -105,7 +107,7 @@ public static class DrawDelta
     private static readonly string[] RefusalNames =
     [
         "kind", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores", "host_moved",
-        "record_pending", "index_unmapped", "empty", "commit_due", "no_replay", "targets", "no_job", "inputs", "take", "programs",
+        "record_pending", "index_unmapped", "empty", "commit_due", "held_fills", "no_replay", "targets", "no_job", "inputs", "take", "programs",
         "pixel_active", "handles", "stores",
         "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras", "vertex_ranges",
         "vertex_heaps", "vertex_mips",
@@ -190,7 +192,8 @@ public static class DrawDelta
 
     internal static void NoteVerified() => _verified.Increment();
 
-    // The full path offered the draw to the host's replay, which refused it as it would have refused the delta.
+    // Nothing to compare: the host's replay refused the full path as it would have refused the delta, or what the delta was
+    // checked against moved before the full path recorded (another thread's command ran first, or a commit).
     internal static void NoteVerifyMissed() => _verifyMissed.Increment();
 
     internal static void Refuse(Refusal refusal) => _refusals[(int)refusal].Increment();

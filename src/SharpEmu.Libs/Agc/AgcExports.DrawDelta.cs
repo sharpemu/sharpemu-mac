@@ -27,6 +27,9 @@ public static partial class AgcExports
         // What the delta did with the job of the draw now running; reset before each whole draw.
         private DeltaTake _deltaTake;
 
+        // The host's item sequence as the delta was checked (SHARPEMU_DRAW_DELTA=verify).
+        private long _checkedSequence;
+
         // Counted beside the repeat's own refusal, which the caller notes.
         private static bool RefuseDelta(DrawDelta.Refusal refusal)
         {
@@ -77,6 +80,7 @@ public static partial class AgcExports
                 return RefuseDelta(DrawDelta.Refusal.IndexUnmapped);
             }
 
+            _checkedSequence = _host.RenderHost!.CurrentItemSequence;
             refusal = recorder.CheckDelta();
             if (refusal != DrawDelta.Refusal.Count)
             {
@@ -182,7 +186,7 @@ public static partial class AgcExports
                 verification = new RepeatVerification(
                     _host.RenderHost!.DescribeDrawDeltaState(in stages.Vertex, in stages.Pixel, stages.PixelActive,
                         stages.VertexTable, stages.PixelTable),
-                    described, recorder.RepeatTemplate.PrimitiveType, (stages.VertexTable, stages.PixelTable));
+                    described, recorder.RepeatTemplate.PrimitiveType, (stages.VertexTable, stages.PixelTable, _checkedSequence));
                 recorder.ForgetReplayOutcome();
                 return false;
             }

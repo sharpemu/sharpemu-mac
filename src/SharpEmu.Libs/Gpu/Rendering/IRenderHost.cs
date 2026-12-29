@@ -391,6 +391,9 @@ public interface IRenderHost
 
     long CurrentItemSequence => 0;
 
+    // The open pass holds guest fills that land at its end, or before a draw BeginRendering finds may read them.
+    bool HoldsPassFills => false;
+
     void SealDrawReplay()
     {
     }

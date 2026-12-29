@@ -289,20 +289,20 @@ internal sealed partial class MetalRenderHost
                 _ => bytes.Slice((int)field.ByteOffset, (int)field.ByteSize),
             };
             state.Add((ArgumentEntryName(stageIndex, field),
-                field.FieldKind == MslArgumentFieldKind.BufferPointers ? DescribePointers(value, stage) : Convert.ToHexString(value)));
+                field.FieldKind == MslArgumentFieldKind.BufferPointers
+                    ? DescribePointers(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(value), stage.BufferLengths) : Convert.ToHexString(value)));
         }
     }
 
     private static string ArgumentEntryName(int stageIndex, MslArgumentField field) =>
         $"arguments[{stageIndex}].{field.Name}({field.FieldKind},{field.Kind})";
 
-    private string DescribePointers(ReadOnlySpan<byte> value, MetalStageBindings stage)
+    private string DescribePointers(ReadOnlySpan<ulong> addresses, ReadOnlySpan<uint> lengths)
     {
-        var addresses = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(value);
         var text = new System.Text.StringBuilder();
         for (var index = 0; index < addresses.Length; index++)
         {
-            var length = index < stage.BufferLengths.Length ? stage.BufferLengths[index] : 0;
+            var length = index < lengths.Length ? lengths[index] : 0;
             var staged = length == 0 || addresses[index] == 0 ? default : _guestMemory.RingSpanAt(addresses[index], length);
             text.Append(index == 0 ? "" : " ").Append(staged.IsEmpty
                 ? addresses[index].ToString("X", System.Globalization.CultureInfo.InvariantCulture)

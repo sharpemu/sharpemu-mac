@@ -157,6 +157,11 @@ public sealed class DrawDeltaTests : IDisposable
         Assert.Single(DrawRepeat.StateDifferences([("buffers", DrawRepeat.Rebound), ("table", "a")], [("buffers", "1000"), ("table", "b")], out _));
         // Only what the delta would bind may be left open.
         Assert.Single(DrawRepeat.StateDifferences([("buffers", "1000")], [("buffers", DrawRepeat.Rebound)], out _));
+        // A foreseen value counts while what it was read from stands.
+        Assert.Empty(DrawRepeat.StateDifferences([("buffers", new DrawRepeat.Foreseen("1000", () => true))], [("buffers", "1000")], out _));
+        Assert.Equal("buffers: 2000 != 1000", Assert.Single(DrawRepeat.StateDifferences(
+            [("buffers", new DrawRepeat.Foreseen("1000", () => true))], [("buffers", "2000")], out _)));
+        Assert.Empty(DrawRepeat.StateDifferences([("buffers", new DrawRepeat.Foreseen("1000", () => false))], [("buffers", "2000")], out _));
     }
 
     // A vertex program whose fetch adds s20 to its vertex index and s21 to its instance index.

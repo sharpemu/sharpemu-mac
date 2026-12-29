@@ -22,12 +22,19 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// open buffer when the GPU has nothing to run) is asked again by the next full draw or dispatch.</item>
 /// <item>A new command buffer and room for an occlusion batch: the sealed draw's submission and pass are open, and no pass begins.</item>
 /// <item>The movie pump: a stage that samples a movie's planes is never captured; the next full preparation pumps.</item>
+/// <item>BeginRendering, which the full path calls for a replayed draw too. In the open pass it finds nothing to do (the same targets
+/// continue it, and with an unchanged image set no clear or refresh waits) but for one thing: a fill the pass holds
+/// (MetalRenderHost.DeferredFills.cs) lands first when the draw may read its bytes, compared by backing and not by guest address
+/// alone. So a delta is refused while the pass holds any fill.</item>
 /// <item>A new acquisition: no attachment is acquired, and the repeat's seal counts them.</item>
 /// </list>
 /// Stores a completion owes and a program with device addresses never get here (DrawRepeatStands, RefuseArm).
 /// </summary>
 internal sealed partial class MetalRenderHost
 {
+    /// <summary>Tests: runs once a delta passed the host's check, as another thread may between it and the draw.</summary>
+    internal Action? DrawDeltaProbe { get; set; }
+
     DrawDelta.Refusal IRenderHost.CheckDrawDelta()
     {
         if (_recordedCommands >= MaximumRecordedCommands || RecordingTransientBytes >= TransientCommitBytes)
@@ -35,8 +42,19 @@ internal sealed partial class MetalRenderHost
             return DrawDelta.Refusal.CommitDue;
         }
 
+        if (_deferredFills.Count != 0)
+        {
+            return DrawDelta.Refusal.HeldFills;
+        }
+
         RenewReplacedWindowViews();
-        return DrawRepeatStands() == DrawRepeat.Refusal.Count ? DrawDelta.Refusal.Count : DrawDelta.Refusal.HostMoved;
+        if (DrawRepeatStands() != DrawRepeat.Refusal.Count)
+        {
+            return DrawDelta.Refusal.HostMoved;
+        }
+
+        DrawDeltaProbe?.Invoke();
+        return DrawDelta.Refusal.Count;
     }
 
     IResourcePreparation IRenderHost.BeginDrawDelta()
@@ -130,17 +148,27 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
-    // The entries of a stage bound again: its table is its own, its buffers' addresses and sizes are only known once bound, and
-    // everything else (textures, samplers) stays the sealed draw's.
+    // The entries of a stage bound again: its table is its own, its buffers' addresses and sizes are foreseen when the
+    // read-binding memo has them all, and everything else (textures, samplers) stays the sealed draw's.
     private void DescribeReboundArguments(List<(string Name, object? Value)> state, int stageIndex, in ShaderStageResources stage)
     {
+        var buffers = ForeseeBuffers(in stage);
+        var stamp = _guestMemory.InPlaceStamp;
+        object Foreseen(string value) => new DrawRepeat.Foreseen(value, () => _guestMemory.InPlaceStamp == stamp);
         foreach (var field in ArgumentPlanOf(stage.Program!.Bindings!).Fields)
         {
+            var bound = buffers is { } known ? Math.Min(known.Addresses.Length, (int)Math.Min(field.Count, int.MaxValue)) : 0;
             object? value = (field.FieldKind, field.Kind) switch
             {
                 (MslArgumentFieldKind.Pointer, DescriptorBindingKind.FlattenedResourceTable) =>
                     Convert.ToHexString(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(stage.Resources.FlattenedResourceTable)),
-                (MslArgumentFieldKind.BufferPointers or MslArgumentFieldKind.BufferByteCounts, _) => DrawRepeat.Rebound,
+                (MslArgumentFieldKind.BufferPointers, _) => buffers is { } foreseen
+                    ? Foreseen(DescribePointers(Field(foreseen.Addresses, bound, (int)field.ByteSize / sizeof(ulong)), foreseen.Lengths))
+                    : DrawRepeat.Rebound,
+                (MslArgumentFieldKind.BufferByteCounts, _) => buffers is { } foreseen
+                    ? Foreseen(Convert.ToHexString(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(
+                        Field(foreseen.Lengths, bound, (int)field.ByteSize / sizeof(uint)))))
+                    : DrawRepeat.Rebound,
                 _ => null,
             };
             if (value is not null)
@@ -148,5 +176,45 @@ internal sealed partial class MetalRenderHost
                 SetEntry(state, ArgumentEntryName(stageIndex, field), value);
             }
         }
+    }
+
+    // A field of an argument buffer: the bound buffers' values, then zeros.
+    private static T[] Field<T>(T[] values, int bound, int length)
+    {
+        var field = new T[length];
+        values.AsSpan(0, Math.Min(bound, length)).CopyTo(field);
+        return field;
+    }
+
+    // What the stage's read-only buffers bind to, by the memo a bind asks first; null when it lacks one, or one is written.
+    private (ulong[] Addresses, uint[] Lengths)? ForeseeBuffers(in ShaderStageResources stage)
+    {
+        var info = stage.Program!.Resources!.Info;
+        var descriptors = stage.Resources.Buffers;
+        var addresses = new ulong[info.Buffers.Count];
+        var lengths = new uint[addresses.Length];
+        for (var index = 0; index < addresses.Length; index++)
+        {
+            var descriptor = BufferDescriptorWords.From(descriptors[index]);
+            if (descriptor.Footprint() is not { } requested || info.Buffers[index].Written)
+            {
+                return null;
+            }
+
+            if (descriptor.Address == 0 || requested == 0)
+            {
+                continue;
+            }
+
+            if (!TryReadBindingMemo(descriptor.Address, requested, computeStage: false, out var range))
+            {
+                return null;
+            }
+
+            addresses[index] = range.GpuAddress;
+            lengths[index] = BoundBufferBytes(requested, range);
+        }
+
+        return (addresses, lengths);
     }
 }

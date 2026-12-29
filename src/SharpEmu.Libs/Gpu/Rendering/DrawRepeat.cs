@@ -82,6 +82,8 @@ public static class DrawRepeat
         // The index range is not mapped whole: the full path stops it at the mapped part.
         IndexUnmapped,
         IndexMoved,
+        // Another index range while the open pass holds a guest fill, which the full path lands first when it is under the range.
+        HeldFills,
         Count,
     }
 
@@ -108,7 +110,7 @@ public static class DrawRepeat
         "not_adjacent", "other_banks", "other_kind", "indirect",
         "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores",
         "host_off", "host_sequence", "host_relay", "host_serial", "host_pass", "host_images", "host_pipeline",
-        "host_bindings", "host_owed_stores", "record_pending", "index_unmapped", "index_moved",
+        "host_bindings", "host_owed_stores", "record_pending", "index_unmapped", "index_moved", "held_fills",
     ];
 
     private static readonly string[] ArmRefusalNames =
@@ -144,6 +146,17 @@ public static class DrawRepeat
 
     /// <summary>The value of an entry a delta binds again (IRenderHost.DescribeDrawDeltaState): the full path's is not compared.</summary>
     public static readonly object Rebound = new();
+
+    /// <summary>
+    /// The value a delta should leave in an entry it binds again, foreseen before the full path bound it: compared only while
+    /// <paramref name="Stands"/> says that nothing it was read from has moved since.
+    /// </summary>
+    public sealed record Foreseen(object? Value, Func<bool> Stands)
+    {
+        public override string ToString() => $"{Value}";
+
+        internal bool Allows(object? actual) => Equals(actual, Value) || !Stands();
+    }
 
     internal static void NoteVerified(bool apart)
     {
@@ -184,6 +197,7 @@ public static class DrawRepeat
                 differences.Add($"entry {index}: {full[index].Name} != {repeat[index].Name}");
             }
             else if (!ReferenceEquals(repeat[index].Value, Rebound) && !Equals(full[index].Value, repeat[index].Value) &&
+                     !(repeat[index].Value is Foreseen foreseen && foreseen.Allows(full[index].Value)) &&
                      !(apart && full[index].Name.StartsWith(PlacePrefix, StringComparison.Ordinal)))
             {
                 differences.Add($"{full[index].Name}: {full[index].Value} != {repeat[index].Value}");
