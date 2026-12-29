@@ -53,6 +53,7 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
     private sealed class StripeMesh
     {
         private readonly SceneRig _rig;
+        private readonly List<SceneVertex> _vertices;
         private readonly uint[] _mesh;
         private readonly ulong _vertex;
         private readonly SceneState _state;
@@ -73,6 +74,7 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
                 indices.AddRange([first, (ushort)(first + 1), (ushort)(first + 2), (ushort)(first + 2), (ushort)(first + 1), (ushort)(first + 3)]);
             }
 
+            _vertices = vertices;
             _mesh = rig.UploadMesh([.. vertices]);
             Indices = rig.Memory.Upload<ushort>([.. indices], 256);
             _vertex = rig.Program(ScenePrograms.FetchVertex);
@@ -93,6 +95,24 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
             pm4.NumInstances(1);
             pm4.IndexType(0);
         }
+
+        // The registers of draws with a pixel program and user data of the caller's.
+        public void Programs(ScenePm4 pm4, uint[] program, uint[] userData)
+        {
+            _state.VertexShader(_vertex, _mesh);
+            _state.PixelShader(_rig.Program(program), userData);
+            _state.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.IndexType(0);
+        }
+
+        // The same stripes in other buffers, each quad's upper vertices at another height.
+        public uint[] MeshWithTop(float top) =>
+            _rig.UploadMesh([.. _vertices.Select((vertex, index) => index % 4 < 2 ? vertex : SceneVertex.At(_vertices[index].X, top, 0.5f, 0, 0, 0))]);
+
+        // Half a stripe: its first or its second triangle.
+        public void Triangle(ScenePm4 pm4, int stripe, int triangle) =>
+            pm4.DrawIndexed(Indices + (ulong)((stripe * 6) + (triangle * 3)) * 2, (uint)((Stripes * 6) - (stripe * 6) - (triangle * 3)), 3);
 
         // The runs over a depth target too: the colour draws of Registers, and depth-only draws with the same mesh.
         public void Depth(ulong address, CompareFunc function, bool write)

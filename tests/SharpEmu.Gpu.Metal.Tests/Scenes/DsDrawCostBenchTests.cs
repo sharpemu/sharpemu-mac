@@ -63,9 +63,22 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
         0xBF810000,                // s_endpgm
     ];
 
+    // As TableVertex with the table's first two buffers alone.
+    private static readonly uint[] DeltaVertex =
+    [
+        0xF40C0404, 0xFA000000,    // s_load_dwordx8 s[16:23], s[8:9], 0x0
+        0xBF8CC07F,                // s_waitcnt lgkmcnt(0)
+        0xE0382000, 0x80040005,    // buffer_load_dwordx4 v[0:3], v5, s[16:19], 0 idxen
+        0xE0382000, 0x80050A05,    // buffer_load_dwordx4 v[10:13], v5, s[20:23], 0 idxen
+        0xBF8C3F70,                // s_waitcnt vmcnt(0)
+        0xF80008CF, 0x03020100,    // exp pos0, v0, v1, v2, v3 done
+        0xF800020F, 0x0D0C0B0A,    // exp param0, v10, v11, v12, v13
+        0xBF810000,                // s_endpgm
+    ];
+
     // s[0:1] the material table (T#s 0-13 at 0x0, the last two 2D arrays; S#s 0-4 at 0x1C0), s[4:7] the constants
-    // V#; eight user SGPRs, so the primitive mask is s8. Fourteen samples summed and scaled by constant 0.
-    private static uint[] TablePixel(int targets)
+    // V#; eight user SGPRs, so the primitive mask is s8. Fourteen samples (or the first few) summed and scaled by constant 0.
+    private static uint[] TablePixel(int targets, int textures = 14)
     {
         uint[] head =
         [
@@ -86,9 +99,9 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             0x7E340280,                // v_mov_b32_e32 v26, 0
         ];
         var code = new List<uint>(head);
-        for (var group = 0; group < 4; group++)
+        for (var group = 0; group * 4 < textures; group++)
         {
-            var count = Math.Min(4, 14 - group * 4);
+            var count = Math.Min(4, textures - group * 4);
             for (var slot = 0; slot < count; slot++)
             {
                 // s_load_dwordx8 s[12 + 8 * slot : ...], s[0:1], texture * 32
@@ -218,7 +231,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
     // CLOCK_THREAD_CPUTIME_ID: the recording thread's own CPU time.
     private static ulong ThreadCpuNanoseconds() => clock_gettime_nsec_np(16);
 
-    private enum Variation { Draws, Dispatches, GameShaped, GameWords }
+    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas }
 
     // GameShaped: the draw stream split into this many submissions a round, a command buffer committed about every
     // SubmissionsPerCommit of them (Demon's Souls: ~39 submissions and ~17.5 command buffers a frame).
@@ -466,6 +479,55 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                     var first = (uint)(repeat % 2) * 3;
                     pm4.DrawIndexed(mesh.indices + first * 2, 6 - first, 3);
                 }
+            }
+
+            return pm4.ToArray();
+        }
+
+        // Deltas: as DrawStream, but the draws of a pass keep its programs, targets and material and differ in the user data
+        // alone, all direct and indexed: each has a mesh of its own (another vertex table with other buffers, other indices)
+        // and pixel constants of its own (another V#), so both stages are bound again. A pass's first two draws are none: the
+        // first sets its targets, the second its programs (DeltaVertex and four textures of TablePixel, whose data fits the
+        // 32 push data words a draw has: the replay seals no draw with more, such as the other streams').
+        uint[] DeltaStream()
+        {
+            var pm4 = new ScenePm4();
+            var passLength = (drawCount + Passes - 1) / Passes;
+            // Cleared to the far plane, so that the draws pass the depth test and the images say what they drew.
+            for (var set = 0; set < TargetSets; set++)
+            {
+                depths[set] = rig.Memory.Allocate(TargetSize * TargetSize * 4 + 0x10000, 0x10000);
+                rig.Memory.Write<float>(depths[set], [.. Enumerable.Repeat(1f, (int)(TargetSize * TargetSize))]);
+            }
+
+            var deltaVertex = rig.Program(DeltaVertex);
+            var deltaPixels = new[] { 5, 6 }.Select(attachments => rig.Program(TablePixel(attachments, textures: 4))).ToArray();
+            var constants = Enumerable.Range(0, 64).Select(_ => rig.Memory.Upload<float>([0.0625f, 0, 0, 0, 0, 0, 0, 0], 256)).ToArray();
+            for (var draw = 0; draw < drawCount; draw++)
+            {
+                var pass = draw / passLength;
+                var mesh = meshes[(draw * 5 + pass) % Meshes];
+                var material = materials[pass % Materials];
+                if (draw % passLength == 0)
+                {
+                    EmitDraw(pm4, 0, pass, fullState: true, mesh, material, constants[draw % constants.Length]);
+                    continue;
+                }
+
+                uint[] vertexData = [Descriptors.Lo(mesh.table), Descriptors.Hi(mesh.table)];
+                uint[] pixelData = [Descriptors.Lo(material), Descriptors.Hi(material), 0, 0, .. Descriptors.Buffer(constants[draw % constants.Length], 16, 2)];
+                if (draw % passLength == 1)
+                {
+                    var state = new SceneState(TargetSize, TargetSize);
+                    state.Context.Clear();
+                    state.Uconfig.Clear();
+                    state.Shader.Clear();
+                    state.VertexShader(deltaVertex, vertexData).PixelShader(deltaPixels[pass % 2], pixelData).Emit(pm4);
+                }
+
+                pm4.Shader(Sh.UserDataGs0, vertexData);
+                pm4.Shader(Sh.UserDataPs0, pixelData);
+                pm4.DrawIndexed(mesh.indices, 6, 6);
             }
 
             return pm4.ToArray();
@@ -731,6 +793,12 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
         ulong submissionId = 1000;
         foreach (var variation in Enum.GetValues<Variation>().Where(variation => only is null || variation.ToString() == only))
         {
+            if (variation == Variation.Deltas)
+            {
+                results.Add(MeasureDeltas(rig, DeltaStream(), drawCount, warm, rounds, [.. targets.SelectMany(set => set)]));
+                continue;
+            }
+
             var game = variation is Variation.GameShaped or Variation.GameWords ? GameStreams(variation == Variation.GameWords) : default;
             var words = variation switch
             {
