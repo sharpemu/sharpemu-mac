@@ -60,7 +60,7 @@ internal interface IAttachmentImage
 {
 }
 
-public readonly record struct DepthAttachmentAcquisition(GpuImageHandle View, uint Samples, bool MetadataClear);
+public readonly record struct DepthAttachmentAcquisition(GpuImageHandle View, uint Samples, bool MetadataClear, bool StencilMetadataClear = false);
 
 public readonly record struct ScissorRectangle(int Left, int Top, int Right, int Bottom)
 {
@@ -837,8 +837,9 @@ public interface IRenderHost
     // surface's metadata once lived (transient memory reused for counters) does not.
     bool CoversMetadata(ulong address, ulong size) => IsMetadata(address);
 
-    // The word is that of the fill, when it is known. False when the fill is no clear and has to be made.
-    bool ClearMetadata(ulong address, uint? word = null);
+    // The word and the size are those of the fill, when they are known: an HTile fill clears the depth layers whose words it
+    // covers, and their stencil too when the word says so. False when the fill is no clear and has to be made.
+    bool ClearMetadata(ulong address, uint? word = null, ulong size = 0);
 
     // A dispatch taken as a metadata clear, which stores nothing now, would have stored to this range: a program resolved
     // ahead of it from any of these bytes no longer stands (IConcurrentResolveHost.ImageClearWritesLogged).
@@ -847,9 +848,13 @@ public interface IRenderHost
     }
 
     // A dispatch that runs and stores into the HTILE registered at the address: the HTILE now
-    // holds what the program wrote, so its depth surface no longer loads as a clear. Whether
-    // a cleared mark was dropped.
-    bool NoteHtileWritten(ulong address) => false;
+    // holds what the program wrote, so the layers of its depth surface under these bytes (all, when the size is 0) no longer
+    // load as a clear. Whether a cleared mark was dropped.
+    bool NoteHtileWritten(ulong address, ulong size = 0) => false;
+
+    // Every dword of the range takes this word, by a fill that runs: the depth layers whose HTile it covers whole load as
+    // cleared at their next bind when the word is a clear code, and no longer do when it is not.
+    void NoteHtileFill(ulong address, ulong size, uint word) { }
 
     /// <summary>Whether the frame being recorded is one a diagnostic dump captures, so the executor can
     /// describe its work (SHARPEMU_METAL_V2_DUMP_TRIGGER).</summary>
@@ -897,7 +902,7 @@ public interface IRenderHost
     bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size) => false;
     void MirrorDeviceCopy(ulong destination, ulong source, ulong size) { }
     void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
-    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
+    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil = false) { }
 
     // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
     // images entirely inside the range take its bytes, those with GPU writes of their own too.

@@ -41,8 +41,11 @@ internal sealed partial class MetalRenderHost
 
     // The shared engine recognised a masked HTILE depth clear dispatch (RenderExecutor.DecodeMaskedHtileClear); the dispatch
     // itself ran. The depth surface behind that HTile is cleared to the dispatch's depth from here on.
-    public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) =>
-        _imageCache.NoteMaskedHtileDepthClear(address, size, depth);
+    public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil = false) =>
+        _imageCache.NoteMaskedHtileDepthClear(address, size, depth, stencil);
+
+    // A fill of these bytes was made, or recorded: the layers whose HTile it is have, or no longer have, a clear pending.
+    public void NoteHtileFill(ulong address, ulong size, uint word) => _imageCache.NoteHtileFill(address, size, word);
 
     // A generation clears the slice's stale bit as it is recorded, and the words land with the submission. A submission
     // that fails (out of memory) drops them with the rest of its work: the slice keeps the guest's old words and is no

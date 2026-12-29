@@ -236,6 +236,7 @@ internal sealed partial class RenderRecorder
         }
 
         NoteHtileStores(input);
+        NoteHtileFills(record);
 
         if (record.IndirectArgumentsAddress == 0 && (record.GroupsX == 0 || record.GroupsY == 0 || record.GroupsZ == 0))
         {
@@ -363,7 +364,7 @@ internal sealed partial class RenderRecorder
         }
 
         if (record.MaskedHtileClear is { } htile)
-            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
+            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth, htile.Stencil);
 
         _host.ResetBindings();
     }
@@ -705,7 +706,7 @@ internal sealed partial class RenderRecorder
         disposition = null;
         effect = DispatchEffectKind.Unknown;
         if (record.MetadataClearCount != 0 &&
-            TryClearMetadata(record.MetadataClear, program, program.Frontend is not null && program.StoresUniformValues,
+            TryClearMetadata(record, program, program.Frontend is not null && program.StoresUniformValues,
                 program.ConstantStoreValue ?? record.ImageClear?.PackedClear ??
                 (record.BoundedFill is { Uniform: true } uniform ? uniform.Value : null)))
         {
@@ -821,8 +822,9 @@ internal sealed partial class RenderRecorder
     // its uniform stores), and every buffer it writes has to be a whole metadata surface: a store
     // anywhere else is not a clear, and neither is a small buffer that only starts where a
     // surface's metadata was registered.
-    private bool TryClearMetadata(ReadOnlySpan<MetadataClearProbe> probes, ShaderProgramInfo program, bool readsOnlyGuardStores, uint? value)
+    private bool TryClearMetadata(ResolvedDispatch record, ShaderProgramInfo program, bool readsOnlyGuardStores, uint? value)
     {
+        ReadOnlySpan<MetadataClearProbe> probes = record.MetadataClear;
         foreach (ref readonly var probe in probes)
         {
             if (_host.IsMetadata(probe.Address) && (!probe.Written || (probe.Read && !readsOnlyGuardStores)))
@@ -843,7 +845,7 @@ internal sealed partial class RenderRecorder
         var cleared = false;
         foreach (ref readonly var probe in probes)
         {
-            if (!probe.Written || !_host.ClearMetadata(probe.Address, value))
+            if (!probe.Written || !_host.ClearMetadata(probe.Address, value, FillAt(record, probe.Address)?.Size ?? probe.Bytes))
             {
                 continue;
             }
@@ -932,6 +934,27 @@ internal sealed partial class RenderRecorder
         }
     }
 
+    // The fill the dispatch makes of the buffer at the address, where its decode knows the bytes and the word.
+    private static (ulong Size, uint Word)? FillAt(ResolvedDispatch record, ulong address)
+    {
+        if (record.ConstantFill is { } constant && constant.Address == address) return (constant.Size, constant.Value);
+        if (record.BoundedFill is { Uniform: true } bounded && bounded.Address == address) return (bounded.Size, bounded.Value);
+        if (record.ImageClear is { } clear && clear.Descriptor.Address == address) return (clear.Size, clear.PackedClear);
+        return null;
+    }
+
+    // A fill that was not taken as a clear of a whole surface runs, and still clears (or ends the clear of) the depth layers
+    // whose HTile it covers: a layer filled through its own address, or the first layers of an array.
+    private void NoteHtileFills(ResolvedDispatch record)
+    {
+        var address = record.ConstantFill?.Address ??
+            (record.BoundedFill is { Uniform: true } bounded ? bounded.Address : record.ImageClear?.Descriptor.Address);
+        if (address is { } filled && FillAt(record, filled) is { } fill)
+        {
+            _host.NoteHtileFill(filled, fill.Size, fill.Word);
+        }
+    }
+
     // A dispatch that runs and stores into registered HTILE leaves it holding what it wrote,
     // so a cleared mark from before (a memset taken for a clear, or a surface's first
     // registration) no longer stands: UE5's Nanite depth export writes the material depth and
@@ -971,7 +994,8 @@ internal sealed partial class RenderRecorder
                 continue;
             }
 
-            var dropped = _host.NoteHtileWritten(descriptor.Address);
+            var bytes = descriptor.Stride == 0 ? descriptor.RecordCount : (ulong)descriptor.RecordCount * descriptor.Stride;
+            var dropped = _host.NoteHtileWritten(descriptor.Address, bytes);
             if (RenderExecutor.TraceHtile && dropped)
             {
                 Console.Error.WriteLine($"[GPU][HTILE] store hash=0x{program.Hash:X16} buffer=0x{descriptor.Address:X16} dropped_clear={dropped}");

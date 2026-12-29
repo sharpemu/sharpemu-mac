@@ -130,9 +130,14 @@ internal sealed partial class MetalImageCache
             // registering again must not start cleared - the frame after Black Myth: Wukong moved
             // its material depth lost every Nanite material this way.
             if (_surfaceMetadata.TryGetValue(metadataAddress, out var released) &&
-                released.Kind == SurfaceMetadataKind.HTile && released.ClearMask == 0)
+                released.Kind == SurfaceMetadataKind.HTile && (released.ClearMask == 0 || released.StoredMask != 0))
             {
                 NoteUnregisteredHtileStoreLocked(metadataAddress);
+            }
+
+            if (released is { Kind: SurfaceMetadataKind.HTile } && cause != MetalImageReleaseCause.Unmapped)
+            {
+                ReleaseHtileLocked(metadataAddress, released);
             }
 
             _surfaceMetadata.Remove(metadataAddress);
@@ -562,6 +567,7 @@ internal sealed partial class MetalImageCache
         var planes = MayHaveStencilPlane(address, size);
         using var held = _lock.Hold();
         ForgetHtileWordsLocked(address, size);
+        EndHtileFillsLocked(address, size);
         InvalidatePreciseWrite(address, size, backed);
         if (planes)
         {
@@ -691,6 +697,7 @@ internal sealed partial class MetalImageCache
         // surface's first GPU-written keys as late and skip their clear.
         _dccKeyFills.Forget(address, size);
         ForgetMaskedHtileDepthClearsLocked(address, size);
+        ForgetReleasedHtilesLocked(address, size);
         ForgetCmasksLocked(address, size);
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
         {
@@ -2036,6 +2043,12 @@ internal sealed partial class MetalImageCache
         {
             metadata = new SurfaceMetadata { Kind = SurfaceMetadataKind.Dcc };
             _surfaceMetadata.Add(address, metadata);
+            var bytes = Math.Max(description.DccSliceSize * description.TransferLayers, 1);
+            if (MayHaveHtile(address, bytes))
+            {
+                // The words are a colour surface's keys from here on.
+                ForgetReleasedHtilesLocked(address, bytes);
+            }
         }
         else if (metadata.Kind == SurfaceMetadataKind.PendingDcc)
         {
@@ -2050,7 +2063,8 @@ internal sealed partial class MetalImageCache
         WatchMetadataLocked(address, metadata.Size);
     }
 
-    private void RegisterHtileMetadata(in ImageDescription description)
+    // imageLayer: the layer of the image slice 0 of the words belongs to (a surface that starts partway into a cached array).
+    private void RegisterHtileMetadata(in ImageDescription description, ResourceSlotIdentifier image, uint imageLayer, uint imageLayers)
     {
         var address = description.Metadata.Range.Address;
         if (!_surfaceMetadata.TryGetValue(address, out var metadata))
@@ -2064,6 +2078,7 @@ internal sealed partial class MetalImageCache
                 HasStencil = description.HasStencil,
             };
             _surfaceMetadata.Add(address, registered);
+            NoteHtileImageLocked(address, registered, registered: true, image, imageLayer, imageLayers);
             NoteHtileClearPendingLocked();
             ApplyMaskedHtileDepthClearLocked(address, registered);
             return;
@@ -2071,6 +2086,7 @@ internal sealed partial class MetalImageCache
 
         // Transient memory reused: metadata another surface registered here (a colour target's
         // DCC) is this depth target's HTILE now, and the clear state it carried is not this one's.
+        var reused = metadata.Kind != SurfaceMetadataKind.HTile;
         if (metadata.Kind != SurfaceMetadataKind.HTile)
         {
             metadata.ClearMask = RegisteredHtileClearMaskLocked(address, in description, metadata.Kind.ToString());
@@ -2087,6 +2103,7 @@ internal sealed partial class MetalImageCache
             metadata.Size = description.Metadata.Range.Size;
             metadata.SliceCount = description.Resources.Layers;
             metadata.HasStencil = description.HasStencil;
+            NoteHtileImageLocked(address, metadata, reused, image, imageLayer, imageLayers);
             ApplyMaskedHtileDepthClearLocked(address, metadata);
         }
     }
@@ -2167,8 +2184,9 @@ internal sealed partial class MetalImageCache
     private static bool HtileReadsAsClear(uint word) => (word & 0xF) is 0 or 13;
 
     // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value. An HTile fill with a word that is no
-    // clear is refused: it has to be made, and NoteHtileWritten then drops the marks of earlier clears.
-    public bool ClearMetadata(ulong address, uint? word = null)
+    // clear is refused: it has to be made, and NoteHtileWritten then drops the marks of earlier clears. With its size, an HTile
+    // fill clears the slices it covers whole and no others.
+    public bool ClearMetadata(ulong address, uint? word = null, ulong size = 0)
     {
         using var held = _lock.Hold();
         // A broad clear of DCC metadata is the guest clearing it again, whether or not
@@ -2182,12 +2200,18 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
+        if (found is { Kind: SurfaceMetadataKind.HTile, SliceSize: not 0 } && size != 0)
+        {
+            return ClearHtileSlicesLocked(address, size, filled: word is not null, stencil: (word & HtileStencilField) == 0);
+        }
+
         var newlyClear = found.ClearMask != uint.MaxValue;
         found.ClearMask = uint.MaxValue;
         _maskedHtileDepthClears.Remove(address);
         if (newlyClear && found.Kind == SurfaceMetadataKind.HTile)
         {
             NoteHtileClearPendingLocked();
+            NoteImageSetMoved();
         }
 
         return true;
@@ -2210,6 +2234,7 @@ internal sealed partial class MetalImageCache
                 _unregisteredHtileStores[address] = store with { ClearedBytes = size };
             }
 
+            ClearReleasedHtilesLocked(address, size, keepStencil: true);
             return false;
         }
 
@@ -2218,44 +2243,36 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        _maskedHtileDepthClears.Remove(address);
-        found.ClearMask = uint.MaxValue;
-        NoteHtileClearPendingLocked();
-        return true;
+        return ClearHtileSlicesLocked(address, size, filled: true, stencil: false);
     }
 
     /// <summary>
     /// A dispatch stored into the HTILE registered at the address. Whatever it wrote is
     /// what the hardware reads, not a clear: UE5's Nanite depth export writes the material
     /// depth and its HTILE after a memset of that HTILE was taken for a clear, and the
-    /// mark left by the memset loaded the material depth as zero. Every slice drops its
-    /// mark; DCC keeps its own tracking.
+    /// mark left by the memset loaded the material depth as zero. Every slice under the bytes stored
+    /// (all from the address on, when <paramref name="size"/> is 0) drops its mark, also when the store
+    /// names the slice by its own address; DCC keeps its own tracking.
     /// </summary>
-    public bool NoteHtileWritten(ulong address)
+    public bool NoteHtileWritten(ulong address, ulong size = 0)
     {
         using var held = _lock.Hold();
         if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Kind != SurfaceMetadataKind.HTile)
         {
             // Not an HTILE (yet): a depth target may still name it one before the frame is out.
             NoteUnregisteredHtileStoreLocked(address);
+            var layerDropped = NoteHtileSlicesWrittenLocked(address, size);
             if (SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile && _everHtileAddresses.Contains(address))
             {
                 Console.Error.WriteLine($"[METAL-V2][HTILE] store-unregistered htile=0x{address:X16} kind={(found is null ? "none" : found.Kind.ToString())}");
             }
 
-            return false;
+            return layerDropped;
         }
 
         // The guest's words replace whatever the host would generate (MetalImageCache.Htile.cs).
-        found.ClearStale(uint.MaxValue);
         _maskedHtileDepthClears.Remove(address);
-        if (found.ClearMask == 0)
-        {
-            return false;
-        }
-
-        found.ClearMask = 0;
-        return true;
+        return NoteHtileSlicesWrittenLocked(address, size);
     }
 
     /// <summary>
@@ -2266,6 +2283,7 @@ internal sealed partial class MetalImageCache
     {
         using var held = _lock.Hold();
         _unregisteredHtileStores.Remove(address);
+        ClearReleasedHtilesLocked(address, size: null, keepStencil: false);
         if (_surfaceMetadata.TryGetValue(address, out var found) && found.Kind == SurfaceMetadataKind.HTile)
         {
             found.ClearStale(uint.MaxValue);
@@ -2287,8 +2305,9 @@ internal sealed partial class MetalImageCache
     // the last stores count, so one long before cannot vouch for a surface placed there since.
     private readonly Dictionary<ulong, UnregisteredHtileStore> _unregisteredHtileStores = new();
 
-    // ClearedBytes: the last of them zeroed every tile's ZMask in place over this many bytes (ClearRewrittenHtile), or 0.
-    private readonly record struct UnregisteredHtileStore(long Stamp, ulong ClearedBytes);
+    // ClearedBytes: the last of them zeroed every tile's ZMask in place over this many bytes (ClearRewrittenHtile), or 0. Filled:
+    // it was a fill of one clear word (NoteHtileFill), which leaves nothing of the old words for a surface with stencil either.
+    private readonly record struct UnregisteredHtileStore(long Stamp, ulong ClearedBytes, bool Filled);
 
     private readonly HashSet<ulong> _loggedWrittenHtileRegistrations = new();
     private long _unregisteredHtileStoreCount;
@@ -2305,7 +2324,7 @@ internal sealed partial class MetalImageCache
 
         if (!_unregisteredHtileStores.Remove(address, out var store) ||
             _unregisteredHtileStoreCount - store.Stamp >= UnregisteredHtileStoreWindow ||
-            (!description.HasStencil && description.Metadata.Range.Size != 0 && store.ClearedBytes >= description.Metadata.Range.Size))
+            ((store.Filled || !description.HasStencil) && description.Metadata.Range.Size != 0 && store.ClearedBytes >= description.Metadata.Range.Size))
         {
             if (SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile)
             {
@@ -2328,7 +2347,7 @@ internal sealed partial class MetalImageCache
     private void NoteUnregisteredHtileStoreLocked(ulong address)
     {
         var stamp = ++_unregisteredHtileStoreCount;
-        _unregisteredHtileStores[address] = new UnregisteredHtileStore(stamp, 0);
+        _unregisteredHtileStores[address] = new UnregisteredHtileStore(stamp, 0, false);
         if (_unregisteredHtileStores.Count <= 2 * UnregisteredHtileStoreWindow)
         {
             return;

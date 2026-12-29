@@ -340,7 +340,7 @@ internal sealed partial class RenderRecorder
         if (state.Depth.HasTarget)
         {
             var depth = state.Depth.Target;
-            if (state.Depth.LoadClear || depth.State.StencilClearEnabled)
+            if (state.Depth.LoadClear || state.Depth.LoadStencilClear)
             {
                 _host.NoteLeaveOutRefused("depth-clear");
                 return false;

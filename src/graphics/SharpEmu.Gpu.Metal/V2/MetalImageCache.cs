@@ -1995,7 +1995,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         var aliases = others?.ToArray();
         return new TextureMemoStamp(image, image.BindingVersion, start, end - start,
             _pageOwners.StampVersionSum(start, end - start), _stencilOwnersVersion,
-            aliases, aliases is null ? 0 : AliasVersion(image, aliases), SampledDepthClearStamp(image));
+            aliases, aliases is null ? 0 : AliasVersion(image, aliases), SampledDepthClearStamp(image, in request));
     }
 
     private static bool ReadsDccUnseen(in MetadataDescription metadata, bool scansDcc) =>
@@ -2160,7 +2160,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             WatchImage(imageIdentifier);
             if (request.StorageHtileAddress != 0)
             {
-                ClearDepthBeforeStoreLocked(image, request.StorageHtileAddress);
+                ClearDepthBeforeStoreLocked(image, in request);
             }
 
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: true, role: "storage");
@@ -2201,6 +2201,11 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             }
 
             WatchImage(imageIdentifier);
+            if (request.Role == ImageRole.Texture && request.TextureHtileAddress != 0)
+            {
+                _ = ClearDepthLayersBeforeUseLocked(image, in request, request.TextureHtileAddress, filledOnly: true);
+            }
+
             SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
             OrderWindowViewAfterHeldWrites(image);
             RefreshAfterSync(image);
@@ -2654,6 +2659,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
         RefreshFromGuest(image);
         MapSparseLayers(image, request.View.BaseLayer, request.View.LayerCount);
         image.MarkGpuModified();
+        image.NoteLayerWrite(request.View.BaseLayer, request.View.LayerCount);
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
     }
@@ -2773,7 +2779,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
             var before = image.Description.Metadata;
             image.Description.Metadata = request.Description.Metadata;
             image.Description.Metadata.Range = ImageHtileRange(in image.Description, in request.Description);
-            RegisterHtileMetadata(request.Description);
+            RegisterHtileMetadata(request.Description, imageIdentifier, request.PlacedLayer, image.Description.Resources.Layers);
             if (!MetalImageEpochs.SameMetadata(in before, in image.Description.Metadata))
             {
                 image.BumpBindingVersion();
