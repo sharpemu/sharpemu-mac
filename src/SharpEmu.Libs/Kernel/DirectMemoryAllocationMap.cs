@@ -10,7 +10,7 @@ internal sealed class DirectMemoryAllocationMap
 
     private readonly DirectAllocationTree _allocations = new();
     private readonly SortedList<ulong, ulong> _freeRanges = new();
-    private readonly ulong _capacity;
+    private ulong _capacity;
 
     public DirectMemoryAllocationMap(ulong capacity)
     {
@@ -28,6 +28,16 @@ internal sealed class DirectMemoryAllocationMap
         if (_capacity != 0)
             _freeRanges.Add(0, _capacity);
         AvailableBytes = _capacity;
+    }
+
+    // Adds free memory behind the present end.
+    public void GrowTo(ulong capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(capacity, _capacity);
+        var end = _capacity;
+        _capacity = capacity;
+        AddFreeRange(end, capacity - end);
+        AvailableBytes += capacity - end;
     }
 
     public bool TryAllocate(ulong searchStart, ulong searchEnd, ulong length, ulong alignment,

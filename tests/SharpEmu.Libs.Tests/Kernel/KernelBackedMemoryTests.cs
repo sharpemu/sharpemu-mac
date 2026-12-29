@@ -7,10 +7,12 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.Psml;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using Silk.NET.Vulkan;
 using SharpEmu.Libs.Tests.Memory.GuestMemory;
 using Xunit;
@@ -92,6 +94,58 @@ public sealed class KernelBackedMemoryTests
         Assert.Equal(unchecked((int)0x8002000C), KernelMemoryCompatExports.KernelMapFlexibleMemory(ctx));
         Assert.Equal(0, test.Unmap(address, 0x4000));
         Assert.Equal(size, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+    }
+
+    // Demon's Souls takes all direct memory at start-up, however much there is, and then asks for two blocks for the
+    // upscaler. Both allocations failed, the game stopped itself and went on with pointers it had never set.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)] // nothing makes the title upscale: it gets what a PS5 has
+    [InlineData(true, true)] // a PS5 Pro has the memory
+    public void ATitleMadeToUpscaleCanAlwaysAllocateTheUpscalersMemory(bool pro, bool upscaled)
+    {
+        const ulong Block = 0x10000;
+        using var test = new BackedKernelMemory(GuestMemoryLayout.BackingBytes);
+        var budget = TitleMemoryBudget.ForPs5();
+        KernelMemoryCompatExports.ConfigureTitleMemory(test.Memory, budget);
+        var ctx = test.Context;
+        test.Allocate(0, budget.DirectBytes);
+        var previousPro = ConsoleHardware.IsPro;
+        ConsoleHardware.Configure(pro);
+        SuperResolutionSettings.SetForTests(upscaled ? SuperResolutionQuality.Quality : null, null);
+        try
+        {
+            var addresses = new List<ulong>();
+            foreach (var requirement in new Func<CpuContext, int>[]
+                     { PsmlExports.PsmlMfsrGetSharedResourcesInitRequirement, PsmlExports.PsmlMfsrGetContextBufferRequirement800M3_2 })
+            {
+                ctx[CpuRegister.Rdi] = test.Output;
+                Assert.Equal(0, requirement(ctx));
+                Assert.Equal(0, requirement(ctx)); // asking twice does not add twice
+                Assert.True(ctx.TryReadUInt64(test.Output, out var size));
+                Assert.Equal(Block, size);
+
+                ctx[CpuRegister.Rdi] = size;
+                ctx[CpuRegister.Rsi] = Block;
+                ctx[CpuRegister.Rdx] = 0xC;
+                ctx[CpuRegister.Rcx] = test.Output;
+                var result = KernelMemoryCompatExports.KernelAllocateMainDirectMemory(ctx);
+                Assert.Equal(upscaled && !pro, result == 0);
+                if (result != 0) continue;
+                Assert.True(ctx.TryReadUInt64(test.Output, out var address));
+                addresses.Add(address);
+                Assert.True(test.Memory.IsBackedRange(test.Map(address, Block), Block));
+            }
+
+            _ = KernelMemoryCompatExports.KernelGetDirectMemorySize(ctx);
+            Assert.Equal(budget.DirectBytes + (ulong)addresses.Count * Block, ctx[CpuRegister.Rax]);
+            Assert.Equal(upscaled && !pro ? [budget.DirectBytes, budget.DirectBytes + Block] : [], addresses);
+        }
+        finally
+        {
+            SuperResolutionSettings.SetForTests(null, null);
+            ConsoleHardware.Configure(previousPro);
+        }
     }
 
     [Fact]
