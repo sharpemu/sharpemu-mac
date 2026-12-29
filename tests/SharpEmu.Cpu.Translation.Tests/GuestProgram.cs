@@ -202,7 +202,8 @@ internal static class RosettaOracle
     /// <summary>
     /// What Rosetta makes of each program. It does not always run one the same way: on CI machines an xchg that crosses
     /// sixteen bytes, and once a plain stosw, came back with PF and AF changed. So two processes run every program, and a
-    /// third one settles those on which they differ. A mistake of the translator still shows: no run agrees with it.
+    /// third one settles those on which they differ. It runs only those, so an answer must not depend on the programs
+    /// before it. A mistake of the translator still shows: no run agrees with it.
     /// </summary>
     public static List<Machine> Run(IReadOnlyList<(byte[] Code, Machine Before)> cases)
     {
@@ -328,7 +329,7 @@ internal static class RosettaOracle
         }
     }
 
-    private static bool Same(Machine one, Machine other) =>
+    internal static bool Same(Machine one, Machine other) =>
         one.Flags == other.Flags && one.Mxcsr == other.Mxcsr && one.Gpr.AsSpan().SequenceEqual(other.Gpr) &&
         one.Ymm.AsSpan().SequenceEqual(other.Ymm) && one.Data.AsSpan().SequenceEqual(other.Data);
 

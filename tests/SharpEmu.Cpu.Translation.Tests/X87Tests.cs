@@ -71,15 +71,36 @@ public sealed unsafe class X87Tests(ITestOutputHelper output)
     [OracleFact]
     public void SequencesMatchRosetta()
     {
+        Compare(Sequences(6000));
+    }
+
+    private static List<Program> Sequences(int count)
+    {
         var random = new Random(11);
         var pool = Forms().Where(f => !Environments.Contains(f.Mnemonic()) && !Remainders.Contains(f.Mnemonic()) && !Aliases.Contains(f)).ToArray();
         var programs = new List<Program>();
-        for (var n = 0; n < 6000; n++)
+        for (var n = 0; n < count; n++)
         {
             programs.Add(Build(random, random.Next(6), [.. Enumerable.Range(0, 24).Select(_ => pool[random.Next(pool.Length)])], keepStack: true));
         }
 
-        Compare(programs);
+        return programs;
+    }
+
+    /// <summary>
+    /// The process that settles a disagreement runs only the disputed programs. Its answers count only if they do not
+    /// depend on what ran before, such as the values left in registers that are empty.
+    /// </summary>
+    [OracleFact]
+    public void RosettasAnswerDoesNotDependOnTheProgramsBefore()
+    {
+        var cases = Sequences(600).ConvertAll(p => (p.Code, p.Before));
+        var inOrder = RosettaOracle.Run(cases);
+        cases.Reverse();
+        var reversed = RosettaOracle.Run(cases);
+        reversed.Reverse();
+        var different = Enumerable.Range(0, cases.Count).Where(n => !RosettaOracle.Same(inOrder[n], reversed[n])).ToArray();
+        Assert.True(different.Length == 0, $"{different.Length} programs, the first is {different.FirstOrDefault()}");
     }
 
     /// <summary>fnstenv, fldenv, fnsave and frstor bring everything back that they saved.</summary>

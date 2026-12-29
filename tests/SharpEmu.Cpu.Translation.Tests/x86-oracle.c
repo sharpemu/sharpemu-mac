@@ -28,11 +28,15 @@ void *entry = CODE;
 #define EACH_YMM(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
 #define LOAD(n) "vmovups _ymm+" #n "*32(%rip), %ymm" #n "\n"
 #define SAVE(n) "vmovups %ymm" #n ", _ymm+" #n "*32(%rip)\n"
+// Empty registers keep what the program before left in them, and fnsave shows it. Zeros in all eight make the answer to a
+// program independent of the programs that ran earlier in the process.
+#define CLEAR_X87 "fninit\nfldz\nfldz\nfldz\nfldz\nfldz\nfldz\nfldz\nfldz\nfninit\n"
 
 __asm__(".text\n"
         ".globl _run\n_run:\n"
         "pushq %rbx\npushq %rbp\npushq %r12\npushq %r13\npushq %r14\npushq %r15\n"
         "movq %rsp, _host_rsp(%rip)\n"
+        CLEAR_X87
         EACH_YMM(LOAD)
         "ldmxcsr _mxcsr(%rip)\n"
         "pushq _flags(%rip)\npopfq\n"
