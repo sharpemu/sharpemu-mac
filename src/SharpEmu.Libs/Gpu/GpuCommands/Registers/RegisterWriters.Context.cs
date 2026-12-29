@@ -23,8 +23,7 @@ internal static partial class RegisterWriters
                      DbRenderOverride2, DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl,
                      TaBcBaseAddr, TaBcBaseAddrHi, CbDccControl,
                      VgtPrimitiveIdReset, PaSuVtxCntl, PaScFovWindowLr, PaScFovWindowTb,
-                     PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PsShaderSampleExclusionMask, PaScBinnerCntl0, PaScBinnerCntl1,
-                     PaScConservativeRasterizationCntl,
+                     PsShaderSampleExclusionMask, PaScBinnerCntl0, PaScBinnerCntl1,
                  })
         {
             direct[offset] = IgnoreContextValue;
@@ -182,8 +181,8 @@ internal static partial class RegisterWriters
                      CbDccControl, DbSResultsCompareState0, DbSResultsCompareState1, DbRenderOverride2,
                      DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl, TaBcBaseAddr, TaBcBaseAddrHi,
                      VgtPrimitiveIdReset, PaScFovWindowLr, PaScFovWindowTb, PaScFsrEnable,
-                     FsrRecursions0, FsrRecursions1, PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PaSuVtxCntl, PsShaderSampleExclusionMask,
-                     PaScBinnerCntl0, PaScBinnerCntl1, PaScConservativeRasterizationCntl,
+                     FsrRecursions0, FsrRecursions1, PaSuVtxCntl, PsShaderSampleExclusionMask,
+                     PaScBinnerCntl0, PaScBinnerCntl1,
                      SxPsDownconvertControl, SxPsDownconvert, SxBlendOptEpsilon, SxBlendOptControl,
                      PaScTileSteeringOverride, PaSuSmallPrimFilterCntl, PaScNggModeCntl, VgtVertexReuseBlockCntl, PaClNggCntl, PaScLineStipple, PaScLineCntl, PaClVrsCntl,
                  })
@@ -254,6 +253,10 @@ internal static partial class RegisterWriters
         indirect[PaScShaderControl] = static (banks, _, value) => banks.ShaderInterfaceForWrite.ScanShaderControl = value;
         indirect[CbTargetMask] = static (banks, _, value) => banks.Context.RenderTargetMask = value;
         indirect[PaScModeCntl1] = static (banks, _, value) => banks.Context.ScanModeControl1 = value;
+        indirect[PaScAaMaskX0Y0X1Y0] = static (banks, _, value) =>
+            banks.Context.QuadMask = (banks.Context.QuadMask & 0xFFFF_FFFF_0000_0000) | value;
+        indirect[PaScAaMaskX0Y1X1Y1] = static (banks, _, value) =>
+            banks.Context.QuadMask = (uint)banks.Context.QuadMask | ((ulong)value << 32);
         indirect[PaScScreenScissorTl] = ScreenScissorTopLeftEntry;
         indirect[PaScScreenScissorBr] = ScreenScissorBottomRightEntry;
         indirect[PaScGenericScissorTl] = GenericScissorTopLeftEntry;
@@ -262,7 +265,9 @@ internal static partial class RegisterWriters
         indirect[PaScWindowOffset] = WindowOffsetEntry;
         indirect[PaScWindowScissorTl] = WindowScissorTopLeftEntry;
         indirect[PaScWindowScissorBr] = WindowScissorBottomRightEntry;
-        indirect[PaSuScModeCntl] = static (banks, _, value) => banks.Context.RasterMode = RasterModeRegisters.Decode(value);
+        indirect[PaSuScModeCntl] = static (banks, _, value) =>
+            banks.Context.RasterMode = RasterModeRegisters.Decode(value) with { OverRasterize = banks.Context.RasterMode.OverRasterize };
+        indirect[PaScConservativeRasterizationCntl] = static (banks, _, value) => banks.Context.RasterMode.OverRasterize = RegisterField.Bit(value, 0);
         for (var offset = PaSuPolyOffsetDbFmtCntl; offset <= PaSuPolyOffsetBackOffset; offset++)
         {
             indirect[offset] = PolygonOffsetEntry;

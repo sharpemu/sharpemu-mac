@@ -409,7 +409,7 @@ internal sealed partial class MetalRenderHost
             return "pipeline";
         }
 
-        if (description.PixelInfo is { SampleMaskExportEnable: true })
+        if (description.PixelInfo?.WritesSampleMask() == true)
         {
             return "coverage";
         }

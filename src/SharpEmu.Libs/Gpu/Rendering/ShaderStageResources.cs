@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -286,6 +287,9 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
     // The draw's VGT_OBJECT_ID, for a pixel program that writes the ObjPrimID output.
     public uint ObjectId { get; init; }
 
+    // The draw's ContextRegisters.QuadCoverage, for a pixel program that drops the pixels it leaves out.
+    public uint QuadCoverage { get; init; }
+
     public uint[]? TessellationData { get; init; }
 
     internal TessellationBufferRanges? TessellationBuffers { get; init; }
@@ -352,6 +356,17 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
                 data[offset++] = (uint)(address >> 32);
             }
         }
+    }
+
+    public void WriteQuadCoverage(Span<uint> shaderData)
+    {
+        if (Program?.Bindings is not { UsesQuadCoverage: true } layout) return;
+        if (shaderData.Length != layout.ShaderDataDwordCount)
+        {
+            throw GpuFatal.Fatal("The pixel stage has invalid shader data for its quad coverage.");
+        }
+
+        shaderData[(int)layout.QuadCoverageDword()] = QuadCoverage;
     }
 
     public void WriteObjectId(Span<uint> shaderData)
@@ -610,16 +625,26 @@ public sealed class PixelInputInfo
     // export (PixelStencilRefExportEnable). Both read the same register bit.
     public bool StencilExportEnable { get; init; }
     public bool StencilRefExportEnable { get; init; }
+    // What the program drops for the draw's quad mask, without QuadDrop.OnlyTests (EarlyDepth holds what follows from it). It
+    // shares the byte of the export enables and is internal, so saved records and their schema keep their form. A graphics
+    // prewarm record (JSON) names it only when it is set.
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    internal QuadDrop QuadDrop { get; init; }
     internal byte DepthStencilExportFlags
     {
-        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0));
+        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0) | (int)QuadDrop << 2);
         init
         {
             DepthExportEnable = (value & 1) != 0;
             StencilRefExportEnable = (value & 2) != 0;
+            QuadDrop = (QuadDrop)(value >> 2);
         }
     }
     public bool SampleMaskExportEnable { get; init; }
+    // Whether the program's own output decides which samples of a pixel it covers. A method: ShaderPrewarmList's schema reads the
+    // public properties.
+    public bool WritesSampleMask() => SampleMaskExportEnable || QuadDrop.HasFlag(QuadDrop.Samples);
     // SPI_SHADER_Z_FORMAT; null when the registers name no format.
     public SharpEmu.ShaderCompiler.Gen5ColorExportFormat? DepthExportFormat { get; init; }
     public bool SampleShading { get; init; }

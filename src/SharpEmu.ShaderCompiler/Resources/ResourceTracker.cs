@@ -742,8 +742,8 @@ public sealed partial class ResourceTracker
             }
 
             if (current.Kind == ScalarValueKind.ScalarBufferWord ||
-                UnvalidatedAddressWordsAreMemory && current.Kind == ScalarValueKind.ScalarAddressWord &&
-                !_plan.ValidateRuntimeValue(current))
+                current.Kind == ScalarValueKind.ScalarAddressWord &&
+                (UnvalidatedAddressWordsAreMemory && !_plan.ValidateRuntimeValue(current) || IsStoredWord(current)))
             {
                 return true;
             }
@@ -756,6 +756,10 @@ public sealed partial class ResourceTracker
 
         return false;
     }
+
+    // Whether the program stored the word before it loads it. Only the shader has its value then, on every backend.
+    private bool IsStoredWord(ScalarValue word) =>
+        word.MemoryIndex < _graph.Memory.Count && _graph.Memory[word.MemoryIndex].ReadAfterWrite;
 
     private readonly LoopCarriedReads _loopCarriedReads;
 

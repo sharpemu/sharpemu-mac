@@ -37,6 +37,13 @@ public static partial class Gen5SpirvTranslator
             return false;
         }
 
+        // Only the Metal translator drops the pixels a quad mask leaves out (upstream 6bf91ac0b does it in SPIR-V).
+        if (request.Bindings.UsesQuadCoverage)
+        {
+            error = "A pixel program that drops pixels for the draw's quad mask has no SPIR-V form here.";
+            return false;
+        }
+
         if (request.TessellationHull is not null &&
             (request.Stage != ShaderStage.Compute || !request.CooperativeWave64Workgroup || !request.Bindings.UsesTessellationData))
         {

@@ -35,6 +35,9 @@ public sealed class SurfaceMetadata
         {
             _clearMask = value;
             _staleMask = 0;
+            StencilClearMask = 0;
+            FilledMask = 0;
+            StoredMask = 0;
             _upperSlicesClear = value == uint.MaxValue;
             _upperSliceExceptions.Clear();
         }
@@ -51,6 +54,8 @@ public sealed class SurfaceMetadata
             if (clear) _staleMask &= ~(1u << (int)slice);
             if (clear) _clearMask |= 1u << (int)slice;
             else _clearMask &= ~(1u << (int)slice);
+            if (clear) StoredMask &= ~(1u << (int)slice);
+            else FilledMask &= ~(1u << (int)slice);
         }
         else if (clear == _upperSlicesClear)
         {
@@ -71,6 +76,31 @@ public sealed class SurfaceMetadata
     }
 
     public void ClearStale(uint mask) => _staleMask &= ~mask;
+
+    // HTile: the slices (below 32) whose words the last fill left with a stencil field (bits 9:8) of 0. Where the HTile holds
+    // stencil, the plane reads as the stencil clear value until a bind that uses stencil loads it. Apart from the depth half: a
+    // bind that leaves stencil alone loads the depth clear only.
+    public uint StencilClearMask;
+
+    // HTile: the slices (below 32) whose pending depth clear is one the guest wrote, a fill of the words with a known clear
+    // code. A slice that is only cleared because its surface registered fresh is not among them: the next bind loads it, but
+    // nothing says the words read as cleared, so a sample leaves it.
+    public uint FilledMask;
+
+    // HTile: the slices (below 32) a dispatch stored data into, where it left others alone (ClearMask 0 says it of a whole
+    // surface). A clear of the slice ends it.
+    public uint StoredMask;
+
+    // HTile: the bytes one slice's words take, the slices the words have from here to the end of the depth image that was bound
+    // last (SliceCount and Size end at the last slice of that bind), that image and its layer slice 0 of the words belongs to.
+    public ulong SliceSize;
+    public uint ImageSlices;
+    public ResourceSlotIdentifier Image;
+    public uint ImageLayer;
+
+    // HTile: the newest GPU write of any image when the slices of FilledMask were filled. A slice whose layer was written since
+    // no longer reads as cleared.
+    public long FilledSequence;
 
     public uint FillValue = 0xffffffff;
     public ulong FillSize;

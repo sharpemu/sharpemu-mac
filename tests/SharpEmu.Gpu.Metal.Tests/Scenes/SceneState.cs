@@ -83,6 +83,8 @@ internal static class Cx
     public const uint PaClGbVertDiscAdj = 0x2FB;
     public const uint PaClGbHorzClipAdj = 0x2FC;
     public const uint PaClGbHorzDiscAdj = 0x2FD;
+    public const uint PaScAaMaskX0Y0X1Y0 = 0x30E;
+    public const uint PaScAaMaskX0Y1X1Y1 = 0x30F;
     public const uint CbColor0Base = 0x318;
     public const uint CbColor0View = 0x31B;
     public const uint CbColor0Info = 0x31C;

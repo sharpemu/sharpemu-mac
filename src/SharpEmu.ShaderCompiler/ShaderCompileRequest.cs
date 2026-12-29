@@ -518,6 +518,8 @@ public sealed class ShaderCompileRequest
     // [[early_fragment_tests]] for it (a fragment function that writes memory is otherwise tested after the shader) and
     // drops a depth or stencil export, which comes after the test it would have fed.
     public bool PixelEarlyDepth { get; init; }
+    // The draw's quad mask (BindingLayout.UsesQuadCoverage) leaves out single samples of a pixel, not only whole pixels.
+    public bool PixelQuadSamples { get; init; }
     public uint PixelInputEnable { get; init; }
     // The draw's color attachments hold fewer samples than it rasterizes (mixed attachment samples), so the program shades once
     // per pixel: no sample id is read, and the sample-rate barycentrics (PERSP_SAMPLE, LINEAR_SAMPLE) read at the pixel center unless

@@ -20,7 +20,7 @@ public sealed class ImageViewSceneTests(ITestOutputHelper output) : SceneTestBas
     private const uint BufferFormat = 20;
 
     // v4 = 0xFFFF8000 | (y << 4 | x); image_store v4, v[0:1], s[0:7] dmask:0x1 dim:2D unorm. The program only writes
-    // the 16_SINT image, so it is compiled as unsigned bits and stores the register's low 16 bits.
+    // the 16_SINT image, so it is compiled as unsigned bits; every value is in the signed range.
     private static readonly uint[] StoreSigned =
     [
         0x34080284,                // v_lshlrev_b32_e32 v4, 4, v1

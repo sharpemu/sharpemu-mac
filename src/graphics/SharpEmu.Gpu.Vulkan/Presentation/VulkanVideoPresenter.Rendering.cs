@@ -2369,7 +2369,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool IsMetadata(ulong address) => _imageCache.IsMetadata(address);
 
-        public bool ClearMetadata(ulong address, uint? word = null)
+        public bool ClearMetadata(ulong address, uint? word = null, ulong size = 0)
         {
             if (_worker)
             {
@@ -2490,7 +2490,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _imageCache.PublishStaleHtiles(address, size);
         }
 
-        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil = false)
         {
             if (_worker)
                 throw Serial("masked HTile clear");

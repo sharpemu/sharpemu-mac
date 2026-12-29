@@ -1221,7 +1221,7 @@ public sealed partial class RenderExecutor
             return null;
         }
 
-        return new HtileDepthClear(address, size, depthWord == 0xfffc0000 ? 1f : 0f);
+        return new HtileDepthClear(address, size, depthWord == 0xfffc0000 ? 1f : 0f, Stencil: keep == 0x00000c00);
     }
 
     private KernelFillCandidate? DecodeBoundedFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)

@@ -210,7 +210,7 @@ public static partial class Gen5MslTranslator
         // statement) but the hardware never launched it, so it has no EXEC bit.
         private string EntryLaneCondition =>
             _stage == Gen5MslStage.Compute ? "active" :
-            PixelExecExcludesHelpers ? "!simd_is_helper_thread()" : "true";
+            PixelExecExcludesHelpers ? $"!{HelperThread}" : "true";
 
         private bool IsExecKnownFull(uint pc)
         {

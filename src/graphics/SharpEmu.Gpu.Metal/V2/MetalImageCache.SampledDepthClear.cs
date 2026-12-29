@@ -14,8 +14,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 // frame that drew any (Demon's Souls, upstream cb790c35e).
 //
 // A sample of a one-layer, one-level depth surface with a pending clear now clears it first, with the clear value of the
-// surface's last depth-target bind (the value that bind would load), and consumes the clear. A layered surface keeps its
-// pending clear for its next bind, as its clear bits are not exact per layer. The stencil plane is left as it is.
+// surface's last depth-target bind (the value that bind would load), and consumes the clear. Of a layered surface, a sample
+// clears the layers its view reads that a fill of their HTile words cleared and nothing has rendered since, when its
+// descriptor names that HTile (MetalImageCache.HtileClears.cs). The stencil plane is left as it is.
 //
 // A shader that stores into such a surface through a descriptor naming its HTILE (compression on) takes the clear first
 // too: the console expands the tiles it stores to, so the next depth bind finds the stored texels among cleared ones. Left
@@ -66,9 +67,11 @@ internal sealed partial class MetalImageCache
     }
 
     // The stamp value for a sampled binding of the image: the version above when the image is the shape whose samples
-    // can take a pending clear, otherwise -1 (never compared). Caller holds the lock.
-    private long SampledDepthClearStamp(MetalCachedImage image) =>
-        SampledDepthClears && IsSampledDepthClearShape(in image.Description) ? Volatile.Read(ref _sampledDepthClearVersion) : -1;
+    // can take a pending clear, or the descriptor names the HTILE of a layer that can (whichever image it found), otherwise -1
+    // (never compared). Caller holds the lock.
+    private long SampledDepthClearStamp(MetalCachedImage image, in ImageRequest request) =>
+        SampledDepthClears && (IsSampledDepthClearShape(in image.Description) || request.TextureHtileAddress != 0)
+            ? Volatile.Read(ref _sampledDepthClearVersion) : -1;
 
     private bool SampledDepthClearStampHolds(long stamped) =>
         stamped < 0 || stamped == Volatile.Read(ref _sampledDepthClearVersion);
@@ -93,8 +96,14 @@ internal sealed partial class MetalImageCache
     // The surface must lie within the stored image: a larger one left over from an earlier use of the memory would be cleared
     // whole, over bytes that belong to other images by now.
     // Caller holds the lock, and hands the storage image the surface's bytes afterwards (SynchronizeAliases).
-    private void ClearDepthBeforeStoreLocked(MetalCachedImage storage, ulong htileAddress)
+    private void ClearDepthBeforeStoreLocked(MetalCachedImage storage, in ImageRequest request)
     {
+        if (ClearDepthLayersBeforeUseLocked(storage, in request, request.StorageHtileAddress, filledOnly: false))
+        {
+            return;
+        }
+
+        var htileAddress = request.StorageHtileAddress;
         if (!SampledDepthClears || !_surfaceMetadata.TryGetValue(htileAddress, out var pending) ||
             pending is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false } ||
             (pending.ClearMask & (uint)((1UL << (int)Math.Min(pending.SliceCount, 32)) - 1)) == 0)
@@ -166,7 +175,7 @@ internal sealed partial class MetalImageCache
         NoteLinearGpuWrite(image);
         image.GpuWriteSerial = _owner.CurrentSerial;
         // Taken for good: a masked clear must not come back when the next depth bind registers the HTILE again.
-        SetMetadataSliceLocked(image.Description.Metadata.Range.Address, 0, false);
+        ConsumeHtileClearsLocked(image.Description.Metadata.Range.Address, image.Description.Metadata.Range.Size, stencil: false);
         _sampledDepthClearsTaken++;
         if (SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile)
         {

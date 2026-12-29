@@ -24,7 +24,7 @@ public static partial class Gen5MslTranslator
             var lockWord = Temp("device atomic_uint*", $"sharpemu_pair_lock({PairLocksExpression}, {firstWord})");
             var sequence = Temp("uint", "0u");
             var tries = Temp("uint", "0u");
-            var done = Temp("bool", _stage == Gen5MslStage.Pixel ? "simd_is_helper_thread()" : "false");
+            var done = Temp("bool", _stage == Gen5MslStage.Pixel ? HelperThread : "false");
             Line($"while (!{done})");
             Line("{");
             _indent++;

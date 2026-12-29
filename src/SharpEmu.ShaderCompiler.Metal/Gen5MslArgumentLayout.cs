@@ -59,6 +59,9 @@ public sealed class Gen5MslArgumentLayout
 {
     public const int ResourcesBufferIndex = 0;
     public const int PushDataBufferIndex = 1;
+    /// <summary>The fragment buffer slot of the word a primitive-ordered pixel program orders itself by
+    /// (Gen5MslTranslator.PixelOrder.cs): the host binds four zero bytes to every render encoder.</summary>
+    public const int PixelOrderGateBufferIndex = 2;
     public const string StructName = "Gen5StageResources";
     public const string StepReportName = "step_report";
     public const string PairLocksName = "pair_locks";

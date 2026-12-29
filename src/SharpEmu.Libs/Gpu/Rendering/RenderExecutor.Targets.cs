@@ -64,7 +64,7 @@ public sealed partial class RenderExecutor
             state.Depth.Target = depthTarget;
             state.Depth.Image = ResourceSlotIdentifier.Invalid;
             state.Depth.View = default;
-            state.Depth.MetadataClear = false;
+            state.Depth.MetadataClear = state.Depth.StencilMetadataClear = false;
             state.DepthResolved = true;
         }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Text;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -106,7 +107,8 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
 
     // The draw: translates with the switch as the Metal host sets it, and records the program.
     private string RecordDraw(bool mipStatistics, uint[]? program = null, bool pixelSubgroupArithmetic = false, bool bindlessHeap = false,
-        uint[]? userData = null, Action<PipelineTestGuest>? prepare = null, Action<GraphicsPrewarmList>? beforeDraw = null)
+        uint[]? userData = null, Action<PipelineTestGuest>? prepare = null, Action<GraphicsPrewarmList>? beforeDraw = null,
+        PixelInputInfo? pixelInfo = null)
     {
         ResourceMaterializer.RecordMipStatistics = mipStatistics;
         var drawn = new List<string>();
@@ -126,7 +128,7 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
             guest.RegisterProgram(CodeAddress, HeaderAddress, program ?? SampledTexture);
             prepare?.Invoke(guest);
             var source = guest.Source(CodeAddress, ShaderStage.Pixel, userData ?? UserData());
-            var options = new StageCompileOptions { PixelInfo = new PixelInputInfo() };
+            var options = new StageCompileOptions { PixelInfo = pixelInfo ?? new PixelInputInfo() };
             var cursor = 0u;
             guest.Programs.GetOrCompile(source, options, ref cursor, out _);
         }
@@ -150,6 +152,17 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
             bindlessHeap), replayError);
         Assert.NotNull(compiled);
         return Encoding.UTF8.GetString(((FakeCompiledShader)compiled).Spirv);
+    }
+
+    // A draw's quad mask makes another program of the same code, which the record has to name.
+    [Theory]
+    [InlineData(QuadDrop.Pixels)]
+    [InlineData(QuadDrop.Samples)]
+    public void ARecordedProgramThatDropsPixelsReplaysToTheSameMsl(QuadDrop dropped)
+    {
+        var drawn = RecordDraw(mipStatistics: true, pixelInfo: new PixelInputInfo { QuadDrop = dropped });
+        Assert.Contains("sharpemu_quad_dropped", drawn);
+        Assert.Equal(drawn, Replay(mipStatistics: true));
     }
 
     // What was loaded goes once the prewarm has taken it; the list still knows which programs it has.

@@ -72,6 +72,79 @@ public sealed class DepthBeforeShaderTests : IDisposable
         Assert.Equal(earlyDepth, info.EarlyDepth);
     }
 
+    // An early test would write the depth of a pixel the program drops, so it stays early only while it writes nothing, and
+    // never for a program that drops single samples.
+    [Theory]
+    [InlineData(0x1050u, QuadDrop.None, true)]
+    [InlineData(0x1050u, QuadDrop.Pixels, false)]
+    [InlineData(0x1050u, QuadDrop.Pixels | QuadDrop.OnlyTests, true)]
+    [InlineData(0x0010u, QuadDrop.Samples, false)]
+    [InlineData(0x0010u, QuadDrop.Pixels | QuadDrop.OnlyTests, true)]
+    [InlineData(0x1010u, QuadDrop.Samples | QuadDrop.OnlyTests, false)] // Metal would ignore the program's sample mask
+    [InlineData(0x0050u, QuadDrop.Pixels | QuadDrop.OnlyTests, false)]
+    public void AQuadMaskKeepsTheEarlyTestOnlyWhileItWritesNothing(uint shaderControl, QuadDrop quadDrop, bool earlyDepth)
+    {
+        var banks = Banks();
+        banks.ShaderInterfaceForWrite.DepthShaderControl = DepthShaderControlRegisters.Decode(shaderControl);
+        var mappings = Enumerable.Repeat(ColorComponentMap.Identity, PixelInputInfo.TargetCount).ToArray();
+        PixelInputInfo Resolve(QuadDrop dropped, PixelInputInfo? prior) => PixelStageInputResolver.ResolveWithPrior(_context,
+            new RegisteredShader(MemoryBase + 0x100, MemoryBase, 16, 0, 0, 0, 0), banks.Context.ShaderInterface,
+            new byte[PixelInputInfo.TargetCount], mappings, 1, null, true, prior, quadDrop: dropped);
+        var info = Resolve(quadDrop, null);
+
+        Assert.Equal(earlyDepth, info.EarlyDepth);
+        Assert.Equal(quadDrop & ~QuadDrop.OnlyTests, info.QuadDrop);
+        Assert.Same(info, Resolve(quadDrop, info));
+        Assert.NotSame(info, Resolve(quadDrop == QuadDrop.None ? QuadDrop.Pixels : QuadDrop.None, info));
+        // The byte saved with a prewarm record and the key of the program both carry it.
+        Assert.Equal(info.QuadDrop, new PixelInputInfo { DepthStencilExportFlags = info.DepthStencilExportFlags }.QuadDrop);
+    }
+
+    // The mask is a register beside the pixel stage's: a draw takes another program when it starts to drop pixels, with a stage
+    // of its own when it has none, and the first one again without it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WritingAQuadMaskGivesTheDrawAProgramThatDropsPixels(bool pixelActive)
+    {
+        var guest = new PipelineTestGuest();
+        var vertexAddress = PipelineTestGuest.MemoryBase + 0x1000;
+        var pixelAddress = PipelineTestGuest.MemoryBase + 0x2000;
+        guest.RegisterProgram(vertexAddress, PipelineTestGuest.MemoryBase + 0x8000, PipelineTestGuest.EndProgram,
+            userDataAddress: PipelineTestGuest.MemoryBase + 0x9000);
+        guest.RegisterProgram(pixelAddress, PipelineTestGuest.MemoryBase + 0x8100, PipelineTestGuest.EndProgram);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = Banks();
+        banks.Shader.Vertex.ExportAddress = vertexAddress;
+        banks.Shader.Pixel.Address = pixelAddress;
+        var mappings = Enumerable.Repeat(ColorComponentMap.Identity, 8).ToArray();
+        GraphicsPrograms Resolve()
+        {
+            var programs = cache.GetGraphicsPrograms(banks, mappings, pixelActive, depthBound: true, depthAspectBound: true, stencilAspectBound: false,
+                triangleList: false, startInstanceUserData: -1, baseVertexUserData: -1, new DrawSampleShading(false, 0, banks.Context.QuadDropOf(1)));
+            Assert.True(programs.Available);
+            return programs;
+        }
+
+        var plain = Resolve();
+        Assert.Equal(pixelActive, plain.Pixel.IsValid);
+        Assert.Equal(QuadDrop.None, plain.PixelInput.QuadDrop);
+
+        // Twice: the second resolution may be answered from the first.
+        for (var repeat = 0; repeat < 2; repeat++)
+        {
+            RegisterWriteTable.ContextIndirect[ContextRegisterOffset.PaScAaMaskX0Y0X1Y0]!(banks, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 1);
+            var masked = Resolve();
+            Assert.True(masked.Pixel.IsValid);
+            Assert.NotEqual(plain.Pixel, masked.Pixel);
+            Assert.Equal(QuadDrop.Pixels, masked.PixelInput.QuadDrop);
+            Assert.True(masked.PixelInput.Stage.Program!.Bindings!.UsesQuadCoverage);
+        }
+
+        RegisterWriteTable.ContextIndirect[ContextRegisterOffset.PaScAaMaskX0Y0X1Y0]!(banks, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, uint.MaxValue);
+        Assert.Equal(plain.Pixel, Resolve().Pixel);
+    }
+
     // The bit reaches the pixel program through the draw's shader interface: writing it compiles another program, with early tests.
     [Fact]
     public void WritingDepthBeforeShaderCompilesThePixelProgramWithEarlyTests()

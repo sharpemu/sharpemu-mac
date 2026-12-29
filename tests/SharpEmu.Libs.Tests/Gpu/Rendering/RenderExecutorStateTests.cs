@@ -532,6 +532,39 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.Contains($"transition_depth 2 {GpuImageAspect.DepthBit} loadClear=True", _host.Calls);
     }
 
+    // Of the three layers of its view the depth bind takes the one the colour target leaves the pass (upstream cf2625ac7).
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void Attachments_TheDepthBindHasTheLayersOfThePass(uint firstLayer)
+    {
+        var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthView = firstLayer | (2u << 13) };
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var view = Assert.Single(_host.DepthViews);
+        Assert.Equal((firstLayer, 1u, GpuImageViewType.Type2D), (view.BaseLayer, view.LayerCount, view.Type));
+        Assert.Equal(1u, _host.BegunRenderings[0].Layers);
+    }
+
+    // The stencil clear of an HTile fill loads with the bind that takes it, and not again for the draws that keep its
+    // attachments (upstream 84f5fb3df).
+    [Fact]
+    public void Attachments_AnHtileStencilClearLoadsOnce()
+    {
+        _host.Scope = new DrawScopeToken(1, 1, 1);
+        _host.StencilMetadataClear = true;
+        var banks = Banks(withDepth: true);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+        Assert.True(_host.BegunRenderings[0].DepthStencilAttachment.StencilClear);
+        Assert.False(_host.BegunRenderings[0].DepthStencilAttachment.DepthClear);
+
+        _host.StencilMetadataClear = false;
+        _executor.DrawIndexed(2, banks, Indexed(3));
+        Assert.Contains("keep_depth 2", _host.Calls);
+        Assert.False(_host.BegunRenderings[1].DepthStencilAttachment.StencilClear);
+    }
+
     [Fact]
     public void Attachments_AScopeBreakDuringBindingDoesNotRepeatMetadataClears()
     {
@@ -874,6 +907,32 @@ public sealed class RenderExecutorStateTests : IDisposable
         _executor.DrawIndexed(1, banks, Indexed(3));
 
         Assert.True(_host.Calls.Any(call => call.StartsWith("draw_indexed", StringComparison.Ordinal)), state);
+    }
+
+    // Metal has no conservative rasterization: the draw runs, and the first one says what it leaves out.
+    [Fact]
+    public void ConservativeRasterization_DrawsAndIsReported()
+    {
+        var banks = Banks();
+        banks.Context.RasterMode.OverRasterize = true;
+
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw_indexed", StringComparison.Ordinal));
+        Assert.True(SharpEmu.ShaderCompiler.ShaderCompilerWarnings.WasReported(RenderExecutor.OverRasterizationWarning));
+    }
+
+    [Theory]
+    [InlineData(GuestPrimitiveType.TriangleList, 0, true, true)]
+    [InlineData(GuestPrimitiveType.RectangleList, 0, true, true)]
+    [InlineData(GuestPrimitiveType.TriangleStrip, 0, false, false)]
+    [InlineData(GuestPrimitiveType.TriangleList, 1, true, false)]
+    [InlineData(GuestPrimitiveType.PointList, 0, true, false)]
+    [InlineData(GuestPrimitiveType.LineStrip, 0, true, false)]
+    public void ConservativeRasterization_ConcernsFilledTriangles(GuestPrimitiveType primitive, byte polygonMode, bool requested, bool expected)
+    {
+        var mode = new RasterModeRegisters { OverRasterize = requested, PolygonMode = polygonMode, FrontPolygonType = 1, BackPolygonType = 1 };
+        Assert.Equal(expected, RenderExecutor.OverRasterizesTriangles(in mode, primitive));
     }
 
     [Theory]

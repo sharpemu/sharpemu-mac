@@ -17,7 +17,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// </summary>
 public sealed class MetalStoreChannelMapTests
 {
-    private const uint Rgba8 = 56;
+    private const uint Rgba8Sint = 61;
 
     [Fact]
     public void TheHostReportsRuntimeImageSwizzles()
@@ -53,8 +53,8 @@ public sealed class MetalStoreChannelMapTests
 
         var shaderData = new uint[layout.ShaderDataDwordCount];
         Assert.True(MetalRenderHost.WriteStageShaderData(shaderData, program, layout, info, snapshot, 0));
-        // Bits 12-13 of each map carry the image's component width code (1: every component 8 bits for RGBA8), which
-        // the store narrows integer channels by before Metal's saturating integer texture write.
+        // Bits 13-14 of each map carry the image's component width code (1: every component 8 bits for RGBA8_SINT), whose
+        // signed range the store clamps integer channels to before a write through the unsigned view.
         var width = SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreComponentWidthCode(GuestImageFormat.FormatOf(snapshot.Images[0]));
         Assert.Equal(1u, width);
         var expected = (RuntimeImageSwizzle.StoreChannelMap(ZyxW) | (width << SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift)) |
@@ -69,8 +69,8 @@ public sealed class MetalStoreChannelMapTests
     }
 
     // A written integer storage image with no store channel map (the select baked into the module, or an indirect
-    // table's candidate) takes a width slot, which the host fills from that image's own bound T#: the MSL store narrows
-    // its integer channels by it instead of saturating (Gen5MslTranslator.StoreWidths.cs).
+    // table's candidate) takes a width slot, which the host fills from that image's own bound T#: the MSL store
+    // clamps signed integer channels by it (Gen5MslTranslator.StoreWidths.cs).
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -96,8 +96,8 @@ public sealed class MetalStoreChannelMapTests
         };
         var snapshot = new ResourceSnapshot
         {
-            Images = [Texture(0x10_0000, 0xFAC, Format16Uint), Texture(0x20_0000, 0xFAC), Texture(0x30_0000, 0xFAC, Format8Uint),
-                Texture(0x40_0000, 0xFAC, Format10x3x2Uint)],
+            Images = [Texture(0x10_0000, 0xFAC, Format16Sint), Texture(0x20_0000, 0xFAC), Texture(0x30_0000, 0xFAC, Format8Sint),
+                Texture(0x40_0000, 0xFAC, Format10x3x2Sint)],
             Samplers = [],
             UserData = [7],
         };
@@ -109,7 +109,7 @@ public sealed class MetalStoreChannelMapTests
         Assert.Equal(expected, shaderData[layout.StorageImageWidthsDword]);
         if (runtimeSwizzles)
         {
-            // Images 0 (16-bit) and 1 (RGBA8) carry their codes above their identity maps instead.
+            // Images 0 (16_SINT) and 1 (RGBA8_SINT) carry their codes above their identity maps instead.
             Assert.Equal((2u << SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift) |
                 (1u << (SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift + 16)), shaderData[layout.StorageImageSwizzlesDword]);
         }
@@ -149,10 +149,12 @@ public sealed class MetalStoreChannelMapTests
         Assert.Equal((Word3, 0u), (shaderData[layout.BufferFormatsDword], shaderData[layout.BufferFormatsDword + 1]));
     }
 
-    // A 16-bit float image's slot carries the shared HalfFloatStoreBit (bit 12) and the MSL store width code
-    // (StoreWidthCodeShift) side by side: neither field may read the other's bits.
-    [Fact]
-    public void TheHalfFloatBitAndTheStoreWidthCodeShareASlotWithoutOverlapping()
+    // The shared HalfFloatStoreBit (bit 12) of a 16-bit float image and the MSL store width code (StoreWidthCodeShift) of a
+    // narrow signed one lie side by side in a slot: neither field may read the other's bits.
+    [Theory]
+    [InlineData(Format16x4Float, 0u, true)]
+    [InlineData(Format16x4Sint, 2u, false)]
+    public void TheHalfFloatBitAndTheStoreWidthCodeDoNotOverlap(uint format, uint expectedWidth, bool halfFloat)
     {
         ImageResource[] images = [Storage()];
         var info = new ShaderResourceInfo { Images = [.. images], UsesRuntimeImageSwizzles = true };
@@ -170,27 +172,24 @@ public sealed class MetalStoreChannelMapTests
         };
         var snapshot = new ResourceSnapshot
         {
-            Images = [Texture(0x10_0000, 0xFAC, Format16x4Float)],
+            Images = [Texture(0x10_0000, 0xFAC, format)],
             Samplers = [],
             UserData = [7],
         };
 
         var shaderData = new uint[layout.ShaderDataDwordCount];
         Assert.True(MetalRenderHost.WriteStageShaderData(shaderData, program, layout, info, snapshot, 0));
-        var width = SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreComponentWidthCode(Format16x4Float);
-        Assert.Equal(2u, width);
-        Assert.True(SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift >
-            System.Numerics.BitOperations.TrailingZeroCount(RuntimeImageSwizzle.HalfFloatStoreBit));
         var slot = shaderData[layout.StorageImageSwizzlesDword] & 0xFFFFu;
-        Assert.Equal(RuntimeImageSwizzle.HalfFloatStoreBit, slot & RuntimeImageSwizzle.HalfFloatStoreBit);
-        Assert.Equal(width, (slot >> SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift) & 3u);
+        Assert.Equal(halfFloat ? RuntimeImageSwizzle.HalfFloatStoreBit : 0u, slot & RuntimeImageSwizzle.HalfFloatStoreBit);
+        Assert.Equal(expectedWidth, (slot >> SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.StoreWidthCodeShift) & 3u);
         Assert.Equal(RuntimeImageSwizzle.StoreChannelMap(0xFAC), slot & 0xFFFu);
     }
 
     private const uint Format16x4Float = 71;
-    private const uint Format8Uint = 5;
-    private const uint Format16Uint = 11;
-    private const uint Format10x3x2Uint = 54;
+    private const uint Format16x4Sint = 70;
+    private const uint Format8Sint = 6;
+    private const uint Format16Sint = 12;
+    private const uint Format10x3x2Sint = 55;
 
     private static uint[] Texture(ulong address, uint select, uint format)
     {
@@ -207,7 +206,7 @@ public sealed class MetalStoreChannelMapTests
 
     private static uint[] Texture(ulong address, uint select)
     {
-        var words = Descriptors.Texture(address, Rgba8, 16, 16);
+        var words = Descriptors.Texture(address, Rgba8Sint, 16, 16);
         words[3] = (words[3] & ~0xFFFu) | select;
         return words;
     }

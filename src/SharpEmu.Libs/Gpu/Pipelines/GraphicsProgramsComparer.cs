@@ -203,7 +203,8 @@ internal static class GraphicsProgramsComparer
         if (memo.KillEnable != full.KillEnable || memo.DepthExportEnable != full.DepthExportEnable ||
             memo.StencilExportEnable != full.StencilExportEnable || memo.StencilRefExportEnable != full.StencilRefExportEnable ||
             memo.SampleMaskExportEnable != full.SampleMaskExportEnable ||
-            memo.DepthExportFormat != full.DepthExportFormat || memo.EarlyDepth != full.EarlyDepth || memo.ExecuteOnNoop != full.ExecuteOnNoop)
+            memo.DepthExportFormat != full.DepthExportFormat || memo.EarlyDepth != full.EarlyDepth || memo.ExecuteOnNoop != full.ExecuteOnNoop ||
+            memo.QuadDrop != full.QuadDrop)
             return "pixel.depth_control";
         return StageDifference("pixel", memo.Stage, full.Stage);
     }

@@ -2105,6 +2105,27 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         }
     }
 
+    private nint _pixelOrderGate;
+
+    /// <summary>The zero word primitive-ordered pixel programs order themselves by
+    /// (<see cref="SharpEmu.ShaderCompiler.Metal.Gen5MslArgumentLayout.PixelOrderGateBufferIndex"/>). Recording thread only.</summary>
+    public nint PixelOrderGate
+    {
+        get
+        {
+            if (_pixelOrderGate == 0)
+            {
+                var buffer = CreateSharedBuffer(sizeof(uint), "guest.pixel-order-gate", out var contents, out _);
+                System.Runtime.InteropServices.Marshal.WriteInt32(contents, 0);
+                AddResident(buffer);
+                CommitResidency();
+                _pixelOrderGate = buffer;
+            }
+
+            return _pixelOrderGate;
+        }
+    }
+
     private nint _meshLdsPool;
     private readonly object _meshLdsPoolLock = new();
 
@@ -2479,6 +2500,12 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         if (_nullBuffer != 0)
         {
             MetalNative.SendVoid(_nullBuffer, SelRelease);
+        }
+
+        if (_pixelOrderGate != 0)
+        {
+            MetalNative.SendVoid(_pixelOrderGate, SelRelease);
+            _pixelOrderGate = 0;
         }
 
         if (_pairLockTable != 0)

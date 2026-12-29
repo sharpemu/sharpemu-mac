@@ -1156,6 +1156,7 @@ internal sealed partial class MetalRenderHost
         stage.WriteDispatchThreadLimits(words);
         stage.WriteCallData(words);
         stage.WriteObjectId(words);
+        stage.WriteQuadCoverage(words);
     }
 
     // Writes the rebound stage's argument buffer, which uploads its table (PointerFieldValue), and captures it: the draw

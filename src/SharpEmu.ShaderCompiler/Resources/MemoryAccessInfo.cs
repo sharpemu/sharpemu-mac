@@ -118,6 +118,8 @@ public sealed class MemoryAccessInfo
     public bool IndexEnabled { get => Has(Facts.IndexEnabled); init => Set(Facts.IndexEnabled, value); }
     public bool OffsetEnabled { get => Has(Facts.OffsetEnabled); init => Set(Facts.OffsetEnabled, value); }
     public bool PlanningOnly { get => Has(Facts.PlanningOnly); set => Set(Facts.PlanningOnly, value); }
+    // A scalar load of a word an earlier store of the same dispatch wrote: the shader loads it, the host's copy is older.
+    internal bool ReadAfterWrite { get => Has(Facts.ReadAfterWrite); set => Set(Facts.ReadAfterWrite, value); }
     // A FLAT access whose address derives from an LDS/scratch aperture. Set by the
     // device-address planner; such an access is routed per lane like the hardware
     // and has no device-address range of its own.
@@ -165,6 +167,7 @@ public sealed class MemoryAccessInfo
         DeviceWrite = 1 << 15,
         OutsideGuestMemory = 1 << 16,
         DeviceDescriptor = 1 << 17,
+        ReadAfterWrite = 1 << 18,
     }
 
     private bool Has(Facts fact) => (_facts & fact) != 0;

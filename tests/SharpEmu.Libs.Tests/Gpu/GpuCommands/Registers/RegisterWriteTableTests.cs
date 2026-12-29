@@ -104,6 +104,7 @@ public sealed class RegisterWriteTableTests
         var banks = NewBanks();
 
         Assert.Equal(1u, WriteContext(banks, DbDepthControl, 0x0020_05B7));
+        Assert.Equal(1u, WriteContext(banks, PaScConservativeRasterizationCntl, 0x6001));
         Assert.Equal(1u, WriteContext(banks, PaSuScModeCntl, 0x0008_0017));
 
         var depth = banks.Context.DepthTarget;
@@ -121,6 +122,11 @@ public sealed class RegisterWriteTableTests
         Assert.True(mode.FrontFaceClockwise);
         Assert.Equal(2, mode.PolygonMode);
         Assert.True(mode.ProvokingVertexLast);
+        // The request has a register of its own, which a later mode write leaves alone.
+        Assert.True(mode.OverRasterize);
+        Assert.Equal(1u, WriteContext(banks, PaScConservativeRasterizationCntl, 0x6000));
+        Assert.False(banks.Context.RasterMode.OverRasterize);
+        Assert.True(banks.Context.RasterMode.CullFront);
     }
 
     [Fact]

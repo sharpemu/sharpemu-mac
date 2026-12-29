@@ -86,4 +86,19 @@ public sealed class Gen5ObjectIdOutputTests
         Assert.False(layout.UsesObjectId);
         Assert.False(Decorated(instructions, DecorationBuiltIn, BuiltInPrimitiveId));
     }
+
+    // The shader data word behind the object id, which this translator does not read: refused, not ignored.
+    [Fact]
+    public void AProgramThatDropsPixelsForAQuadMaskIsRefused()
+    {
+        var program = new Gen5ShaderProgram(0x1_0000_C000, [ResourceTestProgram.EndProgram(0)]);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, ResourceTestProgram.Hash, 0, 0);
+        var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
+        var layout = BindingLayout.Allocate(resources.Info, [], false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false,
+            usesObjectId: true, usesQuadCoverage: true);
+        Assert.Equal(layout.ObjectIdDword() + 1, layout.QuadCoverageDword());
+        Assert.Equal(layout.ObjectIdDword() + 2, layout.ShaderDataDwordCount);
+        Assert.False(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out _, out var error));
+        Assert.Contains("quad mask", error, StringComparison.Ordinal);
+    }
 }

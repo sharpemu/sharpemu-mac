@@ -29,6 +29,10 @@ public struct ImageRequest
     // keeps those words in step with what the shader stores, so a clear they hold does not cover the stored texels.
     public ulong StorageHtileAddress;
 
+    // The HTILE a sampled descriptor over a depth surface names with metadata compression on, else zero: a sample through it
+    // reads the clear those words hold, one without it the depth in memory.
+    public ulong TextureHtileAddress;
+
     // Where the description starts in the image a cache lookup bound it to, which the view's BaseLevel and BaseLayer
     // include: zero until the request is found inside a larger image (a layer or mip of an array or chain). A later
     // lookup of the same request, after that image is gone, takes them out of the view before it places it again.

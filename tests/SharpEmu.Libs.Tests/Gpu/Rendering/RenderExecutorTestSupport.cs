@@ -137,6 +137,10 @@ internal sealed class RecordingRenderHost : IRenderHost
     public Dictionary<ulong, GpuClearColor> ColorMetadataClears { get; } = new();
 
     public bool DepthMetadataClear { get; set; }
+    public bool StencilMetadataClear { get; set; }
+
+    // The view of each depth attachment acquired.
+    public List<ImageViewDescription> DepthViews { get; } = [];
 
     public HashSet<ulong> MetadataAddresses { get; } = new();
 
@@ -320,11 +324,13 @@ internal sealed class RecordingRenderHost : IRenderHost
     public DepthAttachmentAcquisition AcquireDepthAttachment(in DepthAttachmentState depth)
     {
         var target = depth.Target.Target;
+        DepthViews.Add(target.Request.View);
         Calls.Add($"acquire_depth {target.DepthAddress:X} image={depth.Image.Index} clear={depth.Target.State.DepthClearEnabled}");
         return new DepthAttachmentAcquisition(
             new GpuImageHandle(0x2000 + depth.Image.Index),
             ImageSamples.TryGetValue(target.DepthAddress, out var samples) ? samples : target.Samples,
-            DepthMetadataClear);
+            DepthMetadataClear,
+            StencilMetadataClear);
     }
 
     public void TransitionDepthAttachment(in DepthAttachmentState depth, GpuImageAspect writeAspects) =>
@@ -823,18 +829,29 @@ internal sealed class RecordingRenderHost : IRenderHost
     // The words of the fills that metadata clears came with.
     public List<uint?> MetadataClearWords { get; } = [];
 
-    public bool ClearMetadata(ulong address, uint? word)
+    // The bytes of the same fills.
+    public List<ulong> MetadataClearSizes { get; } = [];
+
+    public bool ClearMetadata(ulong address, uint? word, ulong size)
     {
         Calls.Add($"clear_metadata {address:X}");
         MetadataClearWords.Add(word);
-        return MetadataHost?.ClearMetadata(address, word) ?? ClearableMetadata.Contains(address);
+        MetadataClearSizes.Add(size);
+        return MetadataHost?.ClearMetadata(address, word, size) ?? ClearableMetadata.Contains(address);
     }
 
     public void NoteConsumedWrites(ulong address, ulong size) => Calls.Add($"consumed_writes {address:X} {size:X}");
 
-    public bool NoteHtileWritten(ulong address)
+    // The fills that ran, and the bytes other dispatches stored into metadata.
+    public List<(ulong Address, ulong Size, uint Word)> HtileFills { get; } = [];
+    public List<(ulong Address, ulong Size)> HtileStores { get; } = [];
+
+    public void NoteHtileFill(ulong address, ulong size, uint word) => HtileFills.Add((address, size, word));
+
+    public bool NoteHtileWritten(ulong address, ulong size)
     {
         Calls.Add($"htile_written {address:X}");
+        HtileStores.Add((address, size));
         return MetadataAddresses.Contains(address);
     }
 

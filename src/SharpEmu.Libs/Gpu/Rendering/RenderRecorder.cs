@@ -312,6 +312,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var format = current.Target.Format;
         return SameDepthTarget(current.Target, kept.Target) &&
             current.State.AttachmentWriteAspects(format) == kept.State.AttachmentWriteAspects(format) &&
+            // A pending stencil clear is loaded by a bind that uses the stencil.
+            current.State.StencilTestEnabled == kept.State.StencilTestEnabled &&
             current.State.DepthClearEnabled == kept.State.DepthClearEnabled &&
             SameBits(current.State.DepthClearValue, kept.State.DepthClearValue) &&
             current.State.StencilClearEnabled == kept.State.StencilClearEnabled &&
@@ -385,7 +387,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (state.Depth.HasTarget)
         {
             state.Depth.View = kept.DepthView;
-            state.Depth.MetadataClear = false;
+            state.Depth.MetadataClear = state.Depth.StencilMetadataClear = false;
             _host.KeepDepthAttachment(in state.Depth);
         }
 
@@ -487,7 +489,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         kept.DepthView = state.Depth.View;
         // A clear this draw's attachments carried was this pass's load action: the next draw on the same targets
         // finds it consumed. Handing that draw the clear again restarted the pass with it (Metal: GTA V's render
-        // passes doubled), so the kept attachments carry only the depth clear the draw registers ask for.
+        // passes doubled), so the kept attachments carry only the depth and stencil clears the draw registers ask for.
         // A draw whose rendering state is still the kept one (_renderingIsKept) strips the kept one in place: the
         // same result as copying it back first.
         if (!_renderingIsKept)
@@ -498,11 +500,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _renderingIsKept = false;
         if (CarriesClear(in kept.Rendering))
         {
-            StripConsumedClears(ref kept.Rendering, state.Depth.Target.State.DepthClearEnabled);
+            StripConsumedClears(ref kept.Rendering, state.Depth.Target.State);
         }
     }
 
-    private static void StripConsumedClears(ref RenderingState rendering, bool depthClearEnabled)
+    private static void StripConsumedClears(ref RenderingState rendering, DepthStencilState registers)
     {
         for (var index = 0; index < rendering.ColorAttachmentCount; index++)
         {
@@ -511,7 +513,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         ref var depth = ref rendering.DepthStencilAttachment;
-        depth = depth with { DepthClear = depthClearEnabled };
+        depth = depth with { DepthClear = registers.DepthClearEnabled, StencilClear = registers.StencilClearEnabled };
     }
 
     private static bool CarriesClear(in RenderingState rendering)
@@ -549,7 +551,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // already ran, so reopening the scope must preserve the pixels drawn since then.
         if (reusedAttachments && _host.DrawScope.Scope != _inPlace.Token.Scope)
         {
-            StripConsumedClears(ref state.Rendering, state.Depth.Target.State.DepthClearEnabled);
+            StripConsumedClears(ref state.Rendering, state.Depth.Target.State);
             _renderingIsKept = false;
         }
 
@@ -1111,12 +1113,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             vertexInput.Stage = meshStage;
         }
 
-        // The kept programs serve other draws: this draw's object id goes on a copy of the stage.
-        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true })
+        // The kept programs serve other draws: this draw's object id and quad coverage go on a copy of the stage.
+        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true } or { UsesQuadCoverage: true })
         {
-            var objectStage = pixelInput.Stage with { ObjectId = record.ObjectId };
+            var drawStage = pixelInput.Stage with { ObjectId = record.ObjectId, QuadCoverage = record.QuadCoverage };
             pixelInput = pixelInput.WithoutStage();
-            pixelInput.Stage = objectStage;
+            pixelInput.Stage = drawStage;
         }
 
         IPreparedBindings vertexBindings;
@@ -1551,6 +1553,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : program.CallRecordCallees.Count != 0 || layout.CallTargetCount != 0 || layout.CallArgumentCount != 0 ? "calls"
             : layout.UsesTessellationData ? "tessellation"
             : layout.UsesObjectId ? "object_id"
+            : layout.UsesQuadCoverage ? "quad_coverage"
             : program.Frontend is { RequiresOrderedImagePreparation: true } ? "frontend"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.ShaderData) is not null ? "shader_data"
             : !ignoreFlattenedTable && layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null ? "flattened_table"
@@ -1614,7 +1617,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return 0;
         }
 
-        if ((compareThreadLimits && current.ThreadLimits != kept.ThreadLimits) || current.MeshDraw != kept.MeshDraw || current.ObjectId != kept.ObjectId || current.TessellationData is { Length: > 0 } ||
+        if ((compareThreadLimits && current.ThreadLimits != kept.ThreadLimits) || current.MeshDraw != kept.MeshDraw || current.ObjectId != kept.ObjectId ||
+            current.QuadCoverage != kept.QuadCoverage || current.TessellationData is { Length: > 0 } ||
             kept.TessellationData is { Length: > 0 } ||
             !(current.CallArguments ?? []).AsSpan().SequenceEqual(kept.CallArguments ?? []))
         {
@@ -2307,9 +2311,24 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             ref var depth = ref state.Depth;
             var target = depth.Target.Target;
+            // The pass renders the layers all its targets have, so its depth view has no others: the depth and the pending
+            // clear of a layer the colour targets lack stay as they are.
+            if (rendering.Layers < target.Request.View.LayerCount)
+            {
+                var narrowed = target.Request;
+                narrowed.View = narrowed.View with
+                {
+                    LayerCount = rendering.Layers,
+                    Type = rendering.Layers == 1 ? GpuImageViewType.Type2D : narrowed.View.Type,
+                };
+                target = target with { Request = narrowed };
+                depth.Target = depth.Target with { Target = target };
+            }
+
             var acquired = _host.AcquireDepthAttachment(in depth);
             depth.View = acquired.View;
             depth.MetadataClear = acquired.MetadataClear;
+            depth.StencilMetadataClear = acquired.StencilMetadataClear;
             if (acquired.View.Handle == 0 || acquired.Samples != target.Samples)
             {
                 throw _host.Fatal($"The depth attachment does not match its target: imageSamples={acquired.Samples} targetSamples={target.Samples} view=0x{acquired.View.Handle:X}.");
@@ -2376,7 +2395,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 HasDepth: (aspects & GpuImageAspect.DepthBit) != 0,
                 DepthClear: depth.LoadClear,
                 HasStencil: (aspects & GpuImageAspect.StencilBit) != 0,
-                StencilClear: depth.Target.State.StencilClearEnabled);
+                StencilClear: depth.LoadStencilClear);
         }
 
     DepthDone:

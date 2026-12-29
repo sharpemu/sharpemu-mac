@@ -42,7 +42,8 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
     private const int WaveLanes = 32;
     private const uint UserDataCount = 8;
     private const uint Format8Uint = 5;
-    private const uint Format16Uint = 11;
+    private const uint Format8Sint = 6;
+    private const uint Format16Sint = 12;
     private const uint Format32Uint = 20;
 
     // Entries 5 and 21 are null descriptors, which keep their place in the table.
@@ -140,14 +141,14 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
         }
     }
 
-    // Images of one class and different component widths share the store: each lane narrows to its own image's width,
-    // whether the compiler unrolls the loop around the store or keeps it.
+    // Images of one class and different component widths share the store: each lane clamps to the range of its own
+    // image's format, whether the compiler unrolls the loop around the store or keeps it.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void AnIndexedIntegerStoreNarrowsToTheWidthOfItsOwnImage(bool looped)
+    public void AnIndexedIntegerStoreClampsToTheRangeOfItsOwnImage(bool looped)
     {
-        static uint FormatOf(int entry) => (entry % 3) switch { 0 => Format32Uint, 1 => Format8Uint, _ => Format16Uint };
+        static uint FormatOf(int entry) => (entry % 3) switch { 0 => Format32Uint, 1 => Format8Sint, _ => Format16Sint };
         var materialized = Materialize(true, FormatOf, looped: looped);
         Assert.True(Gen5MslTranslator.TryCompileProgram(materialized.Request, out var shader, out var error), error);
         Assert.Equal(1, Writes().Count(shader!.Source));
@@ -161,10 +162,10 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
         for (var wave = 0; wave < Entries; wave++)
         {
             var entry = KeyOf(wave);
-            var mask = (entry % 3) switch { 0 => uint.MaxValue, 1 => 0xFFu, _ => 0xFFFFu };
+            var limit = (entry % 3) switch { 0 => uint.MaxValue, 1 => 0x7Fu, _ => 0x7FFFu };
             for (var lane = 0; lane < WaveLanes; lane++)
             {
-                var expected = IsNull(entry) ? 0u : (uint)(wave * WaveLanes + lane + 1) & mask;
+                var expected = IsNull(entry) ? 0u : Math.Min((uint)(wave * WaveLanes + lane + 1), limit);
                 Assert.True(expected == stored[entry][lane], $"entry {entry} (wave {wave}) lane {lane}: {expected} != {stored[entry][lane]}");
             }
         }
@@ -172,7 +173,7 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
 
     // Entries of another form (here the flag of a compare the shader does itself, which a store ignores) keep the rest of
     // the table on one runtime element: every form with enough entries has one store, the others a case per entry. Every
-    // wave still stores to the image its own key names, narrowed to that image's width.
+    // wave still stores to the image its own key names, clamped to the range of that image's format.
     [Theory]
     [InlineData("the last", 2)]
     [InlineData("the first", 2)]
@@ -214,7 +215,7 @@ public sealed partial class MetalDenseStorageTableTests(ITestOutputHelper output
             var entry = KeyOf(wave);
             for (var lane = 0; lane < WaveLanes; lane++)
             {
-                var expected = IsNull(entry) ? 0u : (uint)(wave * WaveLanes + lane + 1) & (entry % 2 == 0 ? uint.MaxValue : 0xFFu);
+                var expected = IsNull(entry) ? 0u : Math.Min((uint)(wave * WaveLanes + lane + 1), entry % 2 == 0 ? uint.MaxValue : 0xFFu);
                 Assert.True(expected == stored[entry][lane], $"entry {entry} (wave {wave}) lane {lane}: {expected} != {stored[entry][lane]}");
             }
         }

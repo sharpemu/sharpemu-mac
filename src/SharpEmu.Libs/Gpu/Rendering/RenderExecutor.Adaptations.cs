@@ -177,7 +177,7 @@ public sealed partial class RenderExecutor
         var programs = state.Programs;
         var context = banks.Context;
         if ((GuestPrimitiveType)banks.UserConfig.PrimitiveType != GuestPrimitiveType.TriangleStrip ||
-            state.ColorCount == 0 || programs.PixelInput.Stage.Program is not { Images.Length: 0 } || programs.VertexInput.Stage.Program is not { Images.Length: 0 })
+            context.QuadDropOf(HostSamplesOf(ref state)) != QuadDrop.None || state.ColorCount == 0 || programs.PixelInput.Stage.Program is not { Images.Length: 0 } || programs.VertexInput.Stage.Program is not { Images.Length: 0 })
         {
             return false;
         }

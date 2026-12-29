@@ -161,7 +161,8 @@ internal sealed partial class MetalRenderHost
     // writes depth whenever writes are on (the test becomes Always), so such a draw does
     // change the texture, and whatever copied it - an R32 alias - no longer holds it.
     // A metadata clear loads as a clear, so it writes even when the registers do not.
-    private bool DepthAttachmentWrites(in DepthAttachmentState depth, uint layer)
+    // Of any of the layers the pass renders.
+    private bool DepthAttachmentWrites(in DepthAttachmentState depth, (uint Depth, uint Stencil) pending)
     {
         var resolution = depth.Target.Target;
         var state = depth.Target.State;
@@ -175,13 +176,13 @@ internal sealed partial class MetalRenderHost
             return true;
         }
 
-        return resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
+        return pending.Depth != 0 || pending.Stencil != 0;
     }
 
     // Whether a draw that writes the attachment can change its depth plane, rather than
     // only its stencil: the rules above, for the depth aspect alone. A format without a
     // depth aspect keeps everything in what it calls its data, so it always answers yes.
-    private bool DepthPlaneWrites(in DepthAttachmentState depth, uint layer)
+    private static bool DepthPlaneWrites(in DepthAttachmentState depth, (uint Depth, uint Stencil) pending)
     {
         var resolution = depth.Target.Target;
         var state = depth.Target.State;
@@ -192,7 +193,46 @@ internal sealed partial class MetalRenderHost
             return true;
         }
 
-        return resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
+        return pending.Depth != 0;
+    }
+
+    // The pending HTILE clears of the layers a pass renders, by plane: how many layers have one. The stencil half is asked for only
+    // by a bind that uses the stencil of a surface whose HTILE holds it.
+    private (uint Depth, uint Stencil) PendingHtileClears(
+        in DepthTargetResolution resolution, uint firstLayer, uint layerCount, bool stencil)
+    {
+        if (!resolution.HasHtile)
+        {
+            return default;
+        }
+
+        var (depthLayers, stencilLayers) = _imageCache.CountPendingHtileClears(resolution.HtileAddress, firstLayer, layerCount);
+        return (depthLayers, stencil ? stencilLayers : 0);
+    }
+
+    // Some layers of the pass have a clear pending and others hold what was rendered, which one load action cannot tell apart:
+    // the cleared ones are cleared now and the pass loads them all.
+    private void ClearPendingDepthLayers(
+        in DepthAttachmentState depth, in ImageRequest request, MetalCachedImage image, uint firstLayer, bool clearDepth, bool clearStencil)
+    {
+        var state = depth.Target.State;
+        var level = request.View.BaseLevel;
+        for (var layer = 0u; layer < request.View.LayerCount; layer++)
+        {
+            var (depthPending, stencilPending) = _imageCache.CountPendingHtileClears(depth.Target.Target.HtileAddress, firstLayer + layer, 1);
+            var depthClear = clearDepth && depthPending != 0;
+            var stencilClear = clearStencil && stencilPending != 0;
+            if (!depthClear && !stencilClear)
+            {
+                continue;
+            }
+
+            var range = new SubresourceRange(level, 1, request.View.BaseLayer + layer, 1);
+            ((IMetalImageCacheOwner)this).ClearTextureDepthStencil(
+                image.Texture, image.Shape.PixelFormat, in range,
+                Math.Max(1, image.Shape.Width >> (int)level), Math.Max(1, image.Shape.Height >> (int)level),
+                state.DepthClearValue, state.StencilClearValue, depthClear, stencilClear);
+        }
     }
 
     internal static bool WritesAttachment(in DepthStencilState state, GpuFormat format) =>
@@ -217,31 +257,45 @@ internal sealed partial class MetalRenderHost
         // The HTILE clear state is the surface's own, by its own slices: a target that starts partway into a cached
         // array views a layer of that array (its placement), not the slice its HTILE numbers.
         var metadataLayer = request.SurfaceBaseLayer;
-        var writes = DepthAttachmentWrites(in depth, metadataLayer);
-        var writesDepth = writes && DepthPlaneWrites(in depth, metadataLayer);
+        var renderedLayers = Math.Max(request.View.LayerCount, 1);
         // The stencil plane is claimed only by a bind that tests or writes stencil (upstream DepthTargetUse).
         var state = depth.Target.State;
         var usesStencil = state.StencilTestEnabled || state.StencilClearEnabled ||
             (state.AttachmentWriteAspects(resolution.Format) & GpuImageAspect.StencilBit) != 0;
+        var loadsStencilClear = usesStencil && request.Description.Metadata.StencilCompressed;
+        var pending = PendingHtileClears(in resolution, metadataLayer, renderedLayers, loadsStencilClear);
+        var writes = DepthAttachmentWrites(in depth, pending);
+        var writesDepth = writes && DepthPlaneWrites(in depth, pending);
         var texture = _imageCache.AcquireDepthTargetView(
             imageIdentifier, request with { Role = ImageRole.DepthTarget }, writes, writesDepth, deferRefresh: true,
             usesStencil: usesStencil);
-        if (resolution.HasHtile && resolution.DepthClearEnabled)
-        {
-            _ = _imageCache.ClearMetadata(resolution.HtileAddress);
-        }
-
-        var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, metadataLayer);
-        if (metadataClear && !writes)
+        // Again: the acquisition registers the HTILE of a surface seen first, and applies a masked clear made before that.
+        pending = PendingHtileClears(in resolution, metadataLayer, renderedLayers, loadsStencilClear);
+        var metadataClear = pending.Depth == renderedLayers;
+        var stencilMetadataClear = pending.Stencil == renderedLayers;
+        if ((pending.Depth != 0 || pending.Stencil != 0) && !writes)
         {
             // The clear was found by this acquisition (a masked HTILE clear applied when it registered the HTile): the
             // bind acquired as read-only loads it, so it writes the surface (upstream MarkDepthTargetCleared).
             _imageCache.MarkDepthTargetCleared(imageIdentifier, in request, usesStencil);
         }
 
+        // A register clear loads every layer of the pass, whatever their HTILE says.
+        var someDepth = pending.Depth != 0 && !metadataClear && !resolution.DepthClearEnabled;
+        var someStencil = pending.Stencil != 0 && !stencilMetadataClear && !resolution.StencilClearEnabled;
+        if (someDepth || someStencil)
+        {
+            ClearPendingDepthLayers(in depth, in request, _imageCache.GetImage(imageIdentifier), metadataLayer, someDepth, someStencil);
+        }
+
+        // Also with nothing pending under this name: another name of the words may still have a clear of a layer rendered here.
+        if (resolution.HasHtile)
+        {
+            _imageCache.ConsumeHtileClears(resolution.HtileAddress, metadataLayer, renderedLayers, stencil: loadsStencilClear);
+        }
+
         if (metadataClear)
         {
-            _ = _imageCache.SetMetadataSlice(resolution.HtileAddress, metadataLayer, false);
             if (_loggedMetadataClearLoads.Add(resolution.HtileAddress) || SharpEmu.Libs.Gpu.Rendering.RenderExecutor.TraceHtile)
             {
                 Console.Error.WriteLine(
@@ -268,7 +322,7 @@ internal sealed partial class MetalRenderHost
             request.View, image.Shape, image.Description.IsVolume, color: false,
             image.Description.BytesPerBlock, image.Texture);
         return new DepthAttachmentAcquisition(
-            new GpuImageHandle((ulong)texture), image.Shape.SampleCount, metadataClear);
+            new GpuImageHandle((ulong)texture), image.Shape.SampleCount, metadataClear, stencilMetadataClear);
     }
 
     // What the last draw that acquired attachments recorded about them: each draw's preparation
@@ -554,11 +608,11 @@ internal sealed partial class MetalRenderHost
 
     public bool CoversMetadata(ulong address, ulong size) => _imageCache.CoversMetadata(address, size);
 
-    public bool ClearMetadata(ulong address, uint? word = null) => _imageCache.ClearMetadata(address, word);
+    public bool ClearMetadata(ulong address, uint? word = null, ulong size = 0) => _imageCache.ClearMetadata(address, word, size);
 
     public bool ClearRewrittenHtile(ulong address, ulong size) => _imageCache.ClearRewrittenHtile(address, size);
 
-    public bool NoteHtileWritten(ulong address) => _imageCache.NoteHtileWritten(address);
+    public bool NoteHtileWritten(ulong address, ulong size = 0) => _imageCache.NoteHtileWritten(address, size);
 
     public void NoteHtileCleared(ulong address) => _imageCache.NoteHtileCleared(address);
 
@@ -584,6 +638,7 @@ internal sealed partial class MetalRenderHost
         _imageCache.RecordDccFill(address, size, fillValue);
         FillGuestMemory(address, size, fillValue);
         _imageCache.NoteDccFillWritten(address, size, fillValue);
+        NoteHtileFill(address, size, fillValue);
         return LogHostClear(true, address, size);
     }
 

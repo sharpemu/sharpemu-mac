@@ -1273,7 +1273,7 @@ internal sealed partial class MetalRenderHost
 
         return MetalPassLoads.OverwriteMask(
             pixelModule is not null && pixelModule.Shader.CannotDiscard,
-            description.PixelInfo is { SampleMaskExportEnable: true } || parameters.AlphaToCoverageEnable,
+            description.PixelInfo?.WritesSampleMask() == true || parameters.AlphaToCoverageEnable,
             pixelModule?.Shader.ColorOutputMask ?? 0,
             parameters.Samples,
             blends,

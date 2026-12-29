@@ -131,6 +131,8 @@ public struct RasterModeRegisters
     public bool VertexWindowOffsetEnable;
     public bool ProvokingVertexLast;
     public bool PerspectiveCorrectionDisable;
+    // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL: a triangle covers every pixel it touches (upstream 71626a72d).
+    public bool OverRasterize;
 
     public static RasterModeRegisters Decode(uint value) => new()
     {
@@ -380,6 +382,18 @@ public struct ClipRectangleValues<T>
     private T _first;
 }
 
+// What a pixel program drops for the draw's quad mask (ContextRegisters.QuadMask): nothing, whole pixels, or single samples of
+// them too.
+[Flags]
+public enum QuadDrop : byte
+{
+    None = 0,
+    Pixels = 1,
+    Samples = 2,
+    // The draw's depth and stencil tests write nothing, so they may stay ahead of the program and see the dropped pixels.
+    OnlyTests = 4,
+}
+
 // The context bank as the register writers decode it; the draw path reads it without lookups.
 public sealed class ContextRegisters
 {
@@ -405,6 +419,8 @@ public sealed class ContextRegisters
     public uint AlphaToMask;
     // PA_SC_MODE_CNTL_1, raw (diagnostic: PS_ITER_SAMPLE, bit 16, turns on per-sample shading for DB_EQAA.PS_ITER_SAMPLES).
     public uint ScanModeControl1;
+    // PA_SC_AA_MASK_X0Y0_X1Y0 and _X0Y1_X1Y1: sixteen sample bits for each pixel of a 2x2 quad, the pixels of the even row first.
+    public ulong QuadMask = ulong.MaxValue;
     public ScreenViewportRegisters ScreenViewport = new();
     public ClipControlRegisters Clip;
     public ColorControlRegisters ColorControl = new();
@@ -440,6 +456,33 @@ public sealed class ContextRegisters
     // The channels the CB writes to the slot: CB_TARGET_MASK and CB_SHADER_MASK nibbles combined.
     public uint ColorWriteMaskForSlot(uint slot) =>
         RenderTargetMaskForSlot(slot) & (ShaderInterface.ColorShaderMask >> (int)(slot * 4)) & 0xFu;
+
+    // The samples QuadMask leaves each pixel of a quad, a byte per pixel: 0xFF for all of the rasterizer's samples.
+    // hostSamples is the count the host rasterizes, that of the draw's attachments. PA_SC_AA_CONFIG may declare more (EQAA); a
+    // declared sample beyond the host's then counts for the host sample it shares, so a pixel is left out only without any.
+    public uint QuadCoverageOf(uint hostSamples)
+    {
+        if (QuadMask == ulong.MaxValue) return uint.MaxValue;
+        var declared = 1 << Math.Min((int)AntialiasingConfig.SampleCountLog2, 3);
+        var count = Math.Min(declared, (int)hostSamples);
+        var samples = (1u << count) - 1;
+        var coverage = 0u;
+        for (var pixel = 0; pixel < 4; pixel++)
+        {
+            var kept = (uint)(QuadMask >> (pixel * 16)) & ((1u << declared) - 1);
+            for (var width = declared; width > count; width >>= 1) kept = (kept | (kept >> (width >> 1))) & ((1u << (width >> 1)) - 1);
+            coverage |= (kept == samples ? 0xFFu : kept) << (pixel * 8);
+        }
+
+        return coverage;
+    }
+
+    public QuadDrop QuadDropOf(uint hostSamples) => QuadCoverageOf(hostSamples) switch
+    {
+        uint.MaxValue => QuadDrop.None,
+        var coverage => ((coverage & 0x0101_0101) * 0xFF == coverage ? QuadDrop.Pixels : QuadDrop.Samples) |
+            (DepthTarget.OnlyTests ? QuadDrop.OnlyTests : QuadDrop.None),
+    };
 
     public ContextRegisters Copy()
     {

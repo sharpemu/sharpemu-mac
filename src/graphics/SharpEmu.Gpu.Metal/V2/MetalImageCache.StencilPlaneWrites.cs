@@ -134,7 +134,7 @@ internal sealed partial class MetalImageCache
     /// GuestImageCache.PublishImagesUnderRawWrite), the stencil a pass wrote into a plane, whose texture then goes
     /// stale, and the pixels of an image that will give up its whole texture to the write (it cannot keep the rest of it
     /// and go stale over the written bytes alone, InvalidateImagesUnderGpuWriteLocked). Off a stale HTile, a plane and
-    /// every image's pages this is three lock-free tests.
+    /// every image's pages and HTile this is four lock-free tests.
     /// </summary>
     public void PublishUnderGpuWrite(ulong address, ulong size) => PublishUnderGpuWrite(address, size, imagePixels: true);
 
@@ -151,12 +151,18 @@ internal sealed partial class MetalImageCache
 
         var planes = MayHaveStencilPlane(address, size);
         var images = imagePixels && _pageOwners.MayHaveOwners(address, size);
-        if (!planes && !images)
+        var htile = MayHaveHtile(address, size);
+        if (!planes && !images && !htile)
         {
             return;
         }
 
         using var held = _lock.Hold();
+        if (htile)
+        {
+            EndHtileFillsLocked(address, size);
+        }
+
         if (planes)
         {
             PublishStencilPlanesLocked(address, size, written: true, MetalWritebackCause.GuestCopy, replaced: true);
