@@ -22,6 +22,14 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// Demon's Souls), so a game whose GPU work sits in one or two long buffers per frame can pass as having room. Buffers
 /// that ran at the same time count twice.
 /// </para>
+/// <para>
+/// Little rendering in a second is not yet a loading screen: a game in play that something holds up renders little as
+/// well, compiles among it, and more compile threads then held it up further. An open-world title standing still went
+/// from 9 to 2 frames a second that way, with nine background compiles running. What tells them apart is a frame's own
+/// work, worker and GPU together: 3 to 47 ms on that title's loading screens, 51 to 315 ms in its frames in play that came
+/// as rarely. So only light frames make a game idle, and a game whose frames were not is idle after a longer pause only.
+/// A light game that is held up still passes for a loading screen.
+/// </para>
 /// The worker notes its frames; any thread asks. Without frames (a loading screen that presents nothing) there is room.
 /// </summary>
 internal sealed class PrecompileHeadroom(long frequency)
@@ -35,6 +43,12 @@ internal sealed class PrecompileHeadroom(long frequency)
     /// </summary>
     internal const double IdleBelow = 0.25;
 
+    /// <summary>The work of a frame, in seconds, from which it is one of a game in play however rarely it comes.</summary>
+    internal const double PlayFrameSeconds = 0.05;
+
+    /// <summary>After frames of a game in play, no frame for this long is a loading screen and not a freeze.</summary>
+    internal const double PlayStaleSeconds = 10;
+
     /// <summary>One measurement covers at least this long, so a single slow frame decides nothing.</summary>
     internal const double WindowSeconds = 1;
 
@@ -47,6 +61,8 @@ internal sealed class PrecompileHeadroom(long frequency)
     private long _last;
     private bool _short;
     private bool _idle;
+    private bool _inPlay;
+    private int _frames;
 
     public static PrecompileHeadroom Shared { get; } = new(Stopwatch.Frequency);
 
@@ -68,6 +84,7 @@ internal sealed class PrecompileHeadroom(long frequency)
             return;
         }
 
+        _frames++;
         if (elapsed < WindowSeconds * frequency)
         {
             return;
@@ -77,7 +94,9 @@ internal sealed class PrecompileHeadroom(long frequency)
         var gpu = (gpuMs - _startGpuMs) / 1000 * frequency / elapsed;
         Load = worker + gpu;
         Volatile.Write(ref _short, Load >= (_short ? RoomBelow : ShortFrom));
-        Volatile.Write(ref _idle, Load < IdleBelow);
+        var inPlay = Load * elapsed / frequency / _frames >= PlayFrameSeconds;
+        Volatile.Write(ref _inPlay, inPlay);
+        Volatile.Write(ref _idle, Load < IdleBelow && !inPlay);
         Restart(now, freeTicks, gpuMs);
     }
 
@@ -85,14 +104,16 @@ internal sealed class PrecompileHeadroom(long frequency)
     public bool IsShort(long now) => Volatile.Read(ref _short) && now - Volatile.Read(ref _last) <= StaleSeconds * frequency;
 
     /// <summary>
-    /// Whether the game renders next to nothing now: no frame for <see cref="StaleSeconds"/>, or frames of a loading screen.
-    /// A game that stands still because it waits for a compile looks the same; that is what MetalCompileScheduler gives way to.
+    /// Whether the game renders next to nothing now: no frame for <see cref="StaleSeconds"/> (after frames of a game in play
+    /// <see cref="PlayStaleSeconds"/>), or frames of a loading screen.
     /// </summary>
-    public bool IsIdle(long now) => now - Volatile.Read(ref _last) > StaleSeconds * frequency || Volatile.Read(ref _idle);
+    public bool IsIdle(long now) =>
+        now - Volatile.Read(ref _last) > (Volatile.Read(ref _inPlay) ? PlayStaleSeconds : StaleSeconds) * frequency || Volatile.Read(ref _idle);
 
     private void Restart(long now, long freeTicks, double gpuMs)
     {
         _start = now;
+        _frames = 0;
         _startFree = freeTicks;
         _startGpuMs = gpuMs;
     }

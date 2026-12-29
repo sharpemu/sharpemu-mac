@@ -45,7 +45,8 @@ public sealed class PrecompileHeadroomTests
     [Theory]
     [InlineData(16.7, 1, 2, true)]
     [InlineData(16.7, 2, 3, false)]
-    [InlineData(84, 57, 50, false)]
+    // One to three frames a second with next to nothing in them, an open-world title's loading screen.
+    [InlineData(400, 5, 20, true)]
     public void AGameThatRendersNextToNothingIsIdle(double frameMs, double workerMs, double gpuMs, bool idle)
     {
         Play(3, frameMs, workerMs, gpuMs);
@@ -55,6 +56,27 @@ public sealed class PrecompileHeadroomTests
         _now += 3 * Second;
         Play(0.05, frameMs, workerMs, gpuMs);
         Assert.False(_headroom.IsIdle(_now));
+    }
+
+    // A game in play that something holds up, compiles perhaps, is not idle, and neither is one that freezes for some
+    // seconds. A loading screen that presents nothing at all is, a little later.
+    [Theory]
+    [InlineData(84, 57, 50)]
+    [InlineData(660, 45, 90)]
+    [InlineData(1900, 60, 120)]
+    public void AGameInPlayThatIsHeldUpIsNotIdle(double frameMs, double workerMs, double gpuMs)
+    {
+        Play(6, frameMs, workerMs, gpuMs);
+        Assert.False(_headroom.IsIdle(_now));
+        Assert.False(_headroom.IsIdle(_now + 7 * Second));
+        Assert.True(_headroom.IsIdle(_now + 11 * Second));
+        // The first frames after a freeze: nothing is known of them yet.
+        _now += 7 * Second;
+        Play(0.05, frameMs, workerMs, gpuMs);
+        Assert.False(_headroom.IsIdle(_now + 3 * Second));
+        // Frames of a loading screen after it.
+        Play(4, 100, 2, 3);
+        Assert.True(_headroom.IsIdle(_now));
     }
 
     [Fact]
