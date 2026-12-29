@@ -235,8 +235,9 @@ MetalFX has to know whether a larger depth is nearer. The projection in the requ
 form of a request carries none (its matrix and planes are zero); then the direction is the one most of the game's draws
 tested depth with, on a depth buffer of the size of the request's (`DepthTestsRunReversed`).
 
-In PS5 mode with `SHARPEMU_PSSR_QUALITY` the request still names the game's full output, while `SuperResolutionPlan` (from
-the display's size) says how far to scale. When the plan covers the request (`SuperResolutionPlan.Covers`), MetalFX stops
+In PS5 mode with `SHARPEMU_PSSR_QUALITY` the request still names the game's full output, unless a display patch made
+that the planned one, while `SuperResolutionPlan` (from the screen's size, at most the display the game is told it has)
+says how far to scale. When the plan covers the request (`SuperResolutionPlan.Covers`), MetalFX stops
 at the planned output (`MetalSuperResolutionFrame.ScaledWidth/ScaledHeight`) and the second compute pass expands that to
 the game's output (kernel `sr_expand`, which keeps each source pixel sharp and blends only the output pixels that
 straddle two of them). A dispatch that steps down to a basic path is blitted to the whole output directly.

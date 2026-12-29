@@ -148,7 +148,9 @@ public sealed class DemonsSoulsV01005PatchesTests
     {
         using var image = TestImage.For(Build.Sites.Select(site => site.Offset).Max());
         image.WriteOriginal(Build);
-        GamePatchWrite[] upscaling = [new(0x2413224, Le64(1280, 720)), new(0x25A2690, Le32(1280)), new(0x25A26A4, Le32(720))];
+        GamePatchWrite[] upscaling = [new(0x2413224, Le64(1280, 720)), new(0x25A2690, Le32(1280)), new(0x25A26A4, Le32(720)),
+            // One 8-byte size as an entry writes it: two values.
+            new(0x258D2C8, Le32(1280)), new(0x258D2CC, Le32(720))];
         foreach (var write in upscaling)
         {
             image.Write(write.Offset, write.Bytes);
@@ -160,7 +162,7 @@ public sealed class DemonsSoulsV01005PatchesTests
             Environment.SetEnvironmentVariable(TitleDisplayPatches.SceneEnvironmentVariable, "540p");
             Assert.True(TitleDisplayPatches.Apply(image.Memory, image.Headers, image.Base, TitleId, 1920, 1080, upscaling));
         });
-        ulong[] kept = [0x2413224, 0x2413228, 0x25A2690, 0x25A26A4];
+        ulong[] kept = [0x2413224, 0x2413228, 0x25A2690, 0x25A26A4, 0x258D2C8];
         foreach (var site in Build.Sites)
         {
             Assert.Equal(kept.Contains(site.Offset) ? Encode(site, 1280, 720) : Encode(site, 1920, 1080), image.Read(site.Offset, Width(site.Slot)));

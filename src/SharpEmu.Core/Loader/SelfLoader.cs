@@ -711,7 +711,10 @@ public sealed class SelfLoader : ISelfLoader
         string? titleId,
         GamePatch? upscaling)
     {
-        var (width, height) = upscaling?.UpscaledSize ?? SharpEmu.Libs.VideoOut.HostVideoHost.CurrentOptions.GuestDisplaySize;
+        // A display mode of the title is chosen by the display; only the rewritten sizes follow the upscaler.
+        var (width, height) = TitleDisplayPatches.SelectedStrategy == TitleDisplayPatches.Strategy.AllSites && upscaling?.UpscaledSize is { } upscaled
+            ? upscaled
+            : SharpEmu.Libs.VideoOut.HostVideoHost.CurrentOptions.GuestDisplaySize;
         try
         {
             return TitleDisplayPatches.Apply(virtualMemory, programHeaders, imageBase, titleId, width, height, upscaling?.Writes);

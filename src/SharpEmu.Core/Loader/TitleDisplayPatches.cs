@@ -446,9 +446,10 @@ internal static class TitleDisplayPatches
         /// the upscaler's input. A size of the output it wrote stays a site, and refuses the build.</summary>
         internal Build WithoutSceneSizesIn(IReadOnlyList<GamePatchWrite> writes)
         {
-            bool Written(Site site) => site.Role == Role.Internal && writes.Any(write =>
-                write.Pattern is null && write.Offset <= site.Offset &&
-                site.Offset + (site.Slot == Slot.WidthHeight ? 8UL : 4UL) <= write.Offset + (ulong)write.Bytes.Length);
+            bool ByteWritten(ulong offset) => writes.Any(write =>
+                write.Pattern is null && write.Offset <= offset && offset < write.Offset + (ulong)write.Bytes.Length);
+            bool Written(Site site) => site.Role == Role.Internal &&
+                Enumerable.Range(0, site.Slot == Slot.WidthHeight ? 8 : 4).All(index => ByteWritten(site.Offset + (ulong)index));
             return this with { Sites = [.. Sites.Where(site => !Written(site))] };
         }
     }
@@ -532,13 +533,8 @@ internal static class TitleDisplayPatches
             return false;
         }
 
-        // The entry's scene size is the one its jitter and the upscaler were planned for.
-        var sceneLimit = upscaling is null ? SelectedSceneLimit : null;
-        if (upscaling is not null && SelectedSceneLimit is not null)
-        {
-            Console.Error.WriteLine($"[LOADER][WARN] {SceneEnvironmentVariable} has no effect: the upscaling entry sets the scene size.");
-        }
-        else if (sceneLimit is null && Environment.GetEnvironmentVariable(SceneEnvironmentVariable) is { Length: > 0 } sceneText)
+        var sceneLimit = SelectedSceneLimit;
+        if (sceneLimit is null && Environment.GetEnvironmentVariable(SceneEnvironmentVariable) is { Length: > 0 } sceneText)
         {
             Console.Error.WriteLine(
                 $"[LOADER][WARN] {SceneEnvironmentVariable}={sceneText} ignored: expected 900p, 720p or WIDTHxHEIGHT " +
@@ -552,6 +548,13 @@ internal static class TitleDisplayPatches
 
         if (upscaling is not null)
         {
+            if (sceneLimit is not null)
+            {
+                // The entry's scene size is the one its jitter and the upscaler were planned for.
+                sceneLimit = null;
+                Console.Error.WriteLine($"[LOADER][WARN] {SceneEnvironmentVariable} has no effect: the upscaling entry sets the scene size.");
+            }
+
             builds = [.. builds.Select(candidate => candidate.WithoutSceneSizesIn(upscaling))];
         }
 
