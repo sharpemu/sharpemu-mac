@@ -260,6 +260,33 @@ public sealed class ResolveDeltaJobTests : IDisposable
         Idle();
     }
 
+    // unmarked_by: each draw that is no delta is counted once, by the first argument or register that keeps it from being one.
+    [Fact]
+    public void ADrawThatIsNoDeltaIsCountedByItsFirstReason()
+    {
+        Draw();
+        MoveUserData();
+        Draw(submit: 8);
+        MoveUserData();
+        Draw(submit: 8, indexed: false);
+        MoveUserData();
+        Draw(submit: 8, indexed: false, startInstance: 3);
+        MoveUserData();
+        Draw(submit: 8, indexed: false, startInstance: 3, counts: 0x1000);
+        _banks.MarkWritten(1u << (int)RegisterStamp.ContextDynamic);
+        Draw(submit: 8, indexed: false, startInstance: 3, counts: 0x1000);
+        MoveUserData();
+        var marked = Draw(submit: 8, indexed: false, startInstance: 3, counts: 0x1000);
+        Assert.NotEqual(-1, marked.DeltaOf);
+        MoveUserData();
+        Draw(queue: new object(), submit: 8, indexed: false, startInstance: 3, counts: 0x1000);
+        Draw(sourced: false);
+        Idle();
+
+        AssertReport(ResolveDelta.TakeReport(), ("marked", 1), ("first", 1), ("submit", 1), ("indexed", 1), ("start_instance", 1),
+            ("counts_address", 1), ("banks", 1), ("queue", 1), ("no_source", 1));
+    }
+
     [Fact]
     public void ARefusalIsCountedByName()
     {

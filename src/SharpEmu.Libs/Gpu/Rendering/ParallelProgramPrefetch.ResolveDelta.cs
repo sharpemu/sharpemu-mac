@@ -29,20 +29,35 @@ public sealed partial class ParallelProgramPrefetch
 
     private SubmittedDraw _lastDraw = new() { Index = -1 };
 
-    // The index of the job this one is a delta of, or -1.
+    // The index of the job this one is a delta of, or -1 with the reason counted (resolve_delta=(..,unmarked_by=(..))).
     private long DeltaOf(Job job, in DrawJobSource source)
     {
-        if (_lastDraw.Index < 0 || source.Queue is null || ResolveDelta.Mode == ResolveDelta.DeltaMode.Off ||
-            !ReferenceEquals(source.Queue, _lastDraw.Source.Queue) || source.SubmitId != _lastDraw.Source.SubmitId ||
-            job.Indexed != _lastDraw.Indexed || job.StartInstanceUserData != _lastDraw.StartInstanceUserData ||
-            job.CountsAddress != _lastDraw.CountsAddress || !DrawDelta.OnlyUserDataMoved(_lastDraw.Registers.MovedIn(job.Banks)))
+        if (ResolveDelta.Mode == ResolveDelta.DeltaMode.Off)
         {
+            return -1;
+        }
+
+        var unmarked = WhyNoDeltaOf(job, in source);
+        if (unmarked != ResolveDeltaUnmarked.Count)
+        {
+            ResolveDelta.NoteUnmarked(unmarked);
             return -1;
         }
 
         ResolveDelta.NoteMarked();
         return _lastDraw.Index;
     }
+
+    private ResolveDeltaUnmarked WhyNoDeltaOf(Job job, in DrawJobSource source) =>
+        _lastDraw.Index < 0 ? ResolveDeltaUnmarked.First
+        : source.Queue is null ? ResolveDeltaUnmarked.NoSource
+        : !ReferenceEquals(source.Queue, _lastDraw.Source.Queue) ? ResolveDeltaUnmarked.Queue
+        : source.SubmitId != _lastDraw.Source.SubmitId ? ResolveDeltaUnmarked.Submit
+        : job.Indexed != _lastDraw.Indexed ? ResolveDeltaUnmarked.Indexed
+        : job.StartInstanceUserData != _lastDraw.StartInstanceUserData ? ResolveDeltaUnmarked.StartInstance
+        : job.CountsAddress != _lastDraw.CountsAddress ? ResolveDeltaUnmarked.CountsAddress
+        : !DrawDelta.OnlyUserDataMoved(_lastDraw.Registers.MovedIn(job.Banks)) ? ResolveDeltaUnmarked.Banks
+        : ResolveDeltaUnmarked.Count;
 
     private void RememberDraw(Job job, in DrawJobSource source)
     {

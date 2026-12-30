@@ -118,6 +118,32 @@ public static class DrawRepeat
         "kind", "stores", "run", "traced", "emission", "zero_count", "index", "mesh", "topology", "device_addresses", "metadata_clear", "host",
     ];
 
+    // What a draw refused as `stores` stores to, by what its record says: a fragment stage that writes (FragmentStage), another
+    // stage's written buffer (VertexStage), a store with no written stage, as a vertex stage's storage image or device-address
+    // store (GuestStore), or none at all: a program that only reads through device addresses (MemoryUse).
+    public enum ArmStores
+    {
+        FragmentStage,
+        VertexStage,
+        GuestStore,
+        MemoryUse,
+        Count,
+    }
+
+    // What a draw refused as `emission` is emitted as, the first that holds: its counts read by the GPU, not indexed, a fan
+    // drawn as an indexed triangle list, patches.
+    public enum ArmEmission
+    {
+        Indirect,
+        Automatic,
+        Fan,
+        Patches,
+        Count,
+    }
+
+    private static readonly string[] ArmStoresNames = ["fragment_stage", "vertex_stage", "guest_store", "memory_use"];
+    private static readonly string[] ArmEmissionNames = ["indirect", "automatic", "fan", "patches"];
+
     public const int FirstCandidateRefusal = (int)Refusal.Automatic;
 
     private static readonly ThreadCounter _draws = new();
@@ -131,6 +157,8 @@ public static class DrawRepeat
     private static readonly ThreadCounter _resolvedAgain = new();
     private static readonly ThreadCounter[] _refusals = Array.ConvertAll(RefusalNames, _ => new ThreadCounter());
     private static readonly ThreadCounter[] _armRefusals = Array.ConvertAll(ArmRefusalNames, _ => new ThreadCounter());
+    private static readonly ThreadCounter[] _armStores = Array.ConvertAll(ArmStoresNames, _ => new ThreadCounter());
+    private static readonly ThreadCounter[] _armEmissions = Array.ConvertAll(ArmEmissionNames, _ => new ThreadCounter());
 
     internal static void NoteDraw() => _draws.Increment();
 
@@ -219,6 +247,10 @@ public static class DrawRepeat
 
     internal static void RefuseArm(ArmRefusal refusal) => _armRefusals[(int)refusal].Increment();
 
+    internal static void NoteArmStores(ArmStores stores) => _armStores[(int)stores].Increment();
+
+    internal static void NoteArmEmission(ArmEmission emission) => _armEmissions[(int)emission].Increment();
+
     internal static bool Refuse(Refusal refusal)
     {
         _refusals[(int)refusal].Increment();
@@ -229,7 +261,8 @@ public static class DrawRepeat
     /// The counters since the last call: draws seen at the worker, candidates (same register snapshot, same kind, the
     /// item right after the previous draw), draws repeated (or, under census and verify, that would have been) and
     /// those among them that draw nothing, draws deferred without a resolution and what became of the ones that did not
-    /// repeat, the refusals by reason, and why recorded draws armed no template; then those of the deltas (DrawDelta).
+    /// repeat, the refusals by reason, why recorded draws armed no template, what the ones refused as `stores` store to and
+    /// what the ones refused as `emission` are emitted as; then those of the deltas (DrawDelta).
     /// </summary>
     public static string TakeReport()
     {
@@ -240,6 +273,10 @@ public static class DrawRepeat
         builder.Append(") unarmed=(");
         // Prefixed, so that a name both lists have (zero_count) is one counter each.
         AppendCounts(builder, ArmRefusalNames, _armRefusals, "arm_");
+        builder.Append(") arm_stores_by=(");
+        AppendCounts(builder, ArmStoresNames, _armStores, "");
+        builder.Append(") arm_emission_by=(");
+        AppendCounts(builder, ArmEmissionNames, _armEmissions, "");
         builder.Append(')');
         DrawDelta.AppendReport(builder);
         return builder.ToString();

@@ -12,13 +12,19 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 /// measured against the dispatch replay. It counts the dispatch's kind, what keeps its program from sealing a replay basis,
 /// how it relates to the dispatches before it (the program of the dispatch before it, with or without other items in
 /// between; one of the eight programs dispatched last; none of them) and which of its inputs moved against that earlier
-/// dispatch. It sizes a wider replay before one is built and changes nothing that is bound or encoded.
+/// dispatch. For the dispatches behind one of their program with no item in between it also counts, by kind and program
+/// class, those whose inputs all stand or differ in the table alone (`adjacent_stands`: what a replay as it compares today
+/// would take, were the kind and the class allowed) and those whose buffers moved besides (`adjacent_rebind`: what a replay
+/// that binds the buffers again would add). It sizes a wider replay before one is built and changes nothing that is bound
+/// or encoded.
 /// The inputs are compared by 32-bit hashes of their snapshot words, so one difference in four billion goes unseen.
 /// </summary>
 internal sealed partial class RenderRecorder
 {
     private const int CensusRecent = 8;
     private const int CensusMasks = 1 << 6;
+    private const int MovedBuffers = 4;
+    private const int MovedTable = 8;
 
     private static readonly string[] CensusKindNames = ["direct", "indirect", "gpu_counts", "threads_on_gpu"];
 
@@ -49,6 +55,8 @@ internal sealed partial class RenderRecorder
     private static readonly long[] _censusMoved = new long[(CensusBasisNames.Length - 1) * CensusMasks];
     private static readonly long[] _censusGaps = new long[CensusGapNames.Length];
     private static readonly long[] _censusSeals = new long[CensusSealNames.Length];
+    private static readonly long[] _censusStands = new long[CensusKindNames.Length * CensusClassNames.Length];
+    private static readonly long[] _censusRebind = new long[CensusKindNames.Length * CensusClassNames.Length];
 
     private struct CensusEntry
     {
@@ -86,7 +94,8 @@ internal sealed partial class RenderRecorder
             Interlocked.Increment(ref _censusWrites);
         }
 
-        Interlocked.Increment(ref _censusKinds[record.GpuThreadCounts ? 2 : record.ThreadsOnGpu ? 3 : record.IndirectArgumentsAddress != 0 ? 1 : 0]);
+        var kind = record.GpuThreadCounts ? 2 : record.ThreadsOnGpu ? 3 : record.IndirectArgumentsAddress != 0 ? 1 : 0;
+        Interlocked.Increment(ref _censusKinds[kind]);
 
         var classes = _censusClassOf ??= new Dictionary<ShaderProgramInfo, int>(ReferenceEqualityComparer.Instance);
         if (!classes.TryGetValue(program, out var programClass))
@@ -148,6 +157,10 @@ internal sealed partial class RenderRecorder
             if (basis == 1)
             {
                 Interlocked.Increment(ref _censusGaps[between <= 1 ? 0 : between <= 4 ? 1 : between <= 16 ? 2 : 3]);
+            }
+            else if (basis == 0 && (moved & ~(MovedBuffers | MovedTable)) == 0)
+            {
+                Interlocked.Increment(ref ((moved & MovedBuffers) == 0 ? _censusStands : _censusRebind)[kind * CensusClassNames.Length + programClass]);
             }
         }
 
@@ -229,8 +242,13 @@ internal sealed partial class RenderRecorder
 
         AppendCensus(text, "items_between", _censusGaps, 0, CensusGapNames.Length, static index => CensusGapNames[index]);
         AppendCensus(text, "full_path_seal", _censusSeals, 0, CensusSealNames.Length, static index => CensusSealNames[index]);
+        AppendCensus(text, "adjacent_stands", _censusStands, 0, _censusStands.Length, KindAndClassName);
+        AppendCensus(text, "adjacent_rebind", _censusRebind, 0, _censusRebind.Length, KindAndClassName);
         return text.Append(')').ToString();
     }
+
+    private static string KindAndClassName(int index) =>
+        CensusKindNames[index / CensusClassNames.Length] + "/" + CensusClassNames[index % CensusClassNames.Length];
 
     internal static string MovedName(int mask)
     {

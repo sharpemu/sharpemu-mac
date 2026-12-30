@@ -47,6 +47,27 @@ public enum ResolveDeltaRefusal
     Count,
 }
 
+/// <summary>Why a draw job was not marked as a delta of the draw job submitted before it, the first that holds. Count: it was.</summary>
+public enum ResolveDeltaUnmarked
+{
+    /// <summary>No draw job was submitted before it, or the one before it came without a source.</summary>
+    First,
+    /// <summary>The job comes without a source: not from the command thread's stream.</summary>
+    NoSource,
+    /// <summary>Another queue, or another submission of the same queue.</summary>
+    Queue,
+    Submit,
+    /// <summary>One is indexed and the other is not.</summary>
+    Indexed,
+    /// <summary>Another user data word holds the first instance.</summary>
+    StartInstance,
+    /// <summary>The record a non-indexed indirect draw reads its counts from is another one.</summary>
+    CountsAddress,
+    /// <summary>A register bank other than the user data moved.</summary>
+    Banks,
+    Count,
+}
+
 /// <summary>
 /// The graphics job a resolver shard resolved last, kept for the one after it (SHARPEMU_RESOLVE_DELTA). Used by the thread that
 /// resolves the shard's job, one at a time (ParallelProgramPrefetch.ResolverShard.Running). It holds the programs itself:
@@ -129,7 +150,12 @@ public static class ResolveDelta
     private static readonly ThreadCounter _replanned = new();
     private static readonly ThreadCounter[] _refused = Array.ConvertAll(RefusalNames, _ => new ThreadCounter());
 
+    private static readonly string[] UnmarkedNames = ["first", "no_source", "queue", "submit", "indexed", "start_instance", "counts_address", "banks"];
+    private static readonly ThreadCounter[] _unmarked = Array.ConvertAll(UnmarkedNames, _ => new ThreadCounter());
+
     internal static void NoteMarked() => _marked.Increment();
+
+    internal static void NoteUnmarked(ResolveDeltaUnmarked reason) => _unmarked[(int)reason].Increment();
 
     // unchanged: the words reached nothing the base did not hold already, so it was handed the base's programs themselves.
     internal static void NoteTaken(bool unchanged)
@@ -159,6 +185,12 @@ public static class ResolveDelta
         for (var index = 0; index < _refused.Length; index++)
         {
             text.Append(index == 0 ? "" : ",").Append(RefusalNames[index]).Append('=').Append(_refused[index].Take());
+        }
+
+        text.Append("),unmarked_by=(");
+        for (var index = 0; index < _unmarked.Length; index++)
+        {
+            text.Append(index == 0 ? "" : ",").Append(UnmarkedNames[index]).Append('=').Append(_unmarked[index].Take());
         }
 
         return text.Append("))").ToString();

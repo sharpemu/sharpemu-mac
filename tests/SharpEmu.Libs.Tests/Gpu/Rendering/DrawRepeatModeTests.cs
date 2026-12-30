@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
 
@@ -67,6 +68,31 @@ public sealed class DrawRepeatModeTests
         Assert.Equal(DrawRepeat.ArmRefusal.Stores, RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesGuestMemory = true }));
         Assert.Equal(DrawRepeat.ArmRefusal.Stores, RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesMemory = true }));
         Assert.NotEqual(DrawRepeat.ArmRefusal.Stores, RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw }));
+    }
+
+    // arm_stores_by: the fragment stage before any other written stage, a store no stage names before a mere use.
+    [Fact]
+    public void ADrawRefusedForItsStoresIsCountedByWhatItStoresTo()
+    {
+        static ResolvedDraw Draw(GpuPipelineStage stages = GpuPipelineStage.None, bool guest = false) =>
+            new() { Kind = ResolvedDrawKind.Draw, WritesMemory = true, WritesGuestMemory = guest || stages != GpuPipelineStage.None, WriteStages = stages };
+
+        Assert.Equal(DrawRepeat.ArmStores.FragmentStage,
+            RenderRecorder.ArmStoresOf(Draw(GpuPipelineStage.FragmentShaderBit | GpuPipelineStage.VertexShaderBit)));
+        Assert.Equal(DrawRepeat.ArmStores.VertexStage, RenderRecorder.ArmStoresOf(Draw(GpuPipelineStage.VertexShaderBit)));
+        Assert.Equal(DrawRepeat.ArmStores.GuestStore, RenderRecorder.ArmStoresOf(Draw(guest: true)));
+        Assert.Equal(DrawRepeat.ArmStores.MemoryUse, RenderRecorder.ArmStoresOf(Draw()));
+    }
+
+    // arm_emission_by: counts the GPU reads before the draw not being indexed, then a fan, then patches.
+    [Fact]
+    public void ADrawRefusedForItsEmissionIsCountedByWhatItIsEmittedAs()
+    {
+        Assert.Equal(DrawRepeat.ArmEmission.Indirect,
+            RenderRecorder.ArmEmissionOf(new DrawEmission(Indexed: false, 0, 0, 0, IndirectArgumentsAddress: 0x1000)));
+        Assert.Equal(DrawRepeat.ArmEmission.Automatic, RenderRecorder.ArmEmissionOf(new DrawEmission(Indexed: false, 0, 0, 0)));
+        Assert.Equal(DrawRepeat.ArmEmission.Fan, RenderRecorder.ArmEmissionOf(new DrawEmission(Indexed: true, 0, 0, 0, TriangleListIndices: 6)));
+        Assert.Equal(DrawRepeat.ArmEmission.Patches, RenderRecorder.ArmEmissionOf(new DrawEmission(Indexed: true, 0, 0, 0, PatchControlPoints: 3)));
     }
 
     [Fact]

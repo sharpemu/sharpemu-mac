@@ -114,6 +114,25 @@ public sealed class DispatchCensusTests : IDisposable
     }
 
     [Fact]
+    public void AnAdjacentDispatchIsCountedByKindAndClassAsStandingOrAsARebind()
+    {
+        var table = TableProgram();
+        var addresses = TableProgram(usesDeviceAddresses: true);
+        var report = Census(
+            (Dispatch(table, [1], [[10]]), 1),
+            (Dispatch(table, [2], [[10]]), 2),
+            (Dispatch(table, [2], [[11]]), 3),
+            (Dispatch(addresses, [5], [[20]]), 4),
+            (Dispatch(addresses, [5], [[20]]), 5),
+            (Dispatch(addresses, [5], [[20]]), 9));
+
+        // The table alone moved, then the buffers; the device-address program repeats with nothing moved, and once apart.
+        Assert.True(Count(report, "adjacent_stands", "direct/table") >= 1, report);
+        Assert.True(Count(report, "adjacent_rebind", "direct/table") >= 1, report);
+        Assert.True(Count(report, "adjacent_stands", "direct/device_addresses") >= 1, report);
+    }
+
+    [Fact]
     public void ItemsBetweenTwoDispatchesOfAProgramMakeTheSecondApart()
     {
         var program = TableProgram();

@@ -66,6 +66,7 @@ internal sealed partial class RenderRecorder
         if (RefuseArm(record, in state, vertexInput, pixelInput, in draw, in emission) is { } refusal)
         {
             DrawRepeat.RefuseArm(refusal);
+            NoteArmRefusalDetail(refusal, record, in emission);
             return;
         }
 
@@ -90,6 +91,31 @@ internal sealed partial class RenderRecorder
         _repeatArmed = true;
         RepeatArms++;
     }
+
+    // What the two largest refusals of a title that stores from most of its draws are made of (arm_stores_by, arm_emission_by).
+    private static void NoteArmRefusalDetail(DrawRepeat.ArmRefusal refusal, ResolvedDraw record, in DrawEmission emission)
+    {
+        if (refusal == DrawRepeat.ArmRefusal.Stores)
+        {
+            DrawRepeat.NoteArmStores(ArmStoresOf(record));
+        }
+        else if (refusal == DrawRepeat.ArmRefusal.Emission)
+        {
+            DrawRepeat.NoteArmEmission(ArmEmissionOf(in emission));
+        }
+    }
+
+    internal static DrawRepeat.ArmStores ArmStoresOf(ResolvedDraw record) =>
+        (record.WriteStages & GpuPipelineStage.FragmentShaderBit) != 0 ? DrawRepeat.ArmStores.FragmentStage
+        : record.WriteStages != GpuPipelineStage.None ? DrawRepeat.ArmStores.VertexStage
+        : record.WritesGuestMemory ? DrawRepeat.ArmStores.GuestStore
+        : DrawRepeat.ArmStores.MemoryUse;
+
+    internal static DrawRepeat.ArmEmission ArmEmissionOf(in DrawEmission emission) =>
+        emission.IndirectArgumentsAddress != 0 ? DrawRepeat.ArmEmission.Indirect
+        : !emission.Indexed ? DrawRepeat.ArmEmission.Automatic
+        : emission.TriangleListIndices != 0 ? DrawRepeat.ArmEmission.Fan
+        : DrawRepeat.ArmEmission.Patches;
 
     internal static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput,
         PixelInputInfo pixelInput, in DrawCall draw, in DrawEmission emission)
