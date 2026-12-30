@@ -19,6 +19,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
   <ItemGroup>
     <AssemblyMetadata Remove="@(AssemblyMetadata)" />
+    <InternalsVisibleTo Include="SharpEmu.Tools.PerfAudit" />
     <InternalsVisibleTo Include="SharpEmu.Libs" />
     <InternalsVisibleTo Include="SharpEmu.ShaderCompiler.Tests" />
     <!-- The backends implement MaterializationProgram.ILevelReader. -->
