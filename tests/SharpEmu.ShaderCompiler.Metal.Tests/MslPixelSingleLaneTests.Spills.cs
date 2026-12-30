@@ -257,13 +257,15 @@ public sealed partial class MslPixelSingleLaneTests
         private readonly Random _random;
         // Every other program keeps to what needs no other lane.
         private readonly bool _needsWave;
+        private readonly bool _readsQuads;
         private readonly List<uint> _words = [];
         private readonly HashSet<uint> _parkedMasks = [];
         private readonly HashSet<uint> _parkedNumbers = [];
 
-        public RandomProgram(int seed)
+        public RandomProgram(int seed, bool readsQuads = false)
         {
             _random = new Random(seed);
+            _readsQuads = readsQuads;
             _needsWave = seed % 2 == 0;
             // The live mask, which every kill takes lanes from, and a mask to start with.
             _words.AddRange([MovB64(Live, Exec), Vopc(CmpEqU32, Zero, 6), MovB64(MaskOf(0), Vcc), 0xBE800380u | (NumberOf(0) << 16)]);
@@ -308,6 +310,13 @@ public sealed partial class MslPixelSingleLaneTests
 
             for (var statement = 0; statement < statements; statement++)
             {
+                // Mostly where no lane has a branch of its own open: a body with one is the wave's.
+                if (_readsQuads && _random.Next(depth == 0 ? 2 : 12) == 0)
+                {
+                    _words.AddRange(QuadRead(
+                        8 + (uint)_random.Next(3), 8 + (uint)_random.Next(4), (uint)_random.Next(256), QuadModes[_random.Next(3)].Flags));
+                }
+
                 Statement(depth);
             }
 

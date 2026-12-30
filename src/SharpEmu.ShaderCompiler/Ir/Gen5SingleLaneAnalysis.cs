@@ -36,9 +36,16 @@ public sealed record Gen5SingleLanePlan(
     /// <summary>The PCs of the V_WRITELANE that park a lane mask in a lane something else may read: that takes its ballot.</summary>
     public IReadOnlySet<uint> ParkedMasks { get; init; } = new HashSet<uint>();
 
-    /// <summary>By PC of a branch lanes take on their own, the PCs of what runs without the lanes it turned away: all of it
-    /// that asks for other lanes asks only for those that are on.</summary>
+    /// <summary>With CrossLanes, by PC of a branch lanes take on their own, the PCs of what may run without some of them until they
+    /// meet again, the rounds of a loop some have left included. In compute it is what runs without the lanes the branch turned away:
+    /// all of it that asks for other lanes asks only for those that are on. In a pixel program it is both ways of the branch, and
+    /// nothing on them asks for another lane.</summary>
     public IReadOnlyDictionary<uint, IReadOnlySet<uint>> Regions { get; init; } = new Dictionary<uint, IReadOnlySet<uint>>();
+
+    /// <summary>Whether every lane that has not left the program is at the instruction, whatever branches lanes take on their own.
+    /// None leaves it before an instruction this holds for, as such a branch meets at the end of the program.</summary>
+    public bool LanesAreTogether(uint pc) =>
+        LaneBranches.All(branch => Regions.TryGetValue(branch, out var region) && !region.Contains(pc));
 
     /// <summary>Whether what an instruction asks of the other lanes is only what those that are on have: V_READFIRSTLANE, a
     /// ballot of a lane mask. Lanes that are off may be elsewhere (<see cref="Regions"/>).</summary>
@@ -1465,8 +1472,8 @@ public static partial class Gen5SingleLaneAnalysis
 
             var clear = ClearAt(block, branch);
             var clean = layout.CrossLanes ? CleanAt(block, inputs[number]) : default;
+            _region = layout.CrossLanes ? [] : null;
             var lane = FollowOff(laneWay, meeting, clear, clean, branch, alone: true, out var laneWrites);
-            _region = layout.Compute ? [] : null;
             var wave = FollowOff(waveWay, meeting, clear, clean, branch, alone: false, out var waveWrites);
             if (_region is { } region)
             {
@@ -1742,13 +1749,13 @@ public static partial class Gen5SingleLaneAnalysis
         private void FollowOff(
             Gen5ShaderInstruction instruction, int[] bits, SlotSet clean, Gen5ShaderInstruction branch, bool alone, ref SlotSet writes)
         {
+            if (!alone || !layout.Compute)
+            {
+                _region?.Add(instruction.Pc);
+            }
+
             if (layout.Compute)
             {
-                if (!alone)
-                {
-                    _region?.Add(instruction.Pc);
-                }
-
                 CheckAsked(instruction, bits, branch, alone, ref writes);
             }
 

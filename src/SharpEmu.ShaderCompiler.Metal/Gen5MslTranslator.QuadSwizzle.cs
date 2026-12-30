@@ -41,11 +41,13 @@ public static partial class Gen5MslTranslator
 
     private sealed partial class CompilationContext
     {
-        /// <summary>Whether all four lanes of a fragment's quad are at every DPP read. Where fragments take branches of their
-        /// own one could have left the program before it.</summary>
-        private bool QuadIsWhole =>
+        /// <summary>Whether all four lanes of a fragment's quad are at the instruction being written. Where fragments take branches
+        /// of their own, those of the quad could be on either way, in another round of a loop or out of the program.</summary>
+        private bool _quadIsWhole;
+
+        private bool QuadIsWholeAt(uint pc) =>
             _options.RunningLaneSwizzles && _stage == Gen5MslStage.Pixel && !IsSingleLaneStage &&
-            (_laneBits is null || _laneBits.LaneBranches.Count == 0);
+            (_laneBits is null || _laneBits.LanesAreTogether(pc));
 
         /// <summary>Whether every lane of a compute SIMD-group runs from the entry to the end.</summary>
         private bool ComputeLanesAllRun =>
@@ -57,7 +59,7 @@ public static partial class Gen5MslTranslator
         private string? TryReadRunningLane(Gen5DppControl control, string stored)
         {
             var value = control.FetchInactive ? stored : $"(exec ? {stored} : 0u)";
-            if (control.Control <= 0xFF && QuadIsWhole)
+            if (control.Control <= 0xFF && _quadIsWhole)
             {
                 var (lane, constant) = QuadSource(control.Control);
                 return Temp("uint", constant ? $"quad_broadcast({value}, (ushort){lane})" : $"quad_shuffle({value}, (ushort){lane})");
@@ -93,7 +95,7 @@ public static partial class Gen5MslTranslator
                 return "true";
             }
 
-            if (control.Control > 0xFF || !QuadIsWhole)
+            if (control.Control > 0xFF || !_quadIsWhole)
             {
                 return null;
             }
