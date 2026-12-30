@@ -133,6 +133,11 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        if (HeldAtGate())
+        {
+            return;
+        }
+
         // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read.
         if (!deferred)
         {
@@ -414,11 +419,29 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
+    // A frame replay keeps the streams behind the guest's stores.
+    private bool HeldAtGate()
+    {
+        if (SharpEmu.HLE.GpuMemory.FrameRecordHooks.Gate is not { } gate || gate(QueueId, _packetAddress))
+        {
+            return false;
+        }
+
+        Suspend();
+        return true;
+    }
+
     internal void WaitForRewind(bool valid)
     {
+        if (valid && HeldAtGate())
+        {
+            return;
+        }
+
         if (!valid)
         {
-            Suspend();
+            // Woken as before, by any event; the word is named for those who ask what the queue stands at.
+            SuspendOn(CommandWaitCondition.Unknown with { Address = _packetAddress + sizeof(uint), Size = sizeof(uint) });
             return;
         }
 

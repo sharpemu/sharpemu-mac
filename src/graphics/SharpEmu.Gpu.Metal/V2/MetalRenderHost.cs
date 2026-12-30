@@ -891,6 +891,7 @@ internal sealed partial class MetalRenderHost :
                 TrackSubmission(_commandBuffer, serial, residency);
             }
 
+            Volatile.Read(ref _filler)?.StandAside(serial);
             _commandBuffer.Commit();
         }
 
@@ -1203,6 +1204,7 @@ internal sealed partial class MetalRenderHost :
         {
             _gpuBusySeconds += gpuSeconds;
             _gpuBusySamples++;
+            SharpEmu.HLE.GpuMemory.FrameRecordHooks.GpuDone?.Invoke(serial, gpuStart, gpuEnd);
             // The window title's GPU percentage: the overlay unions these intervals, so buffers
             // that overlapped are not counted twice (the sum above does count them twice).
             SharpEmu.Libs.VideoOut.PerfOverlay.RecordGpuBusy(gpuStart, gpuEnd);
@@ -4110,6 +4112,7 @@ internal sealed partial class MetalRenderHost :
         }
 
         _disposed = true;
+        Interlocked.Exchange(ref _filler, null)?.Dispose();
         // A command thread that did not end still produces into the translation: it keeps it (and its resolvers).
         var resolversEnded = streamEnded && (_translation?.Stop() ?? true);
         var pacerEnded = (Interlocked.Exchange(ref _framePacer, null)?.Stop() ?? true) && !_framePacerLeft;

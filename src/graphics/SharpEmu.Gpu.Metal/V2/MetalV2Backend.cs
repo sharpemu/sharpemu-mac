@@ -18,7 +18,7 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// RenderExecutor directly.
 /// </summary>
 [SupportedOSPlatform("macos")]
-internal sealed class MetalV2Backend : IGuestGpuBackend
+internal sealed partial class MetalV2Backend : IGuestGpuBackend
 {
     private static readonly IGuestCompiledShader DepthOnlyFragmentShader =
         new MetalCompiledGuestShader(new Gen5MslShader(

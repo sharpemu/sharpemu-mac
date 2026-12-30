@@ -1378,6 +1378,28 @@ public static partial class KernelRuntimeCompatExports
         }
     }
 
+    internal static List<(int Id, ulong Address, ulong Size)> PrtAperturesForRecording()
+    {
+        lock (_prtApertureGate)
+        {
+            return [.. _prtApertures.Select(static (aperture, id) => (id, aperture.Base, aperture.Size)).Where(static aperture => aperture.Size != 0)];
+        }
+    }
+
+    // A frame replay knows the apertures from its recording, where they already are what the kernel made of them.
+    internal static void AdoptPrtApertureForReplay(int apertureId, ulong address, ulong size)
+    {
+        if (apertureId < 0 || apertureId >= _prtApertures.Length)
+        {
+            throw new InvalidDataException($"The recording has a PRT aperture {apertureId}.");
+        }
+
+        lock (_prtApertureGate)
+        {
+            _prtApertures[apertureId] = (address, size, address);
+        }
+    }
+
     internal static bool ContainsPrtRange(ulong address, ulong size)
         => Ampr.AmprExports.ContainsAmmRange(address, size) || ContainsConfiguredPrtRange(address, size);
 

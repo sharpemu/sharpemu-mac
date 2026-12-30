@@ -144,6 +144,7 @@ internal sealed partial class MetalRenderHost
         var buffer = context.CommandBuffer;
         context.CommandBuffer = default;
         _commandBufferSlots.Track(buffer, _submissionSerial, MetalCommandBufferKind.UploadPrelude);
+        Volatile.Read(ref _filler)?.StandAside(_submissionSerial);
         buffer.Commit();
         MetalMemoryTelemetry.Commits.Add();
         _preludeBuffers.Add((buffer, _submissionSerial));
