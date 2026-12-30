@@ -229,10 +229,7 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        private static string AddressRegionPrelude() => MslTemplates.Render(
-            "address_region_prelude",
-            ("address_mask", FormatULong(DeviceAddressPaging.AddressMask)),
-            ("page_bits", DeviceAddressPaging.PageBits.ToString(CultureInfo.InvariantCulture)),
-            ("search_steps", AddressRangeSearchSteps.ToString(CultureInfo.InvariantCulture)));
+        private static string AddressRegionPrelude(bool flat) =>
+            MslTemplates.Render("address_region_prelude", ("address_region", AddressRegionLookup(flat)));
     }
 }

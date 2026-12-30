@@ -56,6 +56,7 @@ public static class Gen5MslTranslationSwitches
         "SHARPEMU_MSL_EXIT_ARM_JOINS",
         "SHARPEMU_MSL_EXIT_TAILS",
         "SHARPEMU_MSL_FASTRCP",
+        "SHARPEMU_MSL_FLAT_ADDRESSES",
         "SHARPEMU_MSL_FMINMAX",
         "SHARPEMU_MSL_FORMAT_FETCH",
         "SHARPEMU_MSL_FUSE_MAD",
