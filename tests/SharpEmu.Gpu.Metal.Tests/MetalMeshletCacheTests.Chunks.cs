@@ -3,6 +3,7 @@
 
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.Tests.Shared;
 using Xunit;
 
 namespace SharpEmu.Gpu.Metal.Tests;
@@ -103,7 +104,11 @@ public sealed unsafe partial class MetalMeshletCacheTests
         var stop = false;
         var guest = new Thread(() =>
         {
-            for (var round = 0; !Volatile.Read(ref stop); round++) rig.Write((round & 1) == 0 ? after : before);
+            for (var round = 0; !Volatile.Read(ref stop); round++)
+            {
+                rig.Write((round & 1) == 0 ? after : before);
+                GcSafePoint.Poll();
+            }
         });
         guest.Start();
         try
