@@ -487,9 +487,14 @@ public static partial class ResourceMaterializer
 
         // The read-proof back-off (ReadProofBackoff): revalidations in a row whose proof did not hold and whose words
         // changed, and the revalidations left that neither compare nor record a proof. Plain fields: a lost update moves
-        // only the heuristic, never an answer, since a backed-off revalidation evaluates in full.
-        public int ProofChanges;
-        public int ProofSkips;
+        // only the heuristic, never an answer, since a backed-off revalidation evaluates in full. Neither exceeds
+        // BackoffRevalidations; short, so that ChangedLast fits beside them (an origin is made for every stage of a draw), and
+        // signed, so that a count two threads take the last of ends below zero instead of starting over.
+        public short ProofChanges;
+        public short ProofSkips;
+
+        // The last revalidation that could rebuild this origin's snapshot found other words (RecordsRebuild). Plain as well.
+        public bool ChangedLast;
 
         // A snapshot rebuilt from this origin's revalidation stands for the same draw: its origin carries the back-off on.
         public void CarryBackoffTo(FastOrigin rebuilt)
@@ -570,6 +575,7 @@ public static partial class ResourceMaterializer
     private static readonly ThreadCounter _proofBackoffs = new();
     private static readonly ThreadCounter _proofBackedOff = new();
     private static readonly ThreadCounter _proofNotWanted = new();
+    private static readonly ThreadCounter _proofChurning = new();
     private static long _proofVerifyFailed;
 
     // The read_proof=(...) part of the prefetch counters: revalidations proved current (hits); revalidations evaluated in
@@ -579,14 +585,15 @@ public static partial class ResourceMaterializer
     // refused (torn: one address read as two values) and not kept (unmatched: a snapshot that differs from the words
     // its evaluation emitted); verify counts (verify_superseded: a difference in a resolution the take refuses, its reads
     // straddling a GPU write recorded since it began); origins that entered the back-off (backoffs) and revalidations that skipped
-    // their proof in it (backed_off).
+    // their proof in it (backed_off); evaluations that recorded none for a snapshot found changed twice in a row (churning,
+    // RecordsRebuild).
     public static string TakeReadProofReport() => FormattableString.Invariant(
         $"read_proof=(mode={ReadProofs.ToString().ToLowerInvariant()},hits={_proofHits.Take()},none={_proofNone.Take()},") +
         FormattableString.Invariant($"no_comparer={_proofNoComparer.Take()},normalized={_proofNormalized.Take()},refused={_proofRefusedCurrent.Take()},changed={_proofChanged.Take()},") +
         FormattableString.Invariant($"recorded={_proofRecorded.Take()},torn={_proofTorn.Take()},unmatched={_proofUnmatched.Take()},verified={_proofVerified.Take()},") +
         FormattableString.Invariant($"verify_raced={_proofVerifyRaced.Take()},verify_superseded={_proofVerifySuperseded.Take()},verify_failed={Interlocked.Read(ref _proofVerifyFailed)},") +
         FormattableString.Invariant($"backoff={(ReadProofBackoff ? "on" : "off")},backoffs={_proofBackoffs.Take()},backed_off={_proofBackedOff.Take()},") +
-        FormattableString.Invariant($"not_wanted={_proofNotWanted.Take()}) {TakeUnkeptReport()}");
+        FormattableString.Invariant($"not_wanted={_proofNotWanted.Take()},churning={_proofChurning.Take()}) {TakeUnkeptReport()}");
 
     // The proof a fast snapshot's origin holds (tests).
     internal static MaterializationProgram.ReadProof? ReadProofOf(ResourceSnapshot snapshot) => (snapshot.Origin as FastOrigin)?.Proof;
@@ -710,6 +717,8 @@ public static partial class ResourceMaterializer
         Failed,
         // The words specialize the program otherwise: another permutation may be the draw's.
         Specialization,
+        // An image slot that was null holds an image now, and the program is compiled for another (FillsNullSlot).
+        NullSlot,
     }
 
     [ThreadStatic]
@@ -720,7 +729,51 @@ public static partial class ResourceMaterializer
     // RevalidateFast; and when the snapshot's own draw values evaluate to other words, the snapshot MaterializeFast
     // makes for that draw now, built from this one evaluation instead of reading the words again, when it keeps the
     // snapshot's specialization (so the permutation, and the program a lookup hands out, stay the snapshot's).
-    public static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, out ResourceSnapshot? rebuilt)
+    // compiledFor: the specialization of the program the snapshot is used with, when the caller has one; without it no slot
+    // that was null is filled.
+    public static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, out ResourceSnapshot? rebuilt) =>
+        RevalidateOrRebuildFast(snapshot, null, out rebuilt);
+
+    public static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, ResourceSpecialization? compiledFor,
+        out ResourceSnapshot? rebuilt) =>
+        RevalidateOrRebuildFast(snapshot, compiledFor, null, null, out rebuilt);
+
+    // The snapshot MaterializeFast makes for the same stage with these user data words, as many as the snapshot's, when it keeps
+    // the snapshot's specialization; never Current. The snapshot's proof says nothing of other words, and theirs is not
+    // recorded: a draw that comes back with them has a snapshot of its own.
+    // bindingPending: DeviceBindingPlan.LearnPending before the words are read, as a lookup of the draw does.
+    internal static FastRevalidation RebuildFast(ResourceSnapshot snapshot, ResourceSpecialization? compiledFor, uint[] userData,
+        Func<ulong, bool>? bindingPending, out ResourceSnapshot? rebuilt) =>
+        RevalidateOrRebuildFast(snapshot, compiledFor, userData, bindingPending, out rebuilt);
+
+    // The plan a fast snapshot was made from, or null.
+    internal static ShaderResourcePlan? FastPlanOf(ResourceSnapshot snapshot) => (snapshot.Origin as FastOrigin)?.Plan;
+
+    // A slot whose descriptor was null holds an image now. A null slot takes whatever permutation differs from its
+    // specialization in that slot alone (ShaderProgramCache.ServesNullSlots), so the same specialization does not mean that the
+    // snapshot's permutation declares what the image needs: only the permutation's own does.
+    private static bool FillsNullSlot(uint[][] before, uint[][] after)
+    {
+        if (ReferenceEquals(before, after))
+        {
+            return false;
+        }
+
+        for (var index = 0; index < before.Length && index < after.Length; index++)
+        {
+            if (!ReferenceEquals(before[index], after[index]) && before[index].Length >= 2 && after[index].Length >= 2 &&
+                NullImageDescriptor(before[index]) && !NullImageDescriptor(after[index]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // other: user data words to rebuild the snapshot for in place of its own (RebuildFast).
+    private static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, ResourceSpecialization? compiledFor, uint[]? other,
+        Func<ulong, bool>? bindingPending, out ResourceSnapshot? rebuilt)
     {
         rebuilt = null;
         _lastRebuildRefusal = RebuildRefusal.None;
@@ -737,10 +790,22 @@ public static partial class ResourceMaterializer
             return FastRevalidation.Stale;
         }
 
+        // Record counts are proven for a dispatch's descriptors (ShaderProgramCache.TryCompleteProgramUnshared).
+        if (other is not null && plan.DeviceRecordCounts is not null)
+        {
+            _lastRebuildRefusal = RebuildRefusal.Refused;
+            return FastRevalidation.Stale;
+        }
+
         var inputs = TakeRevalidationInputs(origin.Inputs);
-        inputs.UserData = origin.UserData;
+        inputs.UserData = other ?? origin.UserData;
         inputs.ShaderBase = origin.ShaderBase;
         inputs.ComputeState = origin.ComputeState;
+        if (bindingPending is not null)
+        {
+            DeviceBindingPlan.LearnPending(plan, inputs, bindingPending);
+        }
+
         // As MaterializeFast, and before anything here reads the words (and waits for them).
         if (plan.HeapRecordSources.Count != 0)
         {
@@ -750,23 +815,35 @@ public static partial class ResourceMaterializer
         var output = TakeOutput();
         try
         {
-            var path = TryProve(plan, snapshot, origin, inputs, output);
-            if (path == ProofPath.Proved)
+            MaterializationProgram.ReadProof? proof = null;
+            if (other is not null)
             {
-                return FastRevalidation.Current;
+                if (!EvaluateInto(plan, inputs, output))
+                {
+                    _lastRebuildRefusal = RebuildRefusal.Evaluate;
+                    return FastRevalidation.Stale;
+                }
             }
-
-            if (!EvaluateInto(plan, inputs, output, Records(path), out var proof, origin.Proof))
+            else
             {
-                _lastRebuildRefusal = RebuildRefusal.Evaluate;
-                return FastRevalidation.Stale;
-            }
+                var path = TryProve(plan, snapshot, origin, inputs, output);
+                if (path == ProofPath.Proved)
+                {
+                    return FastRevalidation.Current;
+                }
 
-            var same = SameAsOutput(plan, snapshot, output);
-            NoteRevalidation(origin, proof, path, same, rebuilds: true);
-            if (same)
-            {
-                return FastRevalidation.Current;
+                if (!EvaluateInto(plan, inputs, output, RecordsRebuild(path, origin), out proof, origin.Proof))
+                {
+                    _lastRebuildRefusal = RebuildRefusal.Evaluate;
+                    return FastRevalidation.Stale;
+                }
+
+                var same = SameAsOutput(plan, snapshot, output);
+                NoteRevalidation(origin, proof, path, same, rebuilds: true);
+                if (same)
+                {
+                    return FastRevalidation.Current;
+                }
             }
 
             // As MaterializeFast after its own evaluation.
@@ -791,6 +868,18 @@ public static partial class ResourceMaterializer
             {
                 _lastRebuildRefusal = RebuildRefusal.Specialization;
                 return FastRevalidation.Stale;
+            }
+
+            if (FillsNullSlot(snapshot.Images, next.Images) && (compiledFor is null || !specialization.Equals(compiledFor)))
+            {
+                _lastRebuildRefusal = RebuildRefusal.NullSlot;
+                return FastRevalidation.Stale;
+            }
+
+            if (other is not null)
+            {
+                rebuilt = next;
+                return FastRevalidation.Rebuilt;
             }
 
             // The rebuilt snapshot's origin has this origin's draw values and readers: the reads just made are its own.
@@ -951,10 +1040,15 @@ public static partial class ResourceMaterializer
         }
 
         _proofHits.Increment();
-        // Proved: the changes before it were not in a row.
+        // Proved: the changes before it were not in a row, nor is the next one with the last.
         if (origin.ProofChanges != 0)
         {
             origin.ProofChanges = 0;
+        }
+
+        if (origin.ChangedLast)
+        {
+            origin.ChangedLast = false;
         }
 
         if (mode == ReadProofMode.Verify)
@@ -967,6 +1061,27 @@ public static partial class ResourceMaterializer
 
     // Whether the evaluation a path leads to records a proof: only where one could be taken next time.
     private static bool Records(ProofPath path) => path is ProofPath.None or ProofPath.Refused;
+
+    // Records for a revalidation that may rebuild (SHARPEMU_RESOLVE_LEAN_TAKES). A snapshot found changed twice in a row is
+    // one its holder kept over the rebuild made from it (GraphicsResolveMemo.HoldChurn): the rebuilt one was handed out and
+    // dropped, and the proof with it, so the held origin never had one and recorded another at every take. The back-off does
+    // not see it either: it counts proofs that did not hold. So no proof is recorded until the words are the snapshot's again;
+    // the evaluation after that one records it. An origin of a rebuilt snapshot starts anew.
+    private static bool RecordsRebuild(ProofPath path, FastOrigin origin)
+    {
+        if (!Records(path))
+        {
+            return false;
+        }
+
+        if (!origin.ChangedLast || LiveSwitches.ResolveLeanTakes.Value == 0)
+        {
+            return true;
+        }
+
+        _proofChurning.Increment();
+        return false;
+    }
 
     private static bool Holds(ShaderResourcePlan plan, MaterializationProgram.ReadProof proof, ResourceRuntimeInputs inputs, GuestWordsComparer compare)
     {
@@ -997,6 +1112,11 @@ public static partial class ResourceMaterializer
     // snapshot only revalidated stays stale and may be asked again about the same change.
     private static void NoteRevalidation(FastOrigin origin, MaterializationProgram.ReadProof? proof, ProofPath path, bool same, bool rebuilds)
     {
+        if (same || rebuilds)
+        {
+            origin.ChangedLast = !same;
+        }
+
         switch (path)
         {
             case ProofPath.Off:
@@ -1426,6 +1546,11 @@ public static partial class ResourceMaterializer
         out ResourceMaterializationFailure failure) =>
         MaterializeFast(plan, inputs, ref snapshot, ref specialization, out failure, false, out _);
 
+    // As above for a snapshot that is handed out and not kept (kept false): nothing will revalidate it, so it needs no proof.
+    internal static bool MaterializeFast(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, ref ResourceSnapshot snapshot,
+        ref ResourceSpecialization specialization, bool kept, out ResourceMaterializationFailure failure) =>
+        MaterializeFast(plan, inputs, ref snapshot, ref specialization, out failure, false, out _, kept);
+
     // Only a ticket's program evaluation may decline a read. Discard its scratch before a
     // fallback, specialization or snapshot can interpret missing bytes as a valid descriptor.
     [ThreadStatic]
@@ -1458,7 +1583,7 @@ public static partial class ResourceMaterializer
 
     internal static bool MaterializeFast(ShaderResourcePlan plan, ResourceRuntimeInputs inputs,
         ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization, out ResourceMaterializationFailure failure,
-        bool allowReadRefusal, out bool refused)
+        bool allowReadRefusal, out bool refused, bool kept = true)
     {
         using var independent = new IndependentReads();
         using var totalProfile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.Total);
@@ -1483,7 +1608,7 @@ public static partial class ResourceMaterializer
         var output = TakeOutput();
         try
         {
-            var record = ReadProofs != ReadProofMode.Off && plan.NormalizeImageDescriptor is null && inputs.CompareGuestWords is not null &&
+            var record = kept && ReadProofs != ReadProofMode.Off && plan.NormalizeImageDescriptor is null && inputs.CompareGuestWords is not null &&
                 WantsReadProof(plan);
             bool evaluated;
             MaterializationProgram.ReadProof? proof;

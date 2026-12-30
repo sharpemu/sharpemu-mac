@@ -28,6 +28,8 @@ public sealed partial class NativeOcclusionSceneTests
         var host = rig.Host;
         host.NativeOcclusionEnabled = true;
         var target = rig.ColorTarget(Size, Size);
+        // The counter runs from its first use on (NativeOcclusionSceneTests.OnUse.cs).
+        Assert.True(host.ResetOcclusionCounter(0));
         var gate = HoldGpu(host, out var watchdog);
         var refusedBefore = host.UnlandedReadsRefused;
         try

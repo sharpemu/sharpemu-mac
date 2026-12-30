@@ -144,6 +144,14 @@ public readonly record struct DrawScopeToken(long Scope, ulong Lookups, long Met
     public bool IsActive => Scope != 0;
 }
 
+// What moved the image state a DrawScopeToken holds. All: Lookups and Metadata together, also while no scope is active. Own: the
+// calling thread's share of it so far. OwnChanges: those of its moves that were more than a lookup settling metadata keys whose
+// GPU work had completed, and the clears it applied to images, which need not move anything.
+public readonly record struct DrawScopeMoves(ulong All, long Own, long OwnChanges)
+{
+    public static ulong AllOf(DrawScopeToken token) => token.Lookups + (ulong)token.Metadata;
+}
+
 // The vertices of a draw about to be recorded. VertexCount is zero when they are not known here (an indirect draw, or
 // indices the host makes itself); IndexAddress is the guest address of an indexed draw's first index, zero for a draw
 // of the vertices FirstVertex names. VertexInput holds the streams and buffers its vertex program reads.
@@ -177,6 +185,9 @@ public interface IRenderHost
     void TraceDrawTarget(string disposition, ulong address, ulong pixelShaderAddress, ulong vertexShaderAddress) { }
 
     DrawScopeToken DrawScope => default;
+
+    // Who moved DrawScope, for the verify modes of the kept targets; null from a host that does not tell.
+    DrawScopeMoves? DrawScopeMoves => null;
 
     // The host's DrawScope stays valid across draws whose programs and other context differ, so the
     // recorder may reuse attachments whenever the target registers are unchanged (RenderExecutor.WideTargetReuse).
@@ -391,11 +402,14 @@ public interface IRenderHost
 
     long CurrentItemSequence => 0;
 
+    // The open pass holds guest fills that land at its end, or before a draw BeginRendering finds may read them.
+    bool HoldsPassFills => false;
+
     void SealDrawReplay()
     {
     }
 
-    bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) => false;
+    bool TryReplayDraw(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive) => false;
 
     // Whether a draw whose vertex or pixel program reads a flattened resource table may seal a replay basis: the host
     // replays such a draw by binding the sealed draw's upload of the table, which is only sound while that upload stands
@@ -408,8 +422,8 @@ public interface IRenderHost
     long DrawRepeatItem => 0;
 
     // After a draw recorded as one plain native draw call: whether the host can draw it again with only another index
-    // range (the draw branch, the face passes), keeping the bindings it was encoded with. False disarms.
-    bool ArmDrawRepeat() => false;
+    // range or other counts (the draw branch, the face passes), keeping the bindings it was encoded with. False disarms.
+    bool ArmDrawRepeat(bool indexed) => false;
 
     // Once the armed draw's item has ended (its binding reset included): what its bindings stand on.
     void SealDrawRepeat()
@@ -424,6 +438,18 @@ public interface IRenderHost
     void RepeatDrawIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount, uint firstIndex,
         int vertexOffset, uint firstInstance) => throw Fatal("This host repeats no draw.");
 
+    // The same for a sealed draw without an index buffer. rebound: a delta (DrawDeltaIndexed), whose bindings are sent first and
+    // whose caller seals it.
+    void DrawSealedNonIndexed(uint vertexCount, uint instanceCount, uint firstVertex, uint firstInstance, bool rebound) =>
+        throw Fatal("This host repeats no draw.");
+
+    // Whether a delta without an index buffer may leave its record's counts to the GPU: PrepareIndirectDraw and DrawDeltaIndirect in
+    // the open pass, with no BeginRendering between them.
+    bool DrawsDeltasIndirect => false;
+
+    // DrawSealedNonIndexed for a delta whose counts the GPU reads from these (guarded, prepared) arguments.
+    void DrawDeltaIndirect(BufferBinding arguments) => throw Fatal("This host draws no delta.");
+
     // SHARPEMU_DRAW_REPEAT=verify: the state the last armed draw was encoded with besides its index buffer, as named
     // values.
     IReadOnlyList<(string Name, object? Value)> DescribeDrawRepeatState() => [];
@@ -433,6 +459,41 @@ public interface IRenderHost
 
     // SHARPEMU_DRAW_REPEAT=verify: the same range, or two staged copies with the same bytes.
     bool SameBufferBytes(BufferBinding left, BufferBinding right, ulong size) => left == right;
+
+    // Draw delta (DrawDelta, RenderRecorder.DrawDelta.cs): right after CheckDrawRepeat passed, whether the draw may be bound
+    // through the replay without a preparation of its own (Count), or what its full path has to do first (CommitDue) or finds
+    // moved (HostMoved).
+    DrawDelta.Refusal CheckDrawDelta() => DrawDelta.Refusal.HostMoved;
+
+    // Opens the preparation a replay restores into (TryReplayDraw, TryReplayDrawTables), with no commit and none of the work a
+    // new draw's preparation begins with: CheckDrawDelta refused where one is due.
+    IResourcePreparation BeginDrawDelta() => throw Fatal("This host draws no delta.");
+
+    // Encodes the sealed draw again with what the replay just bound, from this index range with these counts and offsets.
+    // ResetBindings and SealDrawRepeat follow.
+    void DrawDeltaIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount, uint firstIndex,
+        int vertexOffset, uint firstInstance) => throw Fatal("This host draws no delta.");
+
+    // SHARPEMU_DRAW_DELTA=verify: DescribeDrawRepeatState as a draw with these stages leaves it. An entry of a stage bound
+    // again (vertexTable, pixelTable) whose value only the binding gives holds DrawRepeat.Rebound.
+    IReadOnlyList<(string Name, object? Value)> DescribeDrawDeltaState(in ShaderStageResources vertex, in ShaderStageResources pixel,
+        bool pixelActive, bool vertexTable, bool pixelTable) => [];
+
+    // Whether TryReplayDraw, TryReplayDrawTables, the recipes and a delta take a stage that reads guest memory through device
+    // addresses and stores nothing through them: its ranges are bound again at every replay, as BindResources binds them.
+    bool ReplaysPointerReads => false;
+
+    // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify and the verify of repeats and deltas, inside the open preparation: replays the sealed draw for these stages, keeps
+    // what that left bound and named, and puts the preparation back as it was opened. False: the replay refused the draw.
+    // CompareDrawReplay, after the full path of the same draw committed its bindings, says what differs (null: nothing).
+    // compared: false when a commit between the two left nothing to compare.
+    bool ExpectDrawReplay(in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive, bool vertexTable, bool pixelTable) => false;
+
+    string? CompareDrawReplay(out bool compared)
+    {
+        compared = false;
+        return null;
+    }
 
     void SealDispatchReplay()
     {
@@ -488,7 +549,7 @@ public interface IRenderHost
     {
     }
 
-    IPreparedBindings PrepareBindings(ShaderStageResources stage);
+    IPreparedBindings PrepareBindings(in ShaderStageResources stage);
 
     void UpdateTessellationData(IPreparedBindings prepared, uint[] data) =>
         throw new NotSupportedException("The render host does not support tessellation runtime data.");

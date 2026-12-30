@@ -187,6 +187,9 @@ internal sealed partial class MetalRenderHost
     // Which prepared stages run a device-address program, whose encoder names the windows
     // the address table spans (NameDeviceAddressWindows).
     private readonly bool[] _stageUsesDeviceAddresses = new bool[StageCount];
+
+    // The address table the stage's argument buffer names, where it names one.
+    private readonly ulong[] _stagePointerTables = new ulong[StageCount];
     private nint _pushBuffer;
     private ulong _pushOffset;
     private bool _hasPushData;
@@ -203,6 +206,9 @@ internal sealed partial class MetalRenderHost
     private MetalResourcePreparation? _preparationHandle;
     private int _preparedStageMask;
 
+    // Commands recorded into one command buffer before the next draw or dispatch commits it.
+    private const long MaximumRecordedCommands = 2048;
+
     public IResourcePreparation BeginPreparation()
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawPreparationBegin);
@@ -218,7 +224,7 @@ internal sealed partial class MetalRenderHost
         // Keep each submission's command buffer bounded so completions and flips are
         // not stuck behind a frame's worth of recording, and so the rings and staging
         // a draw's uploads borrowed return before the next draw borrows more.
-        if (_recordedCommands >= 2048)
+        if (_recordedCommands >= MaximumRecordedCommands)
         {
             FlushCommandBuffer(MetalFlushCause.Budget);
         }
@@ -241,6 +247,19 @@ internal sealed partial class MetalRenderHost
         NativeOcclusionMakeRoom();
         _ = EnsureCommandBuffer();
         RenewReplacedWindowViews();
+        OpenPreparation();
+        // The attachment subresources are recorded as the draw acquires them, which
+        // happens inside this preparation.
+        _acquisitionSequence++;
+        _attachmentCount = 0;
+        _depthAttachmentLevel = 0;
+        _depthAttachmentSlice = 0;
+        return _preparation!;
+    }
+
+    // What every preparation starts from; a delta opens one over the bindings the encoder has (BeginDrawDelta).
+    private void OpenPreparation()
+    {
         // The handle holds only the host, and a draw disposes it before the next one begins:
         // one serves them all instead of a new object per draw.
         _preparation ??= SharpEmu.ShaderCompiler.WorkerScratch.Enabled
@@ -254,13 +273,6 @@ internal sealed partial class MetalRenderHost
         Array.Clear(_stageArgumentValid);
         Array.Clear(_stageUsesDeviceAddresses);
         _hasPushData = false;
-        // The attachment subresources are recorded as the draw acquires them, which
-        // happens inside this preparation.
-        _acquisitionSequence++;
-        _attachmentCount = 0;
-        _depthAttachmentLevel = 0;
-        _depthAttachmentSlice = 0;
-        return _preparation;
     }
 
     private void EndPreparation()
@@ -302,7 +314,7 @@ internal sealed partial class MetalRenderHost
         _ => throw GpuFatal.Fatal($"The shader stage kind is unknown: stage={kind}."),
     };
 
-    private static ShaderProgramInfo RequireProgram(ShaderStageResources stage)
+    private static ShaderProgramInfo RequireProgram(in ShaderStageResources stage)
     {
         var program = stage.Program ?? throw GpuFatal.Fatal("The stage has no program.");
         if (program.Resources is null || program.Bindings is null)
@@ -505,7 +517,7 @@ internal sealed partial class MetalRenderHost
         _textureMemoStores++;
     }
 
-    public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+    public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         var program = RequireProgram(stage);
         var resources = program.Resources!;
@@ -735,7 +747,10 @@ internal sealed partial class MetalRenderHost
 
         if (layout.MipStatisticsCount != 0)
         {
-            MipStatistics.WriteImageFields(shaderData, layout, info, snapshot.Images);
+            // A materialization hit keeps the T# words its entry was built with and carries this draw's enable bit and
+            // counter id in MipStatistics, so the words alone name the counter of an older report window.
+            MipStatistics.WriteImageFields(shaderData, layout, info, snapshot.Images,
+                CurrentLodCounterIds ? snapshot.MipStatistics : null);
         }
 
         // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
@@ -1087,10 +1102,7 @@ internal sealed partial class MetalRenderHost
     private ulong _singleCopyDeviceAddressSerial;
 
     // The mapped bytes of a device-address range from its base, 0 when its first byte is not.
-    private ulong MappedDeviceAddressBytes(ulong address, ulong size) =>
-        address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1)
-            ? 0
-            : ClampMappedSize(address, size);
+    private ulong MappedDeviceAddressBytes(ulong address, ulong size) => TryClampMappedSize(address, size, out var mapped) ? mapped : 0;
 
     private static long DeviceAddressMappingVersion() =>
         SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
@@ -1623,7 +1635,7 @@ internal sealed partial class MetalRenderHost
         using (var checkScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingBufferCheck))
         {
             var inRange = requested <= ulong.MaxValue - descriptor.Address;
-            mappedWhole = inRange && _memory.CanRead(descriptor.Address, requested);
+            mappedWhole = inRange && IsMappedWhole(descriptor.Address, requested);
             readable = mappedWhole || (inRange && _memory.CanRead(descriptor.Address, 1));
         }
 
@@ -1779,7 +1791,7 @@ internal sealed partial class MetalRenderHost
     private Func<ulong, bool>? _deviceRangeIsMapped;
 
     // A pointer to an unmapped page resolves to null in the shader, which drops the access.
-    private bool DeviceRangeIsMapped(ulong address) => address != 0 && _memory.CanRead(address, 1);
+    private bool DeviceRangeIsMapped(ulong address) => address != 0 && IsMappedWhole(address, 1);
 
     private void BindDeviceAddressRanges(
         MetalStageBindings stage, ShaderResourceInfo info, ResourceSnapshot snapshot)
@@ -2474,7 +2486,12 @@ internal sealed partial class MetalRenderHost
                     break;
                 case MslArgumentFieldKind.Pointer:
                     BinaryPrimitives.WriteUInt64LittleEndian(span, PointerFieldValue(stage, field.Kind));
-                    _stageUsesDeviceAddresses[stageIndex] |= field.Kind == DescriptorBindingKind.DeviceAddressPageTable;
+                    if (field.Kind == DescriptorBindingKind.DeviceAddressPageTable)
+                    {
+                        _stageUsesDeviceAddresses[stageIndex] = true;
+                        _stagePointerTables[stageIndex] = BinaryPrimitives.ReadUInt64LittleEndian(span);
+                    }
+
                     break;
                 case MslArgumentFieldKind.StepReport:
                     BinaryPrimitives.WriteUInt64LittleEndian(

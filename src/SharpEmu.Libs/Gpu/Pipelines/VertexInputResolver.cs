@@ -45,25 +45,36 @@ internal sealed class VertexLayoutMemo(byte[] attributeBytes, byte[] bufferBytes
 
 // The header-derived tables of vertex programs already read, keyed by the registered header
 // and the code hash so a different binary at the same address never reuses an entry.
-// Header metadata stays fixed; the layout memo and history are maintained under that lock.
+// Header metadata stays fixed; the layout memo and history are maintained under that lock. TryGet alone needs no lock: what it
+// finds stands for its key whatever happens to the cache, and who relies on the entry still being held compares Generation.
 public sealed partial class VertexTableMetadataCache
 {
     private const int MaxEntries = 4096;
-    private readonly Dictionary<(RegisteredShader Shader, ulong CodeHash), VertexTableMetadata> _entries = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(RegisteredShader Shader, ulong CodeHash), VertexTableMetadata> _entries = new();
+    // Of _entries, whose own count takes all its locks. Under the lock of whoever adds.
+    private int _count;
+    private long _generation;
 
     internal bool TryGet(RegisteredShader shader, ulong codeHash, out VertexTableMetadata? metadata) =>
         _entries.TryGetValue((shader, codeHash), out metadata);
 
     // Bumped when the entries are dropped: an entry found before may be read from the header again.
-    internal long Generation { get; private set; }
+    internal long Generation => Volatile.Read(ref _generation);
 
     internal void Add(RegisteredShader shader, ulong codeHash, VertexTableMetadata metadata)
     {
-        if (_entries.Count >= MaxEntries)
+        if (_count >= MaxEntries)
         {
             _entries.Clear();
+            _count = 0;
             _history?.Clear();
-            Generation++;
+            Volatile.Write(ref _generation, _generation + 1);
+        }
+
+        if (_entries.TryAdd((shader, codeHash), metadata))
+        {
+            _count++;
+            return;
         }
 
         _entries[(shader, codeHash)] = metadata;

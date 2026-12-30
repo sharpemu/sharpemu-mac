@@ -180,6 +180,26 @@ public interface IShaderPipelineProvider
     // The shard a draw's (or a dispatch's) resolution runs under: a stable function of the provider's per-shard key.
     int ResolveShardOf(RegisterBanks banks, bool compute) => 0;
 
+    // The programs of a draw whose registers are those last was resolved from but for the user data words, made from last's; or
+    // null with why it is resolved as any other (ResolveDelta).
+    GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
+    {
+        refusal = ResolveDeltaRefusal.Unsupported;
+        return null;
+    }
+
+    // The draw's programs from its registers and guest memory alone: nothing kept from an earlier resolution answers for it. What
+    // a draw made from another's programs is verified against. A provider that keeps nothing answers as it always does.
+    GraphicsPrograms GetReferenceGraphicsPrograms(RegisterBanks banks, ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive,
+        bool depthBound, bool depthAspectBound, bool stencilAspectBound, bool triangleList, int startInstanceUserData, int baseVertexUserData,
+        DrawSampleShading sampleShading) =>
+        GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList,
+            startInstanceUserData, baseVertexUserData, sampleShading);
+
+    // SHARPEMU_RESOLVE_DELTA=verify: delta (TryResolveGraphicsDelta) against resolve, the draw's reference resolution
+    // (GetReferenceGraphicsPrograms). Returns the programs to hand out; a difference that stands is fatal.
+    GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, Func<GraphicsPrograms> resolve) => delta;
+
     // Optional capture of rejected stage inputs; it never admits or executes the draw.
     void RecordUnsupportedGraphics(VertexStageRegisters vertex, ContextRegisters context) { }
 

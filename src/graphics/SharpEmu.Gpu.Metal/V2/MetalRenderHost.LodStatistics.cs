@@ -39,6 +39,14 @@ internal sealed partial class MetalRenderHost
 
     public bool PixelPipelinesFollowLodStatistics => LodStatisticsFollowDemand;
 
+    /// <summary>
+    /// A draw counts into the counter id its T# holds now (ResourceSnapshot.MipStatistics), not the one it held when its
+    /// cached materialization was built. A texture streamer hands the ids to other textures every report, so an old id
+    /// reports one texture's LOD as another's: one slot stuck at "mip 0" raises every texture that takes its turn on it.
+    /// SHARPEMU_METAL_V2_LOD_CURRENT_IDS=0 goes back to the cached words.
+    /// </summary>
+    private static bool CurrentLodCounterIds => SharpEmu.HLE.Diagnostics.LiveSwitches.LodCurrentIds.Value != 0;
+
     // A pixel pipeline was made with the counters compiled out. The first report after that is
     // answered from the bound-slot fallback: the bank may lack the samples of the draws
     // through it. Any thread.

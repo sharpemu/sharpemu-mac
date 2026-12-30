@@ -17,6 +17,7 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 /// moved since (command buffer, encoder, pass, image epochs, pipeline). The command thread, which sees the same
 /// snapshot, submits no resolution for such a draw (SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS); one that cannot repeat after
 /// all takes the full path with the programs resolved for the draw before it (RenderExecutor.ProgramCarry).
+/// A draw without an index buffer repeats too, unless SHARPEMU_DRAW_DELTA_NON_INDEXED=0; it keeps its resolution.
 /// <list type="bullet">
 /// <item>unset or 1: on.</item>
 /// <item>0: off, every draw takes the full path.</item>
@@ -43,6 +44,9 @@ public static class DrawRepeat
 
     internal static RepeatMode Parse(string? value) => (RepeatMode)LiveSwitches.ParseDrawRepeatEnvironment(value);
 
+    // Whether a repeat of the kind takes the full path, to be compared.
+    internal static bool Verifies(bool indexed) => Mode == RepeatMode.Verify || (!indexed && DrawDelta.VerifiesNonIndexed);
+
     // The command thread leaves out the resolution of a draw it expects to repeat.
     internal static bool SkipsJobs => LiveSwitches.DrawRepeatWithoutJobs.Value != 0 && Mode == RepeatMode.On;
 
@@ -52,11 +56,13 @@ public static class DrawRepeat
     {
         // Not a candidate: another draw kind or no draw just before.
         NotAdjacent,
+        // Other registers. One that differs in the user data alone may still be drawn as a delta (DrawDelta), and is not
+        // counted here then.
         OtherBanks,
         OtherKind,
         // One of the two is direct and the other indirect, or a run of indirect draws in one item.
         Indirect,
-        // Candidates the fast path refuses.
+        // Candidates the fast path refuses. Automatic: not indexed, with SHARPEMU_DRAW_DELTA_NON_INDEXED=0.
         Automatic,
         Snapshots,
         Queue,
@@ -64,6 +70,8 @@ public static class DrawRepeat
         ArgumentWindow,
         ZeroCount,
         NoTemplate,
+        // The template reads through device addresses, whose ranges only a replay binds again.
+        DeviceAddresses,
         Trace,
         PendingStores,
         HostOff,
@@ -80,6 +88,8 @@ public static class DrawRepeat
         // The index range is not mapped whole: the full path stops it at the mapped part.
         IndexUnmapped,
         IndexMoved,
+        // Another index range while the open pass holds a guest fill, which the full path lands first when it is under the range.
+        HeldFills,
         Count,
     }
 
@@ -104,15 +114,41 @@ public static class DrawRepeat
     private static readonly string[] RefusalNames =
     [
         "not_adjacent", "other_banks", "other_kind", "indirect",
-        "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores",
+        "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "device_addresses", "trace", "pending_stores",
         "host_off", "host_sequence", "host_relay", "host_serial", "host_pass", "host_images", "host_pipeline",
-        "host_bindings", "host_owed_stores", "record_pending", "index_unmapped", "index_moved",
+        "host_bindings", "host_owed_stores", "record_pending", "index_unmapped", "index_moved", "held_fills",
     ];
 
     private static readonly string[] ArmRefusalNames =
     [
         "kind", "stores", "run", "traced", "emission", "zero_count", "index", "mesh", "topology", "device_addresses", "metadata_clear", "host",
     ];
+
+    // What a draw refused as `stores` stores to, by what its record says: a fragment stage that writes (FragmentStage), another
+    // stage's written buffer (VertexStage), a store with no written stage, as a vertex stage's storage image or device-address
+    // store (GuestStore), or none at all: a program that only reads through device addresses (MemoryUse).
+    public enum ArmStores
+    {
+        FragmentStage,
+        VertexStage,
+        GuestStore,
+        MemoryUse,
+        Count,
+    }
+
+    // What a draw refused as `emission` is emitted as, the first that holds: its counts read by the GPU, not indexed, a fan
+    // drawn as an indexed triangle list, patches.
+    public enum ArmEmission
+    {
+        Indirect,
+        Automatic,
+        Fan,
+        Patches,
+        Count,
+    }
+
+    private static readonly string[] ArmStoresNames = ["fragment_stage", "vertex_stage", "guest_store", "memory_use"];
+    private static readonly string[] ArmEmissionNames = ["indirect", "automatic", "fan", "patches"];
 
     public const int FirstCandidateRefusal = (int)Refusal.Automatic;
 
@@ -127,6 +163,8 @@ public static class DrawRepeat
     private static readonly ThreadCounter _resolvedAgain = new();
     private static readonly ThreadCounter[] _refusals = Array.ConvertAll(RefusalNames, _ => new ThreadCounter());
     private static readonly ThreadCounter[] _armRefusals = Array.ConvertAll(ArmRefusalNames, _ => new ThreadCounter());
+    private static readonly ThreadCounter[] _armStores = Array.ConvertAll(ArmStoresNames, _ => new ThreadCounter());
+    private static readonly ThreadCounter[] _armEmissions = Array.ConvertAll(ArmEmissionNames, _ => new ThreadCounter());
 
     internal static void NoteDraw() => _draws.Increment();
 
@@ -139,6 +177,20 @@ public static class DrawRepeat
 
     /// <summary>The place entry that names the open submission.</summary>
     public const string SubmissionEntry = PlacePrefix + "submission";
+
+    /// <summary>The value of an entry a delta binds again (IRenderHost.DescribeDrawDeltaState): the full path's is not compared.</summary>
+    public static readonly object Rebound = new();
+
+    /// <summary>
+    /// The value a delta should leave in an entry it binds again, foreseen before the full path bound it: compared only while
+    /// <paramref name="Stands"/> says that nothing it was read from has moved since.
+    /// </summary>
+    public sealed record Foreseen(object? Value, Func<bool> Stands)
+    {
+        public override string ToString() => $"{Value}";
+
+        internal bool Allows(object? actual) => Equals(actual, Value) || !Stands();
+    }
 
     internal static void NoteVerified(bool apart)
     {
@@ -153,7 +205,8 @@ public static class DrawRepeat
     /// What differs between the state a repeat stands on and the state its full path left (verify). The full path may
     /// commit the open command buffer before it records (the stream's caps, a flush the preparation asks for); a repeat
     /// leaves that to the next draw. The place entries then differ and say nothing about the state, so they are compared
-    /// only within one submission; <paramref name="apart"/> says that they were not. Everything else is compared always.
+    /// only within one submission; <paramref name="apart"/> says that they were not. Everything else is compared always,
+    /// but for an entry a delta binds again without knowing its value (<see cref="Rebound"/>).
     /// </summary>
     internal static List<string> StateDifferences(IReadOnlyList<(string Name, object? Value)> repeat,
         IReadOnlyList<(string Name, object? Value)> full, out bool apart)
@@ -177,7 +230,8 @@ public static class DrawRepeat
             {
                 differences.Add($"entry {index}: {full[index].Name} != {repeat[index].Name}");
             }
-            else if (!Equals(full[index].Value, repeat[index].Value) &&
+            else if (!ReferenceEquals(repeat[index].Value, Rebound) && !Equals(full[index].Value, repeat[index].Value) &&
+                     !(repeat[index].Value is Foreseen foreseen && foreseen.Allows(full[index].Value)) &&
                      !(apart && full[index].Name.StartsWith(PlacePrefix, StringComparison.Ordinal)))
             {
                 differences.Add($"{full[index].Name}: {full[index].Value} != {repeat[index].Value}");
@@ -199,6 +253,10 @@ public static class DrawRepeat
 
     internal static void RefuseArm(ArmRefusal refusal) => _armRefusals[(int)refusal].Increment();
 
+    internal static void NoteArmStores(ArmStores stores) => _armStores[(int)stores].Increment();
+
+    internal static void NoteArmEmission(ArmEmission emission) => _armEmissions[(int)emission].Increment();
+
     internal static bool Refuse(Refusal refusal)
     {
         _refusals[(int)refusal].Increment();
@@ -209,7 +267,8 @@ public static class DrawRepeat
     /// The counters since the last call: draws seen at the worker, candidates (same register snapshot, same kind, the
     /// item right after the previous draw), draws repeated (or, under census and verify, that would have been) and
     /// those among them that draw nothing, draws deferred without a resolution and what became of the ones that did not
-    /// repeat, the refusals by reason, and why recorded draws armed no template.
+    /// repeat, the refusals by reason, why recorded draws armed no template, what the ones refused as `stores` store to and
+    /// what the ones refused as `emission` are emitted as; then those of the deltas (DrawDelta).
     /// </summary>
     public static string TakeReport()
     {
@@ -220,10 +279,16 @@ public static class DrawRepeat
         builder.Append(") unarmed=(");
         // Prefixed, so that a name both lists have (zero_count) is one counter each.
         AppendCounts(builder, ArmRefusalNames, _armRefusals, "arm_");
-        return builder.Append(')').ToString();
+        builder.Append(") arm_stores_by=(");
+        AppendCounts(builder, ArmStoresNames, _armStores, "");
+        builder.Append(") arm_emission_by=(");
+        AppendCounts(builder, ArmEmissionNames, _armEmissions, "");
+        builder.Append(')');
+        DrawDelta.AppendReport(builder);
+        return builder.ToString();
     }
 
-    private static void AppendCounts(StringBuilder builder, string[] names, ThreadCounter[] counters, string prefix)
+    internal static void AppendCounts(StringBuilder builder, string[] names, ThreadCounter[] counters, string prefix)
     {
         var first = true;
         for (var index = 0; index < names.Length; index++)

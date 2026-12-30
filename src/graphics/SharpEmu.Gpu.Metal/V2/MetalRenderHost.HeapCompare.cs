@@ -168,7 +168,8 @@ internal sealed partial class MetalRenderHost
     private HeapRecordScan? _heapBlocksScan;
     private HeapBlock[] _heapBlocks = [];
     private Action<int>? _compareHeapBlock;
-    private readonly MetalCompareCrew _heapCompareCrew = new("SharpEmu heap compare");
+    // The worker's helpers: they share this compare and the meshlet build of a large index range (MeshletChunkBuilder), one at a time.
+    private readonly MetalCompareCrew _workerCrew = new("SharpEmu worker crew");
 
     // Compares the bytes of a view with the scan's copy where they lie in memory. Only a block that
     // differs is copied, and its records are looked for in the copy: the guest may be writing them. A title's texture heap is a
@@ -186,7 +187,7 @@ internal sealed partial class MetalRenderHost
         _heapBlocksScan = scan;
         // Fewer blocks than these are done before a thread has woken.
         var helpers = count >= HeapCompareSharedBlocks ? SharpEmu.HLE.Diagnostics.LiveSwitches.HeapCompareThreads.Value : 0;
-        _heapCompareCrew.Run(count, helpers, _compareHeapBlock ??= CompareHeapBlock);
+        _workerCrew.Run(count, helpers, _compareHeapBlock ??= CompareHeapBlock);
         _heapBlocksScan = null;
 
         var recordBytes = (int)region.Heap.DescriptorBytes;

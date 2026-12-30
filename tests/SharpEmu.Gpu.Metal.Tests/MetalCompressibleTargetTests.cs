@@ -96,11 +96,56 @@ public sealed unsafe partial class MetalCompressibleTargetTests(ITestOutputHelpe
 
         var texture = rig.Cache.AcquirePresentationView(identifier, in view);
 
+        // The texture's own format: the exchange costs the surface nothing.
+        Assert.Equal(0UL, image.Shape.Usage & Breaking);
+        Assert.Equal(0, rig.Cache.TakeUsagePromotions());
+        // MTLTextureSwizzleChannels, one byte per channel: Blue=4, Green=3, Red=2, Alpha=5.
+        Assert.Equal(0x05020304u, (uint)MetalNative.Send(texture, MetalNative.Selector("swizzle")));
+
+        // Together with another format it takes the usage, or Metal would drop the exchange.
+        var linear = rig.Request(ImageAddress, GpuFormat.R8G8B8A8Srgb, ImageRole.Texture).View with { Mapping = view.Mapping };
+        texture = rig.Cache.AcquirePresentationView(identifier, in linear);
+
         Assert.NotEqual(0UL, image.Shape.Usage & Mtl.TextureUsagePixelFormatView);
         Assert.Equal(1, rig.Cache.TakeUsagePromotions());
-        // MTLTextureSwizzleChannels, one byte per channel: Blue=4, Green=3, Red=2, Alpha=5.
-        var swizzle = (uint)MetalNative.Send(texture, MetalNative.Selector("swizzle"));
-        Assert.Equal(0x05020304u, swizzle);
+        Assert.Equal(0x05020304u, (uint)MetalNative.Send(texture, MetalNative.Selector("swizzle")));
+    }
+
+    // A guest reads its targets with exchanged or replicated channels (Demon's Souls does so with its G-buffer); the target
+    // must stay compressed, and the shader must see the exchanged texels.
+    [Fact]
+    public void AShaderReadsExchangedChannelsOfATargetThatStaysCompressed()
+    {
+        if (!RequireDevice()) return;
+        const uint height = 1024;
+        using var rig = new Rig(Device.Value);
+        var pattern = MetalTileOracle.Pattern((int)(Side * height * 4), 0x5EED);
+        rig.Write(ImageAddress, pattern);
+        var identifier = rig.Find(ImageAddress, GpuFormat.R8G8B8A8Unorm, ImageRole.ColorTarget, height);
+        var image = rig.Cache.GetImage(identifier);
+        var before = image.Texture;
+        var request = rig.Request(ImageAddress, GpuFormat.R8G8B8A8Unorm, ImageRole.Texture, height);
+        var exchanged = request.View with
+        {
+            Mapping = new GpuComponentMapping(
+                GpuComponentSwizzle.B, GpuComponentSwizzle.R, GpuComponentSwizzle.A, GpuComponentSwizzle.One),
+        };
+
+        var view = rig.Cache.AcquireTextureView(identifier, new ImageRequest(request.Description, exchanged, ImageRole.Texture));
+
+        Assert.Equal(before, image.Texture);
+        Assert.Equal(0UL, image.Shape.Usage & Breaking);
+        Assert.Equal(0, rig.Cache.TakeUsagePromotions());
+        var expected = new byte[pattern.Length];
+        for (var texel = 0; texel < pattern.Length; texel += 4)
+        {
+            expected[texel] = pattern[texel + 2];
+            expected[texel + 1] = pattern[texel];
+            expected[texel + 2] = pattern[texel + 3];
+            expected[texel + 3] = 255;
+        }
+
+        Assert.Equal(expected, rig.ReadThroughShader(view, height));
     }
 
     // A compressed texture has no pixel-format-view usage, but a view in its own format still takes
@@ -218,6 +263,41 @@ public sealed unsafe partial class MetalCompressibleTargetTests(ITestOutputHelpe
             Harness.Submit();
             Harness.Begin();
             return Harness.Read(buffer, 0, ImageSize);
+        }
+
+        // Every recorded transfer runs, then a kernel reads each texel of the view as four bytes.
+        public byte[] ReadThroughShader(nint view, uint height)
+        {
+            const string kernel = """
+                #include <metal_stdlib>
+                using namespace metal;
+                kernel void read_view(texture2d<float, access::read> t [[texture(0)]], device uint* o [[buffer(0)]],
+                                      uint2 p [[thread_position_in_grid]])
+                {
+                    o[p.y * t.get_width() + p.x] = pack_float_to_unorm4x8(t.read(p));
+                }
+                """;
+            var size = (ulong)Side * height * 4;
+            var buffer = Harness.Buffer(size);
+            var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(kernel, "read_view");
+            try
+            {
+                var encoder = Harness.CommandBuffer.ComputeEncoder();
+                encoder.SetComputePipelineState(pipeline);
+                encoder.SetTexture(MetalStage.Compute, view, 0);
+                encoder.SetBuffer(MetalStage.Compute, buffer, 0, 0);
+                encoder.DispatchThreads(
+                    new MtlSize { Width = Side, Height = height, Depth = 1 }, new MtlSize { Width = 16, Height = 16, Depth = 1 });
+                encoder.EndEncoding();
+                Harness.Submit();
+                Harness.Begin();
+            }
+            finally
+            {
+                MetalNative.SendVoid(pipeline, MetalNative.Selector("release"));
+            }
+
+            return Harness.Read(buffer, 0, size);
         }
 
         public void Dispose()

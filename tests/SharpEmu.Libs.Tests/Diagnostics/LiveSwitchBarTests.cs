@@ -19,4 +19,22 @@ public sealed class LiveSwitchBarTests
     [InlineData("100001", 64)]
     public void ABarKeepsItsDefaultUnlessGivenAWholeNumberInRange(string? value, int expected) =>
         Assert.Equal(expected, LiveSwitches.ParseBarEnvironment(value, 64));
+
+    [Theory]
+    [InlineData(null, 3)]
+    [InlineData("1", 1)]
+    [InlineData(" 5 ", 5)]
+    public void ACountThatStartsAtOneTakesItsRange(string? value, int expected) =>
+        Assert.Equal(expected, LiveSwitches.ParseCountEnvironment("NAME", value, unset: 3, most: 5, least: 1));
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("6")]
+    [InlineData("-1")]
+    [InlineData("two")]
+    public void ACountOutsideItsRangeIsRefused(string value)
+    {
+        Assert.Throws<InvalidOperationException>(() => LiveSwitches.ParseCountEnvironment("NAME", value, unset: 3, most: 5, least: 1));
+        Assert.Null(LiveSwitches.MeshletBuildThreads.Parse(value));
+    }
 }

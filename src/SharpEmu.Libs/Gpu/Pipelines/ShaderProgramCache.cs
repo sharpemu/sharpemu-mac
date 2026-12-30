@@ -677,7 +677,7 @@ internal sealed partial class ShaderProgramCache
         ResourceSnapshot? snapshot;
         try
         {
-            fast = ResourceMaterializer.RevalidateOrRebuildFast(stage.Resources, out snapshot);
+            fast = ResourceMaterializer.RevalidateOrRebuildFast(stage.Resources, stage.Program.Specialization, out snapshot);
         }
         catch (ResourceMaterializer.ReadProofMismatchException mismatch)
         {
@@ -707,6 +707,50 @@ internal sealed partial class ShaderProgramCache
 
         return fast;
     }
+
+    // RevalidateOrRebuild for a draw that differs from the stage's in its user data words, as many as before
+    // (ShaderPipelineCache.TryResolveGraphicsDelta): the stage a lookup of that draw makes, or null with the reason.
+    // The entry is not asked for what it is waiting to learn: the program cache state is the one the stage was made under.
+    internal ShaderStageResources? RebuildFor(in ShaderStageResources stage, uint[] userData, out ResolveDeltaRefusal refusal)
+    {
+        refusal = ResolveDeltaRefusal.Count;
+        using var kept = HLE.GuestMemory.GuestReadContext.EnterKeptStage(StageNames[(int)stage.Program!.Stage]);
+        var started = MaterializationTally.StartTiming();
+        var fast = ResourceMaterializer.RebuildFast(stage.Resources, stage.Program.Specialization, userData, _bindingWritePending, out var snapshot);
+        if (fast != ResourceMaterializer.FastRevalidation.Rebuilt)
+        {
+            MaterializationTally.Note(ResourceMaterializer.LastRevalidateRefused ? MaterializationTally.Outcome.RevalidateRefused : MaterializationTally.Outcome.KeptStale,
+                MaterializationTally.ElapsedTicks(started), stage.Resources);
+            refusal = DeltaRefusalOf(fast);
+            return null;
+        }
+
+        MaterializationTally.Note(ResourceMaterializer.LastFastOutcome, MaterializationTally.ElapsedTicks(started), snapshot!);
+        if (ReachesHeapRecords(stage, snapshot!))
+        {
+            refusal = ResolveDeltaRefusal.HeapRecords;
+            return null;
+        }
+
+        return stage with { Resources = snapshot! };
+    }
+
+    // WantsHeapRecords for a program that was not asked yet, since the stage's snapshot named too few images and this one does not.
+    internal bool ReachesHeapRecords(in ShaderStageResources stage, ResourceSnapshot snapshot) =>
+        ResourceMaterializer.FastPlanOf(stage.Resources) is { PreferredHeapRecords: false } plan && HeapRecordTableImages > 0 &&
+        snapshot.Images.Length >= HeapRecordTableImages && _host.SupportsBindlessHeap &&
+        NamedImages(plan, stage.Resources) < HeapRecordTableImages && NamedImages(plan, snapshot) >= HeapRecordTableImages;
+
+    internal static ResolveDeltaRefusal DeltaRefusalOf(ResourceMaterializer.FastRevalidation fast) =>
+        fast == ResourceMaterializer.FastRevalidation.NotFast ? ResolveDeltaRefusal.NotFast
+        : ResourceMaterializer.LastRebuildRefusal switch
+        {
+            ResourceMaterializer.RebuildRefusal.Refused => ResolveDeltaRefusal.NotFast,
+            ResourceMaterializer.RebuildRefusal.Failed => ResolveDeltaRefusal.Failed,
+            ResourceMaterializer.RebuildRefusal.Specialization => ResolveDeltaRefusal.Specialization,
+            ResourceMaterializer.RebuildRefusal.NullSlot => ResolveDeltaRefusal.NullSlot,
+            _ => ResolveDeltaRefusal.Evaluate,
+        };
 
     // Read once: the draw path asked the environment on every draw and dispatch
     // (~4 % of the Demon's Souls render thread) for a debug dump that is almost never on.
@@ -1119,8 +1163,9 @@ internal sealed partial class ShaderProgramCache
     // is the shared tier's: a materialization of its own is what the cache compares its answers with. Anything else is refused (refusal), and the caller makes the lookup under the
     // shared tier, where CompleteProgram does all of it as before. The same inputs, readers, tally and permutation choice
     // as CompleteProgram; the inputs object is this thread's own instead of the shared one.
+    // kept: whether the stage may be revalidated later, for which its materialization records a read proof.
     internal bool TryCompleteProgramUnshared(ProgramSourceEntry entry, ShaderSource source, StageCompileOptions options, ref uint pushDataCursor,
-        out ShaderProgram program, out ShaderStageResources stage, out UnsharedRefusal refusal)
+        out ShaderProgram program, out ShaderStageResources stage, out UnsharedRefusal refusal, bool kept = true)
     {
         program = default;
         stage = default;
@@ -1198,7 +1243,7 @@ internal sealed partial class ShaderProgramCache
                 if (_bindingWritePending is not null) DeviceBindingPlan.LearnPending(plan, inputs, _bindingWritePending);
                 if (fast)
                 {
-                    materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _);
+                    materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, kept, out _);
                     outcome = ResourceMaterializer.LastFastOutcome;
                 }
                 else
@@ -3699,7 +3744,7 @@ internal sealed partial class ShaderProgramCache
         CompiledShaderDump.Write(source.Label, source.Address, source.Hash, compiled, program);
         var id = Interlocked.Increment(ref _nextProgramId);
         var module = _host.CreateShaderModule(compiled, source.Stage, source.Hash, id);
-        var info = CreateProgramInfo(source, entry, resources, layout, request, compiled.InputLocationMask, compiled.FlattenedTableMinimumWords);
+        var info = CreateProgramInfo(source, entry, resources, specialization, layout, request, compiled.InputLocationMask, compiled.FlattenedTableMinimumWords);
         if (source.Stage != ShaderStage.Compute &&
             _host.GraphicsPrewarm is { } graphicsPrewarm &&
             _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var graphicsCapture))
@@ -4745,6 +4790,7 @@ internal sealed partial class ShaderProgramCache
         ShaderSource source,
         ProgramSourceEntry entry,
         SpecializedResourceInfo resources,
+        ResourceSpecialization specialization,
         BindingLayout layout,
         ShaderCompileRequest request, uint? inputLocationMask, uint flattenedTableMinimumWords = 0)
     {
@@ -4783,6 +4829,7 @@ internal sealed partial class ShaderProgramCache
 
         return new ShaderProgramInfo
         {
+            Specialization = specialization,
             Stage = source.Stage switch
             {
                 ShaderStage.Vertex => ShaderStageKind.Vertex,

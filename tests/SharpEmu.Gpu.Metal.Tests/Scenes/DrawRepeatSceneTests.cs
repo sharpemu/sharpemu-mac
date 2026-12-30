@@ -53,6 +53,7 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
     private sealed class StripeMesh
     {
         private readonly SceneRig _rig;
+        private readonly List<SceneVertex> _vertices;
         private readonly uint[] _mesh;
         private readonly ulong _vertex;
         private readonly SceneState _state;
@@ -73,6 +74,7 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
                 indices.AddRange([first, (ushort)(first + 1), (ushort)(first + 2), (ushort)(first + 2), (ushort)(first + 1), (ushort)(first + 3)]);
             }
 
+            _vertices = vertices;
             _mesh = rig.UploadMesh([.. vertices]);
             Indices = rig.Memory.Upload<ushort>([.. indices], 256);
             _vertex = rig.Program(ScenePrograms.FetchVertex);
@@ -93,6 +95,44 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
             pm4.NumInstances(1);
             pm4.IndexType(0);
         }
+
+        // The registers of draws with a pixel program and user data of the caller's.
+        public void Programs(ScenePm4 pm4, uint[] program, uint[] userData)
+        {
+            _state.VertexShader(_vertex, _mesh);
+            _state.PixelShader(_rig.Program(program), userData);
+            _state.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.IndexType(0);
+        }
+
+        // The same with a vertex program and user data of the caller's.
+        public void Programs(ScenePm4 pm4, ulong vertex, uint[] vertexUserData, uint[] program, uint[] userData)
+        {
+            _state.VertexShader(vertex, vertexUserData);
+            _state.PixelShader(_rig.Program(program), userData);
+            _state.Emit(pm4);
+            pm4.NumInstances(1);
+            pm4.IndexType(0);
+        }
+
+        // The stripes' vertices, four each, as the float4 positions of a vertex buffer.
+        public float[] Positions => [.. _vertices.SelectMany(vertex => new[] { vertex.X, vertex.Y, vertex.Z, 1f })];
+
+        // The stripes as triangle lists of six vertices each, as float4 positions.
+        public float[] ListPositions => [.. Enumerable.Range(0, Stripes).SelectMany(stripe => new[] { 0, 1, 2, 2, 1, 3 }.Select(corner => _vertices[(stripe * 4) + corner]))
+            .SelectMany(vertex => new[] { vertex.X, vertex.Y, vertex.Z, 1f })];
+
+        // Its vertex programs are primitive shaders from here on.
+        public void DrawPrimitiveShaders() => _state.PassthroughPrimitiveShader();
+
+        // The same stripes in other buffers, each quad's upper vertices at another height.
+        public uint[] MeshWithTop(float top) =>
+            _rig.UploadMesh([.. _vertices.Select((vertex, index) => index % 4 < 2 ? vertex : SceneVertex.At(_vertices[index].X, top, 0.5f, 0, 0, 0))]);
+
+        // Half a stripe: its first or its second triangle.
+        public void Triangle(ScenePm4 pm4, int stripe, int triangle) =>
+            pm4.DrawIndexed(Indices + (ulong)((stripe * 6) + (triangle * 3)) * 2, (uint)((Stripes * 6) - (stripe * 6) - (triangle * 3)), 3);
 
         // The runs over a depth target too: the colour draws of Registers, and depth-only draws with the same mesh.
         public void Depth(ulong address, CompareFunc function, bool write)
@@ -157,12 +197,15 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
 
     private static readonly Regex CounterPattern = new(@"(?<name>[a-z_]+)=(?<value>\d+)", RegexOptions.Compiled);
 
+    // What an arm refusal is made of (arm_stores_by, arm_emission_by): its names are those of refusals too.
+    private static readonly Regex SplitPattern = new(@"arm_[a-z]+_by=\([^)]*\)", RegexOptions.Compiled);
+
     // The DrawRepeat counters since the last take: repeated, candidates and each refusal by name.
     private Dictionary<string, long> TakeCounters(string what)
     {
         var report = DrawRepeat.TakeReport();
         Output.WriteLine($"{what}: {report}");
-        return CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+        return CounterPattern.Matches(SplitPattern.Replace(report, string.Empty)).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
     }
 
     private sealed class RepeatMode : IDisposable
@@ -310,6 +353,7 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
     public void TheSecondDrawRefusesTheRepeatByName(string refusal)
     {
         using var repeat = new RepeatMode(DrawRepeat.RepeatMode.On);
+        using var nonIndexed = new NonIndexedMode(refusal == "automatic" ? 0 : 1);
         using var rig = CreateRig();
         if (rig is null) return;
         var mesh = new StripeMesh(rig);

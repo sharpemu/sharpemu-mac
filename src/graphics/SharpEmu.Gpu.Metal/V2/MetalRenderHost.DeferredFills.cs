@@ -42,6 +42,8 @@ internal sealed partial class MetalRenderHost
 
     internal int DeferredFillCount => _deferredFills.Count;
 
+    bool SharpEmu.Libs.Gpu.Rendering.IRenderHost.HoldsPassFills => _deferredFills.Count != 0;
+
     internal (long Deferred, long Landings, long Early) TakeDeferredFills() =>
         (Interlocked.Exchange(ref _fillsDeferred, 0), Interlocked.Exchange(ref _deferredFillLandings, 0),
          Interlocked.Exchange(ref _deferredFillsLandedEarly, 0));
@@ -172,7 +174,10 @@ internal sealed partial class MetalRenderHost
         }
 
         if (_indexBuffer != 0 &&
-            (_indexGuestSize != 0 ? DeferredFillsTouch(_indexGuestAddress, _indexGuestSize) : DeferredFillsFrom(_indexBuffer, _indexOffset)))
+            (_indexGuestSize != 0
+                ? DeferredFillsTouch(_indexGuestAddress, _indexGuestSize) ||
+                  DeferredFillsTouch(new MetalGuestRange(_indexBuffer, _indexOffset, _indexGuestSize, 0))
+                : DeferredFillsFrom(_indexBuffer, _indexOffset)))
         {
             return true;
         }

@@ -53,6 +53,9 @@ internal sealed class MetalReadBindingMemoV2
         // The single-copy trap version the window was checked at.
         public long Trap;
 
+        // The mapping the alias was last resolved under (MetalRenderHost.MappingNow); 0 before the first hit.
+        public long Mapping;
+
         // The submission the entry last answered in (hits_new_cb).
         public ulong Serial;
 
@@ -87,6 +90,9 @@ internal sealed class MetalReadBindingMemoV2
 
     // Entries over pages no image owned whose pages were asked again, and those answered because no image was added since.
     public long OwnersAsked, OwnersStand;
+
+    // Lookups whose alias stands because the mapping is the one it was resolved under, and those that resolved it.
+    public long MappingAsked, MappingStands;
 
     // Chains whose answer was not kept: an image flushed, not a window, the window left the partition while the
     // chain ran, a range of 4 GiB or more, more than two images over the range.
@@ -220,6 +226,7 @@ internal sealed class MetalReadBindingMemoV2
             $"refused_by=(trace={RefusedTrace},unmapped={RefusedUnmapped},window={RefusedWindow},fill={RefusedFill}," +
             $"label={RefusedLabel},staged={RefusedStaged}) " +
             $"revalidated=(trap={RevalidatedTrap},image_set={RevalidatedImageSet}) owners=(asked={OwnersAsked},stand={OwnersStand}) " +
+            $"mapping=(asked={MappingAsked},stand={MappingStands}) " +
             $"window_touches={WindowTouches} " +
             $"hits_new_cb={HitsNewCommandBuffer} hits_with_pending={HitsWithPending} " +
             $"store_skip=(flushed={StoreSkipFlushed},image_many={StoreSkipImageMany},not_in_place={StoreSkipNotInPlace}," +
@@ -230,6 +237,7 @@ internal sealed class MetalReadBindingMemoV2
         RefusedTrace = RefusedUnmapped = RefusedWindow = RefusedFill = RefusedLabel = RefusedStaged = 0;
         RevalidatedTrap = RevalidatedImageSet = WindowTouches = HitsNewCommandBuffer = HitsWithPending = 0;
         OwnersAsked = OwnersStand = 0;
+        MappingAsked = MappingStands = 0;
         StoreSkipFlushed = StoreSkipNotInPlace = StoreSkipRetiredAfter = StoreSkipLarge = StoreSkipImageMany = StoreSkipStencilPlane = 0;
         return text;
     }

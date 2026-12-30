@@ -43,6 +43,8 @@ public sealed partial class RenderExecutor
         // here for a record that is recorded skipped once its targets resolved (RenderRecorder.SkippedDrawRepeatsTargets);
         // a draw that records sets the same values again as it completes its record.
         record.TargetVersion = layout.TargetVersion;
+        record.AttachmentVersion = layout.AttachmentVersion;
+        record.DepthUse = layout.DepthUse;
         record.ContextStamp = banks.ContextStamp;
         record.DynamicStamp = banks.Stamp(RegisterStamp.ContextDynamic);
         for (var index = 0; index < layout.ColorCount; index++)
@@ -260,7 +262,42 @@ public sealed partial class RenderExecutor
         RebuildTargetLayout(banks, current, color, depth, shaderInterface, programs);
         current.DepthInputs = key;
         current.DepthInputsValid = true;
+        foreach (var other in _priorLayouts ?? [])
+        {
+            if (other is not null && !ReferenceEquals(other, current) && SameAttachments(current, other))
+            {
+                current.AttachmentVersion = other.AttachmentVersion;
+                break;
+            }
+        }
+
         return current;
+    }
+
+    /// <summary>
+    /// Whether two layouts ask for the same attachments: finding and acquiring them reads the colour targets, the depth
+    /// target and its clears, and of the rest of the depth and stencil state only DepthAttachmentUse, which the recorder
+    /// compares itself. The colours are resolved from the colour registers alone, so one stamp is one set of them. Without
+    /// any attachment the rendering area comes from the scissor and the pixel stage, so no two layouts share that.
+    /// </summary>
+    internal static bool SameAttachments(DrawResolution left, DrawResolution right)
+    {
+        if (left.TargetVersion == 0 || right.TargetVersion == 0 || left.ColorStamp != right.ColorStamp || left.ColorCount != right.ColorCount)
+        {
+            return false;
+        }
+
+        if (left.Depth is not { } first || right.Depth is not { } second)
+        {
+            return left.Depth.HasValue == right.Depth.HasValue && left.ColorCount != 0;
+        }
+
+        return SameRequest(first.Target.Request, second.Target.Request) &&
+            first.Target with { Request = default } == second.Target with { Request = default } &&
+            first.State.DepthClearEnabled == second.State.DepthClearEnabled &&
+            BitConverter.SingleToUInt32Bits(first.State.DepthClearValue) == BitConverter.SingleToUInt32Bits(second.State.DepthClearValue) &&
+            first.State.StencilClearEnabled == second.State.StencilClearEnabled &&
+            first.State.StencilClearValue == second.State.StencilClearValue;
     }
 
     private DrawResolution RebuildTargetLayout(RegisterBanks banks, DrawResolution resolution,
@@ -294,6 +331,8 @@ public sealed partial class RenderExecutor
         resolution.TargetInterfaceStamp = shaderInterface;
         resolution.TargetProgramsStamp = programs;
         resolution.TargetVersion = (uint)Interlocked.Increment(ref _targetVersions);
+        resolution.AttachmentVersion = resolution.TargetVersion;
+        resolution.DepthUse = resolution.Depth is { } bound ? bound.State.Uses(bound.Target.Format) : DepthAttachmentUse.None;
         if (resolveColors || resolveDepth) resolution.Targets = resolution.Targets.Next();
         return resolution;
     }
@@ -429,8 +468,8 @@ public sealed partial class RenderExecutor
             return false;
         }
 
-        ResolveShaderPrograms(banks, ref state);
-        var stage = state.Programs.VertexInput.Stage;
+        ResolveShaderPrograms(banks, ref state, DrawTakePath.Stores);
+        var stage = state.Programs.VertexInput.StageRef;
         return stage.Program is { } program && (WritesStorageImage(program) || HasBufferWrites(stage));
     }
 
@@ -475,9 +514,9 @@ public sealed partial class RenderExecutor
 
         state.PixelActive = true;
         state.Programs = null!;
-        ResolveShaderPrograms(banks, ref state);
+        ResolveShaderPrograms(banks, ref state, DrawTakePath.Stores);
         var available = state.Programs.Available;
-        var stage = state.Programs.PixelInput.Stage;
+        var stage = state.Programs.PixelInput.StageRef;
         var writes = available && DrawWritesMemory(stage);
         state.PixelActive = writes;
         // The programs were resolved with the pixel stage on; a draw that does not store resolves them again.

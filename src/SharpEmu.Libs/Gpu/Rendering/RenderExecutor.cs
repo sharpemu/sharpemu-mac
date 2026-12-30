@@ -615,7 +615,8 @@ public sealed partial class RenderExecutor
 
         record.TargetsResolved = true;
 
-        ResolveShaderPrograms(banks, ref state, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, ref state, arguments.IndirectArgumentsAddress != 0 ? DrawTakePath.IndexedIndirect : DrawTakePath.Indexed,
+            indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 && _host.TakesTargetlessIndirectDrawArguments &&
             MayRetainTargetlessDraw(ref state))
         {
@@ -702,18 +703,12 @@ public sealed partial class RenderExecutor
 
         TraceDrawState(submitId, banks, in draw, in state);
         var indirect = arguments.OffsetSource == DrawOffsetSource.IndirectArguments;
-        // An offset the indirect packet passes in a named register is 0 in the arguments; a fetch the host replaced adds it
-        // from that register (ResolveVertexOffset(0, ...) and ResolveInstanceOffset are 0 for a program that fetches itself).
-        var vertexOffset = indirect
-            ? arguments.BaseVertex + (arguments.BaseVertexInRegister ? ResolveVertexOffset(0, state.Programs.VertexInput) : 0)
-            : ResolveVertexOffset(userConfig.IndexOffset, state.Programs.VertexInput) + arguments.BaseVertex;
+        var (vertexOffset, firstInstance) = ResolveIndexedOffsets(userConfig.IndexOffset, in arguments, state.Programs.VertexInput);
         var emission = new DrawEmission(
             true,
             vertexOffset,
             0,
-            indirect
-                ? arguments.FirstInstance + (arguments.FirstInstanceInRegister ? ResolveInstanceOffset(state.Programs.VertexInput) : 0)
-                : ResolveInstanceOffset(state.Programs.VertexInput),
+            firstInstance,
             arguments.IndirectArgumentsAddress,
             arguments.UnboundedIndexBuffer ? uint.MaxValue : arguments.IndexCount,
             triangleListIndices);
@@ -728,8 +723,8 @@ public sealed partial class RenderExecutor
             (GuestIndexType)arguments.IndexTypeAndSize is GuestIndexType.Index16 or GuestIndexType.Index32;
         record.RepeatsCpuArguments = record.RepeatableArguments && arguments.IndirectArgumentsAddress == 0;
         if (offsets is not null && !record.WritesMemory && record.WriteStages == GpuPipelineStage.None && record.State.Programs.MeshInput is null &&
-            SafeForRun(state.Programs.VertexInput.Stage.Program) &&
-            (!state.PixelActive || SafeForRun(state.Programs.PixelInput.Stage.Program)))
+            SafeForRun(state.Programs.VertexInput.StageRef.Program) &&
+            (!state.PixelActive || SafeForRun(state.Programs.PixelInput.StageRef.Program)))
         {
             record.IndirectOffsets = offsets;
             _recordedRun = true;
@@ -846,6 +841,7 @@ public sealed partial class RenderExecutor
         {
             if (arguments.IndirectArgumentsAddress != 0)
             {
+                ReadCountsForLaunch = false;
                 var cpu = TracesIndirectArguments(banks) || !CanDrawAutoIndirectOnGpu(banks, in arguments) ||
                     TriangulatesFans(banks.UserConfig);
                 var vertexOrder = !cpu && RoutesForVertexOrderRewrite(banks);
@@ -932,14 +928,7 @@ public sealed partial class RenderExecutor
 
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(bytes);
         TraceIndirectArguments(banks, submitId, arguments.IndirectArgumentsAddress, words);
-        var resolved = arguments with
-        {
-            VertexCount = words[0],
-            InstanceCount = words[1],
-            FirstVertex = words[2],
-            FirstInstance = words[3],
-            IndirectArgumentsAddress = 0,
-        };
+        var resolved = WithRecord(in arguments, words);
         var empty = resolved.VertexCount == 0 || resolved.InstanceCount == 0;
         NoteExpectedEmptyDraw(empty);
         if (empty)
@@ -1074,7 +1063,8 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        ResolveShaderPrograms(banks, ref state, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, ref state, arguments.IndirectArgumentsAddress != 0 ? DrawTakePath.AutoIndirect : DrawTakePath.Auto,
+            indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 &&
             (_host.TakesTargetlessIndirectDrawArguments
                 ? MayRetainTargetlessDraw(ref state)
@@ -1094,6 +1084,7 @@ public sealed partial class RenderExecutor
         {
             // A mesh pipeline or a rectangle list drawn as patches may be sized from the
             // counts, so they are read here, before any pass is open.
+            ReadCountsForLaunch = !IsRectangleList(banks.UserConfig.PrimitiveType);
             DrawAutoAgainWithCpuArguments(submitId, banks, in arguments, record);
             return;
         }
@@ -1118,7 +1109,7 @@ public sealed partial class RenderExecutor
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
         var rectangleList = topology == GpuPrimitiveTopology.PatchList;
-        if (rectangleList && vertexInput.Buffers.Length == 0 && vertexInput.Stage.Program?.ParameterExportMask == 0 && pixelInput.InputCount != 0)
+        if (rectangleList && vertexInput.Buffers.Length == 0 && vertexInput.StageRef.Program?.ParameterExportMask == 0 && pixelInput.InputCount != 0)
         {
             if (RenderTrace.Enabled)
             {
@@ -1142,14 +1133,8 @@ public sealed partial class RenderExecutor
         }
 
         TraceDrawState(submitId, banks, in draw, in state);
-        var indirect = arguments.OffsetSource == DrawOffsetSource.IndirectArguments;
         // As for indexed draws: a named register's offset reaches a fetch the host replaced.
-        var vertexOffset = indirect
-            ? (int)arguments.FirstVertex + (arguments.FirstVertexInRegister ? ResolveVertexOffset(0, vertexInput) : 0)
-            : ResolveVertexOffset(userConfig.IndexOffset, vertexInput) + (int)arguments.FirstVertex;
-        var firstInstance = indirect
-            ? arguments.FirstInstance + (arguments.FirstInstanceInRegister ? ResolveInstanceOffset(vertexInput) : 0)
-            : ResolveInstanceOffset(vertexInput);
+        var (firstVertex, firstInstance) = ResolveAutoOffsets(userConfig.IndexOffset, in arguments, vertexInput);
         if (TriangulatesFans(userConfig))
         {
             // The vertices are numbered from zero and the first vertex becomes the indexed
@@ -1172,7 +1157,7 @@ public sealed partial class RenderExecutor
             var wide = arguments.VertexCount > ushort.MaxValue;
             var bytes = ListIndexBytesScratch(list, wide, out var byteCount);
             var listSource = new IndexSource(true, 0, RecordIndexData(bytes, byteCount), (ulong)byteCount, wide ? GpuIndexType.Uint32 : GpuIndexType.Uint16);
-            var listEmission = new DrawEmission(true, vertexOffset, 0, firstInstance, TriangleListIndices: (uint)list.Length);
+            var listEmission = new DrawEmission(true, unchecked((int)firstVertex), 0, firstInstance, TriangleListIndices: (uint)list.Length);
             FillDraw(record, banks, in draw, ref state, GpuPrimitiveTopology.TriangleList, in listEmission, in listSource,
                 primitiveRestart: false, setBindDebug: false, setAutoDebug: true);
             TraceDrawTargets(banks, "recorded");
@@ -1183,7 +1168,7 @@ public sealed partial class RenderExecutor
         var emission = new DrawEmission(
             false,
             0,
-            (uint)vertexOffset,
+            firstVertex,
             firstInstance,
             arguments.IndirectArgumentsAddress);
         record.PacketAddress = arguments.PacketAddress;
@@ -1217,11 +1202,11 @@ public sealed partial class RenderExecutor
         var pixelInput = state.Programs.PixelInput;
         // A draw without a pixel stage takes one that only drops pixels (ShaderProgramCache.EmptyPixel).
         state.PixelActive |= pixelInput.QuadDrop != QuadDrop.None;
-        var pixelProgram = state.PixelActive ? pixelInput.Stage.Program : null;
+        var pixelProgram = state.PixelActive ? pixelInput.StageRef.Program : null;
         ReportQuadMask(context, in state);
         LearnPixelVertexOrder(banks, in state);
         var writeStages = GpuPipelineStage.None;
-        if (HasBufferWrites(vertexInput.Stage))
+        if (HasBufferWrites(vertexInput.StageRef))
         {
             writeStages |= state.Programs.MeshInput is not null ? GpuPipelineStage.MeshShaderBitExt
                 : vertexInput.Tessellation is not null ? GpuPipelineStage.TessellationEvaluationShaderBit : GpuPipelineStage.VertexShaderBit;
@@ -1229,7 +1214,7 @@ public sealed partial class RenderExecutor
 
         // Storage images and device-address stores of the fragment stage count too: a tile-based
         // host defers their pass end (RenderRecorder.NoteFragmentWrites).
-        if (state.PixelActive && DrawWritesMemory(pixelInput.Stage))
+        if (state.PixelActive && DrawWritesMemory(pixelInput.StageRef))
         {
             writeStages |= GpuPipelineStage.FragmentShaderBit;
         }
@@ -1246,13 +1231,15 @@ public sealed partial class RenderExecutor
         record.ContextStamp = banks.ContextStamp;
         record.DynamicStamp = banks.Stamp(RegisterStamp.ContextDynamic);
         record.TargetVersion = _drawResolution.TargetVersion;
+        record.AttachmentVersion = _drawResolution.AttachmentVersion;
+        record.DepthUse = _drawResolution.DepthUse;
         record.Dynamic = ResolveDynamicState(banks, in state, WrittenColorTargets(context, in state, pixelProgram), record.SubmitId, record.PacketAddress);
-        if (record.Dynamic.DepthBiasPerFace && DrawWritesMemory(vertexInput.Stage))
+        if (record.Dynamic.DepthBiasPerFace && DrawWritesMemory(vertexInput.StageRef))
         {
             // The host draws each face separately, which runs the vertex stage twice.
             throw _host.Fatal(
                 "A draw whose front and back faces take different polygon offsets writes memory from its vertex stage: " +
-                $"vertex=0x{vertexInput.Stage.Program?.Hash ?? 0:X16}.");
+                $"vertex=0x{vertexInput.StageRef.Program?.Hash ?? 0:X16}.");
         }
 
         // WritesMemory is upstream's: a buffer store, or any use of memory outside the bound buffers (a device-address read
@@ -1262,9 +1249,9 @@ public sealed partial class RenderExecutor
         // ends its pass for a store, not for a read) stays where the pass decisions are made (RenderExecutor.Adaptations,
         // RenderExecutor.Targets). The buffer descriptors of both active stages were validated above for WriteStages.
         record.WritesMemory = writeStages != GpuPipelineStage.None ||
-            UsesNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
+            UsesNonBufferMemory(vertexInput.StageRef.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
         record.WritesGuestMemory = writeStages != GpuPipelineStage.None ||
-            StoresToNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
+            StoresToNonBufferMemory(vertexInput.StageRef.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
         record.WriteStages = writeStages;
         record.SetBindDebug = setBindDebug;
         record.SetAutoDebug = setAutoDebug;
@@ -1289,7 +1276,7 @@ public sealed partial class RenderExecutor
     // The resolver worked the answer out from the decoded program and the draw's SPI_PS_INPUT_CNTL words
     // (PixelInputInfo.ReadsVertexOrder; true where it did not). No active pixel stage: nothing reads the order.
     private static bool ResolvedPixelReadsVertexOrder(in DrawState state) =>
-        state.PixelActive && state.Programs.PixelInput.Stage.Program is not null && state.Programs.PixelInput.ReadsVertexOrder;
+        state.PixelActive && state.Programs.PixelInput.StageRef.Program is not null && state.Programs.PixelInput.ReadsVertexOrder;
 
     private bool RoutesForVertexOrderRewrite(RegisterBanks banks, bool resolved, bool resolvedPixelReadsVertexOrder)
     {
@@ -1480,8 +1467,8 @@ public sealed partial class RenderExecutor
             return (int)indexOffset;
         }
 
-        var program = vertexInput.Stage.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
-        return (int)ReadUserDataScalar(program, vertexInput.Stage.Resources, program.VertexOffsetScalarRegister);
+        var program = vertexInput.StageRef.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
+        return (int)ReadUserDataScalar(program, vertexInput.StageRef.Resources, program.VertexOffsetScalarRegister);
     }
 
     public static uint ResolveInstanceOffset(VertexInputInfo vertexInput)
@@ -1491,8 +1478,8 @@ public sealed partial class RenderExecutor
             return 0;
         }
 
-        var program = vertexInput.Stage.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
-        return ReadUserDataScalar(program, vertexInput.Stage.Resources, program.InstanceOffsetScalarRegister);
+        var program = vertexInput.StageRef.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
+        return ReadUserDataScalar(program, vertexInput.StageRef.Resources, program.InstanceOffsetScalarRegister);
     }
 
     private static uint ReadUserDataScalar(ShaderProgramInfo program, ResourceSnapshot resources, int scalarRegister)
@@ -1796,7 +1783,7 @@ public sealed partial class RenderExecutor
         resolution.ValidatedUserConfigStamp = userConfigStamp;
     }
 
-    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, bool indexed = false, bool indirect = false)
+    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, DrawTakePath path, bool indexed = false, bool indirect = false)
     {
         if (state.Programs is not null)
         {
@@ -1834,7 +1821,7 @@ public sealed partial class RenderExecutor
         // Read before the take and before a resolution: a program state that moves after this read (the take checks the job's
         // against the state at the take) leaves the carry a stale stamp, so it refuses.
         var programState = ProgramState;
-        if (Prefetch is { } prefetch && prefetch.TryTakeGraphics(banks, in inputs, out var prefetched))
+        if (Prefetch is { } prefetch && prefetch.TryTakeGraphics(banks, in inputs, out var prefetched, path))
         {
             state.Programs = prefetched;
             NoteResolvedPrograms(banks, in inputs, programState, prefetched);

@@ -1443,9 +1443,9 @@ internal sealed partial class MetalImageCache
         {
             foreach (var key in _deferredDccSlices.Keys)
             {
-                if (key.Address >= address && key.Address - address < size)
+                if (key.Address >= address && key.Address - address < size && _deferredDccSlices.Remove(key))
                 {
-                    RemoveDccDeferralLocked(key.Image, key.Address);
+                    Epochs.NoteDccChanged();
                 }
             }
         }
@@ -1604,12 +1604,12 @@ internal sealed partial class MetalImageCache
         RemoveDccDeferralLocked(image, address);
     }
 
-    /// <summary>Caller holds the lock.</summary>
+    /// <summary>A lookup found the keys settled, with no clear due. Caller holds the lock.</summary>
     private void RemoveDccDeferralLocked(ResourceSlotIdentifier image, ulong address)
     {
         if (_deferredDccSlices.Remove((image, address)))
         {
-            Epochs.NoteDccChanged();
+            Epochs.NoteDccSettled();
         }
     }
 
@@ -1758,8 +1758,9 @@ internal sealed partial class MetalImageCache
         }
     }
 
-    // Ends what recorded fills leave in the range; what they leave around it stays recorded. Caller holds the lock.
-    private void CutRecordedDccFillsLocked(ulong address, ulong size)
+    // Ends what recorded fills leave in the range; what they leave around it stays recorded. settled: a lookup found their work
+    // completed; otherwise something was stored over them. Caller holds the lock.
+    private void CutRecordedDccFillsLocked(ulong address, ulong size, bool settled = false)
     {
         if (!MayHoldRecordedDccFill(address, size))
         {
@@ -1787,7 +1788,14 @@ internal sealed partial class MetalImageCache
             }
 
             RemoveRecordedDccFillLocked(start);
-            Epochs.NoteDccChanged();
+            if (settled)
+            {
+                Epochs.NoteDccSettled();
+            }
+            else
+            {
+                Epochs.NoteDccChanged();
+            }
         }
 
         foreach (var (start, fill) in around ?? [])
@@ -1868,7 +1876,7 @@ internal sealed partial class MetalImageCache
         var deferred = _deferredDccSlices.Remove((image, address), out var deferredAt);
         if (deferred)
         {
-            Epochs.NoteDccChanged();
+            Epochs.NoteDccSettled();
         }
 
         if (!TryClaimMaterializedDccLocked(image, address, size, code))
@@ -1891,13 +1899,18 @@ internal sealed partial class MetalImageCache
 
         if (late)
         {
+            MetalImageEpochs.NoteOwnChangeSettled();
             return DccClearDecision.Late;
         }
 
         // The same for a deferral, unless the surface was drawn with these keys since: that draw changed them on the console.
-        return deferred && imageWriteSequence > deferredAt.WriteSequence && (!expands || deferredAt.Drawn)
-            ? DccClearDecision.Drop
-            : DccClearDecision.Apply;
+        if (deferred && imageWriteSequence > deferredAt.WriteSequence && (!expands || deferredAt.Drawn))
+        {
+            MetalImageEpochs.NoteOwnChangeSettled();
+            return DccClearDecision.Drop;
+        }
+
+        return DccClearDecision.Apply;
     }
 
     // The clear keys host fills wrote (RecordDccFill, TryAbsorbDccFill) that no lookup has consumed, with the GPU write
@@ -2661,7 +2674,7 @@ internal sealed partial class MetalImageCache
                     {
                         // A slice whose bytes have settled has no further use for a recorded
                         // fill: from then on the guest bytes are what count.
-                        CutRecordedDccFillsLocked(address, sliceSize);
+                        CutRecordedDccFillsLocked(address, sliceSize, settled: true);
                         if (!readable)
                         {
                             TraceDcc(imageIdentifier, in request, address, sliceSize, "unreadable");
@@ -2884,6 +2897,7 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        MetalImageEpochs.NoteOwnClear();
         Interlocked.Add(ref _dccSlicesCoalesced, run.Count - 1);
         if (!ExpandFirstElements(imageIdentifier, run.First, run.Count))
         {
@@ -2945,6 +2959,7 @@ internal sealed partial class MetalImageCache
             return;
         }
 
+        MetalImageEpochs.NoteOwnClear();
         PromoteLinearView(image);
         if (image.Shape.TextureType != Mtl.TextureType3D)
         {

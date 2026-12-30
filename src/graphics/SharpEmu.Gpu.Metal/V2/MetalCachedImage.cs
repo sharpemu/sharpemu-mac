@@ -697,13 +697,20 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// <summary>
     /// The texture usage a view needs that the texture may lack: pixel-format-view for a
     /// view of another format, unless the two formats are only the sRGB and linear
-    /// variants of one format, which Metal views without it; and for a component swizzle,
-    /// which this cache makes on a texture that has it (a texture it cannot promote, such as
-    /// a compressed one, still gets a same-format swizzled view: GetOrCreateView).
+    /// variants of one format, which Metal views without it. A component swizzle needs the
+    /// usage only together with another format: a view in the texture's own format swizzles
+    /// without it (GetOrCreateView), and a colour target that a guest reads with its channels
+    /// exchanged stays compressed. A lossy texture keeps the stricter rule its creation follows
+    /// (MetalImageCache.ViewKeepsLossy).
     /// </summary>
     public ulong UsageNeededFor(in ImageViewDescription requested)
     {
         var viewFormat = MetalV2Formats.PixelFormat(requested.Format);
+        if (viewFormat == Shape.PixelFormat && !Shape.Lossy)
+        {
+            return 0;
+        }
+
         SwizzleOf(MetalV2Formats.HostMapping(requested.Format, requested.Mapping), out var identitySwizzle);
         return (viewFormat == Shape.PixelFormat || IsSrgbTwin(viewFormat)) && identitySwizzle
             ? 0

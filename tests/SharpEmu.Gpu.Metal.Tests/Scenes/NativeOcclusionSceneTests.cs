@@ -57,6 +57,8 @@ public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) 
         var seed = new ScenePm4();
         var counted = new SceneState(Size, Size).ColorTarget(0, targets[0], Size, Size);
         counted.Context[Cx.DbCountControl] = 1u << 8;
+        // The counter runs from its first use on (NativeOcclusionSceneTests.OnUse.cs).
+        Dump(seed, Query(rig));
         rig.DrawMesh(seed, counted, SceneDraws.Quad(0.1f, 1, 0, 0));
         rig.Submit(seed);
         var before = rig.Host.NativeOcclusionTotals;
@@ -158,6 +160,8 @@ public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) 
         var target = rig.ColorTarget(Size, Size);
         var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
         state.Context[Cx.DbCountControl] = 1u << 8;
+        // The counter runs from its first use on (NativeOcclusionSceneTests.OnUse.cs): a guest that reads its value resets it first.
+        Assert.True(rig.Host.ResetOcclusionCounter(0));
         var pm4 = new ScenePm4();
         rig.DrawMesh(pm4, state, SceneDraws.Quad(0.1f, 1, 0, 0));
         rig.Submit(pm4);
@@ -244,6 +248,8 @@ public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) 
         var target = rig.ColorTarget(Size, Size);
         var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
         state.Context[Cx.DbCountControl] = 1u << 8;
+        // The counter runs from its first use on (NativeOcclusionSceneTests.OnUse.cs): a guest that reads its value resets it first.
+        Assert.True(rig.Host.ResetOcclusionCounter(0));
         var graphics = new ScenePm4();
         rig.DrawMesh(graphics, state, SceneDraws.Quad(0.1f, 1, 0, 0));
         rig.Submit(graphics);

@@ -34,14 +34,13 @@ namespace SharpEmu.Gpu.Metal.V2;
 // planted changes (at most once per coalesced submission, CoalesceMaxSubmissions per buffer).
 //
 // SHARPEMU_METAL_V2_WRITE_FENCES=0 plants none and waits for whole command buffers again.
-// SHARPEMU_METAL_V2_EAGER_WRITE_FENCES=0 plants them only for blocks reads have waited on.
+// SHARPEMU_METAL_V2_EAGER_WRITE_FENCES=0 plants them only for blocks reads have waited on. On Metal 4 a signal closes the
+// native command buffer and ends the compute encoder, so a fence nobody waits for is not free there: Demon's Souls plants
+// ~78 a frame and waits on none. A live switch.
 internal sealed partial class MetalRenderHost
 {
     private static readonly bool WriteFencesDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_WRITE_FENCES") != "0";
-
-    private static readonly bool EagerWriteFencesDefault =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_EAGER_WRITE_FENCES") != "0";
 
     private static readonly nint SelNotifyListener = MetalNative.Selector("notifyListener:atValue:block:");
 
@@ -69,7 +68,7 @@ internal sealed partial class MetalRenderHost
     internal bool WriteFences { get; set; } = WriteFencesDefault;
 
     /// <summary>Whether any recorded write asks for a fence, not only one into a block a read waited on.</summary>
-    internal bool EagerWriteFences { get; set; } = EagerWriteFencesDefault;
+    internal bool EagerWriteFences { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.EagerWriteFences.Value != 0;
 
     /// <summary>Tests only: runs with the command buffer just after a fence is planted.</summary>
     internal Action<MetalCommandBuffer>? WriteFencePlantedHook { get; set; }

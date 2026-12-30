@@ -184,7 +184,8 @@ public sealed unsafe partial class MetalMeshletCacheTests
         output.WriteLine(counters);
         Assert.Contains("meshlet_fallbacks=0/0/0/0/0/1 ", counters);
         Assert.Equal((long)((ulong)fit * BigBytes.Value / Mib), Counter(counters, "meshlet_mb"));
-        Assert.Equal(0, Counter(counters, "meshlet_builds"));
+        // It was built before there was no room for it.
+        Assert.Equal(1, Counter(counters, "meshlet_builds"));
 
         // Asked again by the same submission, it is refused without another look at the indices.
         Assert.False(TryGetBig(rig, fit, (ulong)fit + 1, 0, out _));

@@ -37,6 +37,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly BufferBinding[] _vertexBindings = new BufferBinding[VertexInputInfo.MaxBuffers];
     private readonly VertexBufferRange[] _vertexRanges = new VertexBufferRange[VertexInputInfo.MaxBuffers];
     private readonly KeptPipeline _pipeline = new();
+    private readonly PipelineMemo _pipelineMemo = new();
     private readonly InPlaceDraw _inPlace = new();
     private DrawState _scratchState = DrawState.Create();
     private long _sequence;
@@ -52,12 +53,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     public static string TakeInPlaceReport() =>
         FormattableString.Invariant($"in_place={_inPlaceDraws.Take()} in_place_refused={_inPlaceRefused.Take()} ") +
         FormattableString.Invariant($"skipped_targets=(kept={_skippedKept.Take()},found={_skippedFound.Take()}) ") +
-        TakeInPlaceMissReport() + RenderExecutor.TakeTargetValueReport() +
+        TakeInPlaceMissReport() + TakeTargetReuseReport() + RenderExecutor.TakeTargetValueReport() +
         FormattableString.Invariant($"pipe_kept={_pipelineKept.Take()} ") +
-        FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
+        FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") + PipelineMemo.TakeReport() +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
-        " draw_recipes=[" + DrawRecipes.TakeReport() + "]" +
+        " draw_recipes=[" + DrawRecipes.TakeReport() + "] " + TakePointerReadReport() +
         " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") + TakeHeldReleaseReport() +
         (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
 
@@ -128,8 +129,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private ShaderProgram _replayPixelProgram;
     private bool _replayCanShareRun;
 
-    private bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept) =>
-        mismatch is 3 or 4 && _host.RebindsReplayedStages(current.Program) && StageInputMismatchAfterTable(in current, in kept) < 0;
+    // The device-address ranges of a stage count as such an input where the host binds them again (RenderRecorder.PointerReads).
+    private bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept)
+    {
+        var rangesRebound = ReplaysPointerReads;
+        return (mismatch is 3 or 4 || (mismatch == 6 && rangesRebound)) && _host.RebindsReplayedStages(current.Program) &&
+            StageInputMismatchAfterTable(in current, in kept, rangesRebound) < 0;
+    }
 
     private static readonly string[] ReplayMissNames =
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
@@ -192,6 +198,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         public ulong ContextStamp;
         public ulong DynamicStamp;
         public uint TargetVersion;
+        public uint AttachmentVersion;
+        // What the depth attachment was acquired for, and the proofs that carried the targets since (RenderRecorder.TargetReuse.cs).
+        public DepthAttachmentUse DepthUse;
+        public ReuseProof Proofs;
         public ulong VertexProgram;
         public ulong PixelProgram;
         public bool PixelActive;
@@ -241,11 +251,22 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         // A host that reuses targets across programs (ReusesTargetsAcrossPrograms, Metal) keys reuse on the target
-        // registers' values alone (the target version): any other value acquires again, since its acquisition reads
-        // registers the resolution does not keep (stencil masks, the target mask). With SHARPEMU_INPLACE_BY_TARGETS=0
+        // registers' values alone (the target version). Another version with the same attachments repeats them when only
+        // the depth and stencil state moved (RepeatsAcrossDepthState); any other acquires again. With SHARPEMU_INPLACE_BY_TARGETS=0
         // the draw repeats the previous targets only when its context, dynamic state, targets and programs are the
         // previous draw's.
         var wideReuse = RenderExecutor.WideTargetReuse && _host.ReusesTargetsAcrossPrograms;
+        if (wideReuse && record.TargetVersion != kept.TargetVersion && RepeatsAcrossDepthState(record, kept, countMiss))
+        {
+            restoreMask = RestoreMaskOf(record, kept);
+            return true;
+        }
+
+        if (wideReuse && record.TargetVersion == kept.TargetVersion)
+        {
+            restoreMask = RestoreMaskOf(record, kept);
+        }
+
         if (wideReuse || !InPlaceByTargets)
         {
             return (record.TargetVersion == kept.TargetVersion &&
@@ -362,7 +383,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
-    private bool TryRestoreAttachments(ref DrawState state)
+    private bool TryRestoreAttachments(ResolvedDraw record, ref DrawState state)
     {
         var kept = _inPlace;
         if (state.ColorCount != kept.AcquiredCount || _host.DrawScope != kept.Token)
@@ -370,9 +391,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return false;
         }
 
+        // Without attachments the rendering area is the draw's own scissor, which no target version covers.
+        if (state.ColorCount == 0 && !state.Depth.HasTarget)
+        {
+            return false;
+        }
+
         for (var index = 0; index < state.ColorCount; index++)
         {
             if (state.Colors[index].Slot != kept.Slots[index])
+            {
+                return false;
+            }
+        }
+
+        if (kept.Proofs != ReuseProof.None && VerifiesKeptTargets)
+        {
+            if (!VerifyAcquiredTargets(record, in state))
             {
                 return false;
             }
@@ -471,11 +506,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // the draw's own bindings can have replaced a target since (HoldsImage).
         var token = _host.DrawScope;
         kept.Valid = token.IsActive && (token == kept.Token || HoldsFoundTargets());
+        if (token != kept.Token)
+        {
+            // What moved the scope since the acquisition may have read or taken what an earlier draw wrote, so only what this
+            // draw asks for still stands.
+            kept.DepthUse &= record.DepthUse;
+        }
+
         kept.Token = token;
         kept.DroppedBy = kept.Valid ? InPlaceDrop.None : InPlaceDrop.NoPass;
         kept.ContextStamp = record.ContextStamp;
         kept.DynamicStamp = record.DynamicStamp;
         kept.TargetVersion = record.TargetVersion;
+        kept.AttachmentVersion = record.AttachmentVersion;
         kept.VertexProgram = state.Programs.Vertex.Id;
         kept.PixelProgram = state.Programs.Pixel.Id;
         kept.PixelActive = state.PixelActive;
@@ -696,7 +739,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 break;
             case ResolvedDrawKind.Draw:
             {
+                _verifyAcquisitionScope = null;
                 var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope, out var restoreMask);
+                if (inPlace && _inPlace.Proofs != ReuseProof.None && VerifiesKeptTargets)
+                {
+                    DrawState.CopyBound(ref _verifyAcquired, in state);
+                    RestoreFoundTargets(ref _verifyAcquired, restoreMask);
+                    inPlace = VerifyFoundTargets(record, in state, in _verifyAcquired);
+                }
+
                 if (inPlace)
                 {
                     RestoreFoundTargets(ref state, restoreMask);
@@ -704,8 +755,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 else
                 {
                     DropInPlace(InPlaceDrop.Refound);
-                    FindTargets(ref state);
+                    var adjusted = FindTargets(ref state);
                     NoteFoundTargets(record.State, ref state);
+                    _inPlace.AdjustedTargets |= adjusted;
                 }
 
                 RecordDrawCommands(record, ref state, inPlace, out issuedRun);
@@ -757,11 +809,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void SetDebugInformation(in DebugInformation debug) =>
         _host.SetDebugInformation(debug.Operation, debug.SubmitId, debug.Argument0, debug.Argument1, debug.Argument2, debug.Argument3, debug.Argument4);
 
-    private void FindTargets(ref DrawState state)
+    // Returns the targets the find left other than they were asked for (InPlaceDraw.AdjustedTargets). Compared here, where both
+    // are at hand: the state is the record's own on a host that reuses targets across programs, so nobody has them later.
+    private uint FindTargets(ref DrawState state)
     {
+        var adjusted = 0u;
         for (var index = 0; index < state.ColorCount; index++)
         {
-            FindColorTarget(ref state.Colors[index], exactFormat: false);
+            if (FindColorTarget(ref state.Colors[index], exactFormat: false))
+            {
+                adjusted |= 1u << index;
+            }
         }
 
         if (state.DepthResolved)
@@ -771,21 +829,34 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var request = target.Request;
             var extent = new GpuExtent2D(target.Width, target.Height);
             depth.Image = _host.FindAttachment(ref request, ref extent, exactFormat: false);
+            if (extent.Width != target.Width || extent.Height != target.Height || !IdenticalAttachmentRequest(target.Request, request))
+            {
+                adjusted |= DepthTargetBit;
+            }
+
             depth.Target = depth.Target with { Target = target with { Request = request, Width = extent.Width, Height = extent.Height } };
             _host.BindRenderTarget(depth.Image);
         }
+
+        return adjusted;
     }
 
-    private void FindColorTarget(ref ColorTargetState target, bool exactFormat)
+    // True when the request that found the image is not the one that was asked.
+    private bool FindColorTarget(ref ColorTargetState target, bool exactFormat)
     {
         var request = target.Resolution.Request;
         var extent = target.Resolution.Extent;
         target.Image = _host.FindAttachment(ref request, ref extent, exactFormat);
+        ref readonly var asked = ref target.Resolution;
+        var adjusted = asked.Extent.Width != extent.Width || asked.Extent.Height != extent.Height ||
+            asked.BaseMipLevel != request.View.BaseLevel || asked.BaseArrayLayer != request.View.BaseLayer ||
+            !IdenticalAttachmentRequest(asked.Request, request);
         target.Resolution = target.Resolution with
         {
             Request = request, Extent = extent, BaseMipLevel = request.View.BaseLevel, BaseArrayLayer = request.View.BaseLayer,
         };
         _host.BindRenderTarget(target.Image);
+        return adjusted;
     }
 
     private void ResolveMultisample(ResolvedDraw record)
@@ -836,9 +907,22 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void SetDrawDebugPhase(ulong submitId, in DrawCall draw, uint phase) =>
         _host.SetDebugInformation(draw.Operation, submitId, phase, draw.Count, 0, draw.InstanceCount, draw.FirstInstance);
 
+    private static readonly ShaderStageResources NoStage;
+
+    // The pixel stage of a draw that has one, otherwise the empty stage. Where it is, not a copy (PixelInputInfo.StageRef).
+    private static ref readonly ShaderStageResources PixelStageOf(bool active, PixelInputInfo pixelInput)
+    {
+        if (active)
+        {
+            return ref pixelInput.StageRef;
+        }
+
+        return ref NoStage;
+    }
+
     private IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
-        var bindings = _host.PrepareBindings(stage);
+        var bindings = _host.PrepareBindings(in stage);
         NoteSampledTextures(stage);
         return bindings;
     }
@@ -894,6 +978,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         issuedRun = false;
         _recipeToLearn = null;
         _recipeExpected = false;
+        _replayExpected = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawResourcePreparation);
         var submitId = record.SubmitId;
         var draw = record.Draw;
@@ -928,14 +1013,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         // The draw samples or loads an image a deferred fragment store of the open pass wrote.
-        ReleaseFragmentWritesForImageReads(vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null);
+        ReleaseFragmentWritesForImageReads(vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput));
         CheckDrawAgainstHeldStores(record, ref state);
 
-        TraceTargetWriters(ref state, pixelInput.Stage.Program?.Hash ?? 0, vertexInput.Stage);
-        TraceBlendState(ref state, context, pixelInput.Stage.Program?.Hash ?? 0);
+        TraceTargetWriters(ref state, pixelInput.StageRef.Program?.Hash ?? 0, vertexInput.StageRef);
+        TraceBlendState(ref state, context, pixelInput.StageRef.Program?.Hash ?? 0);
         if (state.PixelActive && (RenderExecutor.SkippedPixelPrograms.Count != 0 || RenderExecutor.LiveSkips.Enabled) &&
-            (RenderExecutor.SkippedPixelPrograms.Contains(pixelInput.Stage.Program?.Hash ?? 0) ||
-             RenderExecutor.LiveSkips.Contains(pixelInput.Stage.Program?.Hash ?? 0)))
+            (RenderExecutor.SkippedPixelPrograms.Contains(pixelInput.StageRef.Program?.Hash ?? 0) ||
+             RenderExecutor.LiveSkips.Contains(pixelInput.StageRef.Program?.Hash ?? 0)))
         {
             IndexedDrawTrace.Write(record.IndexedTrace, "skipped-by-request", submitId, record.PacketAddress);
             return;
@@ -950,9 +1035,21 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var pixelTable = false;
         var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput, in emission,
             out vertexTable, out pixelTable);
+        // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, or a draw checked as a repeat or a delta: it takes the full path, which is
+        // compared with its replay.
+        var readsPointers = ReplaysPointerReads && ReadsPointers(in vertexInput.StageRef, in PixelStageOf(state.PixelActive, pixelInput));
+        var verifiesPointers = readsPointers && VerifiesPointerReads;
+        var verifiesReplay = replayCandidate && verifiesPointers;
+        if (_comparesReplay)
+        {
+            _replayComparison = new ReplayComparison(_host.CurrentItemSequence, replayCandidate, vertexTable, pixelTable);
+            verifiesReplay = replayCandidate;
+        }
+
+        replayCandidate &= !verifiesReplay;
         // One that repeats an earlier draw instead of the last (DrawRecipes) is drawn the same way, for the same reasons.
-        var recipe = replayCandidate || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
-        var expectedRecipe = DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify ? recipe : null;
+        var recipe = replayCandidate || verifiesReplay || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
+        var expectedRecipe = DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify || verifiesPointers ? recipe : null;
         if (expectedRecipe is not null)
         {
             recipe = null;
@@ -961,7 +1058,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         replayCandidate |= recipe is not null;
         var preludeScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawReplayPrelude);
         if (!replayCandidate &&
-            !MayLeaveOutBeforeAcquiring(record, ref state, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : null,
+            !MayLeaveOutBeforeAcquiring(record, ref state, vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput),
                 meshInput is not null && emission.IndirectArgumentsAddress != 0))
         {
             // The draw will wait for its pipeline: its programs' compiles are waited for here,
@@ -970,18 +1067,18 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _host.AwaitProgramsBeforePreparation(state.Programs.Vertex, state.PixelActive ? state.Programs.Pixel : default);
         }
 
-        if (state.PixelActive && (pixelInput.Stage.Program?.UsesDeviceAddresses ?? false))
+        if (state.PixelActive && (pixelInput.StageRef.Program?.UsesDeviceAddresses ?? false))
         {
-            _host.BeforeDeviceAddressPreparation([vertexInput.Stage, pixelInput.Stage]);
+            _host.BeforeDeviceAddressPreparation([vertexInput.StageRef, pixelInput.StageRef]);
         }
-        else if (vertexInput.Stage.Program?.UsesDeviceAddresses ?? false)
+        else if (vertexInput.StageRef.Program?.UsesDeviceAddresses ?? false)
         {
-            _host.BeforeDeviceAddressPreparation([vertexInput.Stage]);
+            _host.BeforeDeviceAddressPreparation([vertexInput.StageRef]);
         }
 
         if (_host.OwesStoresBeforePreparation)
         {
-            LandOwedStoresBeforeDraw(record, ref state, vertexInput, pixelInput.Stage, in indexSource, in emission);
+            LandOwedStoresBeforeDraw(record, ref state, vertexInput, pixelInput.StageRef, in indexSource, in emission);
         }
 
         preludeScope.Dispose();
@@ -1008,8 +1105,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replayClassifier?.Classify(
             new DrawReplayClassifier.Snapshot
             {
-                Vertex = vertexInput.Stage,
-                Pixel = state.PixelActive ? pixelInput.Stage : default,
+                Vertex = vertexInput.StageRef,
+                Pixel = PixelStageOf(state.PixelActive, pixelInput),
                 PixelActive = state.PixelActive,
                 VertexBuffers = vertexInput.Buffers,
                 VertexAttributes = vertexInput.Attributes,
@@ -1022,17 +1119,22 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             },
             meshInput is not null || indirectMesh is not null ? "mesh"
             : record.Kind != ResolvedDrawKind.Draw ? "kind"
-            : record.WritesMemory ? "writes"
+            : StoresMemory(record) ? "writes"
             : record.WriteStages != GpuPipelineStage.None ? "stores"
             : record.IndirectOffsets is not null ? "indirect_offsets"
             : record.IndexedTrace is not null ? "trace"
             : vertexInput.Tessellation is not null ? "tessellation"
             : null,
-            static program => UnreplayableReason(program, ignoreFlattenedTable: true));
+            static program => UnreplayableReason(program, ignoreFlattenedTable: true, ignorePointerReads: LiveSwitches.DrawReplayPointerReads.Value != 0));
 
         if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw, vertexTable, pixelTable, recipe))
         {
             issuedRun = record.IndirectOffsets is not null;
+            if (readsPointers)
+            {
+                _pointerReplays.Increment();
+            }
+
             return;
         }
 
@@ -1041,11 +1143,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             ExpectRecipe(expectedRecipe, in state, vertexInput, pixelInput);
         }
 
+        if (verifiesReplay)
+        {
+            ExpectReplay(in state, vertexInput, pixelInput, vertexTable, pixelTable);
+        }
+
         _replayValid = false;
         var meshVertexCount = draw.Count;
         var sharedGroupCount = 0u;
         if (MeshDrawTrace.Active)
-            MeshDrawTrace.Write("programs", $"mesh={meshInput is not null} vertexHash=0x{vertexInput.Stage.Program?.Hash:X16} pixelHash=0x{pixelInput.Stage.Program?.Hash:X16} pixelActive={state.PixelActive}");
+            MeshDrawTrace.Write("programs", $"mesh={meshInput is not null} vertexHash=0x{vertexInput.StageRef.Program?.Hash:X16} pixelHash=0x{pixelInput.StageRef.Program?.Hash:X16} pixelActive={state.PixelActive}");
         if (meshInput is not null)
         {
             if (topology is not (GpuPrimitiveTopology.PointList or GpuPrimitiveTopology.LineList or GpuPrimitiveTopology.TriangleList or GpuPrimitiveTopology.TriangleStrip))
@@ -1100,8 +1207,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             // The programs may be kept for other draws: the mesh parameters of this draw go on a copy.
-            var localDataPool = vertexInput.Stage.Program is { Bindings.UsesMeshLocalDataPool: true } ? _host.GetMeshLocalDataPool() : 0;
-            var meshStage = vertexInput.Stage with
+            var localDataPool = vertexInput.StageRef.Program is { Bindings.UsesMeshLocalDataPool: true } ? _host.GetMeshLocalDataPool() : 0;
+            var meshStage = vertexInput.StageRef with
             {
                 MeshDraw = (indirectMesh is null
                     ? new MeshDrawParameters(indexGroups.GroupCount != 0 ? meshInput.Geometry.SharedVertexCapacity | (meshInput.Geometry.SharedPrimitiveCapacity << 16) : meshVertexCount,
@@ -1114,9 +1221,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         // The kept programs serve other draws: this draw's object id and quad coverage go on a copy of the stage.
-        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true } or { UsesQuadCoverage: true })
+        if (state.PixelActive && pixelInput.StageRef.Program?.Bindings is { UsesObjectId: true } or { UsesQuadCoverage: true })
         {
-            var drawStage = pixelInput.Stage with { ObjectId = record.ObjectId, QuadCoverage = record.QuadCoverage };
+            var drawStage = pixelInput.StageRef with { ObjectId = record.ObjectId, QuadCoverage = record.QuadCoverage };
             pixelInput = pixelInput.WithoutStage();
             pixelInput.Stage = drawStage;
         }
@@ -1125,8 +1232,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         IPreparedBindings? pixelBindings;
         try
         {
-            vertexBindings = PrepareBindings(vertexInput.Stage);
-            pixelBindings = state.PixelActive ? PrepareBindings(pixelInput.Stage) : null;
+            vertexBindings = PrepareBindings(vertexInput.StageRef);
+            pixelBindings = state.PixelActive ? PrepareBindings(pixelInput.StageRef) : null;
         }
         catch (DrawImageTypeMismatchException rejection)
         {
@@ -1146,8 +1253,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return;
         }
 
-        var vertexProgram = vertexInput.Stage.Program ?? throw _host.Fatal("The vertex stage has no program.");
-        var pixelProgram = pixelBindings is null ? null : pixelInput.Stage.Program ?? throw _host.Fatal("The pixel stage has no program.");
+        var vertexProgram = vertexInput.StageRef.Program ?? throw _host.Fatal("The vertex stage has no program.");
+        var pixelProgram = pixelBindings is null ? null : pixelInput.StageRef.Program ?? throw _host.Fatal("The pixel stage has no program.");
         if (vertexProgram.UsesDeviceAddresses || (pixelProgram?.UsesDeviceAddresses ?? false))
         {
             _host.PrepareDeviceAddresses();
@@ -1182,7 +1289,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 : default;
         }
         RenderExecutor.DropUnwrittenColorTargets(context, ref state, pixelProgram);
-        var reusedAttachments = inPlace && TryRestoreAttachments(ref state);
+        var reusedAttachments = inPlace && TryRestoreAttachments(record, ref state);
         if (reusedAttachments)
         {
             _inPlaceDraws.Increment();
@@ -1195,7 +1302,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             _renderingIsKept = false;
-            state.Rendering = AcquireAttachments(context, ref state);
+            if (!TakeVerifiedAcquisition(ref state))
+            {
+                AcquireAttachments(context, ref state);
+            }
+
+            NoteAcquiredTargets(record);
         }
 
         // An owner bound above can be merged by a later stage or acquisition; bind and acquire the buffers again
@@ -1235,7 +1347,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var setup =
                 $"raster={state.Rendering.Samples} color={(state.Rendering.ColorSamples != 0 ? state.Rendering.ColorSamples : state.Rendering.SubstitutedColorSamples != 0 ? state.Rendering.SubstitutedColorSamples : state.Rendering.Samples)} " +
                 $"colors={state.ColorCount} depth={state.Depth.HasTarget} extent={state.Rendering.Width}x{state.Rendering.Height} " +
-                $"ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"ps=0x{(state.PixelActive ? pixelInput.StageRef.Program?.Hash ?? 0 : 0):X16} " +
                 $"ps.sampleInputs={(state.PixelActive && pixelInput.SampleShading)} " +
                 $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
                 $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
@@ -1261,7 +1373,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             var mixedDraw =
                 $"mixed-sample draw: color={Math.Max(state.Rendering.ColorSamples, state.Rendering.SubstitutedColorSamples)} raster={state.Rendering.Samples} " +
-                $"vs=0x{vertexInput.Stage.Program?.Hash ?? 0:X16} ps=0x{(state.PixelActive ? pixelInput.Stage.Program?.Hash ?? 0 : 0):X16} " +
+                $"vs=0x{vertexInput.StageRef.Program?.Hash ?? 0:X16} ps=0x{(state.PixelActive ? pixelInput.StageRef.Program?.Hash ?? 0 : 0):X16} " +
                 $"colors={state.ColorCount} extent={state.Rendering.Width}x{state.Rendering.Height} " +
                 $"topology={record.Topology} indexed={emission.Indexed} " +
                 $"depthTest={state.Depth.HasTarget} " +
@@ -1288,7 +1400,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // pipeline compiles is left out here, before anything of it is recorded: what came before
         // only bound state the record's ResetBindings drops, and uploaded what it reads.
         if (!ResolvePipeline(record, ref state, vertexInput, state.PixelActive ? pixelInput : null,
-                pixelBindings is not null ? pixelInput.Stage : null, indirectMesh is not null, out var pipeline))
+                PixelStageOf(pixelBindings is not null, pixelInput), indirectMesh is not null, out var pipeline))
         {
             DropInPlace(InPlaceDrop.Compiling);
             IndexedDrawTrace.Write(record.IndexedTrace, "pipeline-compiling", submitId, record.PacketAddress);
@@ -1337,6 +1449,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         Span<IPreparedBindings> stages = pixelBindings is null ? [vertexBindings] : [vertexBindings, pixelBindings];
         _host.CommitBindings(GpuBindPoint.Graphics, in pipeline, stages);
         VerifyRecipe(in state);
+        VerifyReplay(in state);
         if (indexBuffer.Size != 0)
         {
             _host.BindIndexBuffer(indexBuffer.Binding, indexBuffer.Type);
@@ -1443,7 +1556,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             // wait for the first consumer (ReleaseFragmentWrites).
             writeStages &= ~GpuPipelineStage.FragmentShaderBit;
             var firstStores = !StoresPendInOpenPass;
-            NoteFragmentWrites(pixelInput.Stage);
+            NoteFragmentWrites(pixelInput.StageRef);
             _fragmentWritesPending = true;
             _fragmentWritesPass = _host.RenderPassSerial;
             if (firstStores)
@@ -1467,8 +1580,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
         else if (record.WriteStages != GpuPipelineStage.None)
         {
-            // Only deferred fragment stores: the pass stays open, but its targets are not kept.
-            DropInPlace(InPlaceDrop.FragmentStores);
+            // Only deferred fragment stores: the pass stays open.
+            KeepTargetsBehindStores(record, ref state);
         }
         else
         {
@@ -1520,8 +1633,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // table rule (IRenderHost.ReplaysTableDraws; the Metal host's SHARPEMU_DRAW_TABLE_REPLAY=0 turns it off): a draw
     // replays it when everything StageInputMismatch compares is equal, the table's snapshot words included, so the sealed
     // draw's upload is what the full path would upload, or when the host binds what differs again (OnlyTableInputsDiffer). Off, such draws are refused at seal as before (replay_seal_refused vertex/pixel).
+    // One that reads through device addresses does when the host binds its ranges again (RenderRecorder.PointerReads).
     private bool IsDrawReplayable(ShaderProgramInfo? program) =>
-        IsReplayable(program) || (_host.ReplaysTableDraws && IsTableReplayable(program));
+        program is { UsesDeviceAddresses: true } && ReplaysPointerReads
+            ? PointerReplayRefusal(program) < 0
+            : IsReplayable(program) || (_host.ReplaysTableDraws && IsTableReplayable(program));
 
     private static bool ReadsFlattenedTable(ShaderProgramInfo? program) =>
         program?.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null;
@@ -1544,12 +1660,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     }
 
     // Why a program cannot seal a replay basis, or null.
-    private static string? UnreplayableReason(ShaderProgramInfo program, bool ignoreFlattenedTable = false)
+    // ignorePointerReads: a program that only reads through device addresses is asked about the rest.
+    private static string? UnreplayableReason(ShaderProgramInfo program, bool ignoreFlattenedTable = false, bool ignorePointerReads = false)
     {
         var layout = program.Bindings;
         return layout is null ? "no_layout"
             : layout.UsesBindlessHeap ? "bindless"
-            : program.UsesDeviceAddresses ? "device_addresses"
+            : program.UsesDeviceAddresses && !(ignorePointerReads && !program.WritesDeviceAddresses) ? "device_addresses"
             : program.CallRecordCallees.Count != 0 || layout.CallTargetCount != 0 || layout.CallArgumentCount != 0 ? "calls"
             : layout.UsesTessellationData ? "tessellation"
             : layout.UsesObjectId ? "object_id"
@@ -1566,11 +1683,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     }
 
     // StageInputMismatch's checks after the flattened table, for a stage whose table differs.
-    private static int StageInputMismatchAfterTable(in ShaderStageResources current, in ShaderStageResources kept)
+    // rangesRebound: the host binds the stage's device-address ranges again.
+    private static int StageInputMismatchAfterTable(in ShaderStageResources current, in ShaderStageResources kept, bool rangesRebound = false)
     {
         var resources = current.Resources;
         var keptResources = kept.Resources;
-        if (!ReferenceEquals(resources.DeviceAddressRanges, keptResources.DeviceAddressRanges) &&
+        if (!rangesRebound && !ReferenceEquals(resources.DeviceAddressRanges, keptResources.DeviceAddressRanges) &&
             !resources.DeviceAddressRanges.AsSpan().SequenceEqual(keptResources.DeviceAddressRanges))
         {
             return 6;
@@ -1688,22 +1806,28 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var sequence = _host.CurrentItemSequence;
         var refusal = sequence == 0 ? 7
             : record.Kind != ResolvedDrawKind.Draw ? 0
-            : record.WritesMemory ? 1
+            : StoresMemory(record) ? 1
             : record.IndexedTrace is not null ? 2
             : vertexInput.Tessellation is not null ? 3
             : !_inPlace.Valid ? 4
-            : !IsDrawReplayable(vertexInput.Stage.Program) ? 5
-            : state.PixelActive && !IsDrawReplayable(pixelInput.Stage.Program) ? 6
+            : !IsDrawReplayable(vertexInput.StageRef.Program) ? 5
+            : state.PixelActive && !IsDrawReplayable(pixelInput.StageRef.Program) ? 6
             : -1;
 
         if (refusal >= 0)
         {
             _sealRefusals[refusal].Increment();
+            if (refusal is 5 or 6)
+            {
+                NotePointerSealRefusal(vertexInput.StageRef.Program);
+                NotePointerSealRefusal(PixelStageOf(state.PixelActive, pixelInput).Program);
+            }
+
             return;
         }
 
-        _replayVertex = vertexInput.Stage;
-        _replayPixel = state.PixelActive ? pixelInput.Stage : default;
+        _replayVertex = vertexInput.StageRef;
+        _replayPixel = PixelStageOf(state.PixelActive, pixelInput);
         _replayVertexBuffers = vertexInput.Buffers;
         _replayVertexAttributes = vertexInput.Attributes;
         _replayPixelActive = state.PixelActive;
@@ -1728,7 +1852,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         vertexTable = false;
         pixelTable = false;
         var offsets = record.IndirectOffsets;
-        if ((offsets is not null && !_host.IsRecordingWorker) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+        if ((offsets is not null && !_host.IsRecordingWorker) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || StoresMemory(record) ||
             record.WriteStages != GpuPipelineStage.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
         {
             return false;
@@ -1757,16 +1881,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return ReplayMiss(23);
         }
 
-        if (StageInputMismatch(vertexInput.Stage, _replayVertex) is var vertexMismatch and >= 0)
+        if (StageInputMismatch(vertexInput.StageRef, _replayVertex) is var vertexMismatch and >= 0)
         {
-            if (!OnlyTableInputsDiffer(vertexMismatch, vertexInput.Stage, _replayVertex))
+            if (!OnlyTableInputsDiffer(vertexMismatch, vertexInput.StageRef, _replayVertex))
                 return ReplayMiss(2 + vertexMismatch);
             vertexTable = true;
         }
 
-        if (state.PixelActive && StageInputMismatch(pixelInput.Stage, _replayPixel) is var pixelMismatch and >= 0)
+        if (state.PixelActive && StageInputMismatch(pixelInput.StageRef, _replayPixel) is var pixelMismatch and >= 0)
         {
-            if (!OnlyTableInputsDiffer(pixelMismatch, pixelInput.Stage, _replayPixel))
+            if (!OnlyTableInputsDiffer(pixelMismatch, pixelInput.StageRef, _replayPixel))
             {
                 return ReplayMiss(11 + pixelMismatch);
             }
@@ -1794,8 +1918,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return ReplayMiss(0);
         }
 
-        RenderExecutor.DropUnwrittenColorTargets(record.Context, ref state, state.PixelActive ? pixelInput.Stage.Program : null);
-        if (!TryRestoreAttachments(ref state))
+        RenderExecutor.DropUnwrittenColorTargets(record.Context, ref state, state.PixelActive ? pixelInput.StageRef.Program : null);
+        if (!TryRestoreAttachments(record, ref state))
         {
             return recipe is null ? ReplayMiss(21) : RefuseRecipe(recipe, DrawRecipes.Refusal.Targets);
         }
@@ -1823,7 +1947,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 emission.Indexed ? RenderExecutor.IndexedIndirectArgumentsSize : RenderExecutor.AutoIndirectArgumentsSize, isWritten: false)
             : default;
         if (!ResolvePipeline(record, ref state, vertexInput, state.PixelActive ? pixelInput : null,
-                state.PixelActive ? pixelInput.Stage : null, indirectMesh: false, out var pipeline))
+                PixelStageOf(state.PixelActive, pixelInput), indirectMesh: false, out var pipeline))
         {
             // Left out while its pipeline compiles, as the full path leaves it out.
             DropInPlace(InPlaceDrop.Compiling);
@@ -1832,22 +1956,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return true;
         }
 
-        // A guard pass of its own would end the scope whose bindings the replay keeps.
         var guarded = emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments;
-        if (guarded && _host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, draw.Count, offsets, out var knownArguments))
-        {
-            indirectArguments = knownArguments;
-        }
-        else if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
+        if (!TryGuardInScope(in emission, draw.Count, offsets, ref indirectArguments))
         {
             return recipe is null ? ReplayMiss(24) : RefuseRecipe(recipe, DrawRecipes.Refusal.Guard);
         }
 
         var replayed = vertexTable || pixelTable
-            ? _host.TryReplayDrawTables(in pipeline, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default,
+            ? _host.TryReplayDrawTables(in pipeline, vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput),
                 state.PixelActive, vertexTable, pixelTable)
-            : _host.TryReplayDraw(in pipeline, vertexInput.Stage.Resources.UserData,
-                state.PixelActive ? pixelInput.Stage.Resources.UserData : ReadOnlySpan<uint>.Empty);
+            : _host.TryReplayDraw(in pipeline, vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput), state.PixelActive);
         if (!replayed)
         {
             return recipe is null ? ReplayMiss(22) : RefuseRecipe(recipe, DrawRecipes.Refusal.Rebind);
@@ -1858,10 +1976,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _host.BindVertexBuffers(vertexBuffers, vertexInput);
         }
 
-        NoteSampledTextures(vertexInput.Stage);
+        NoteSampledTextures(vertexInput.StageRef);
         if (state.PixelActive)
         {
-            NoteSampledTextures(pixelInput.Stage);
+            NoteSampledTextures(pixelInput.StageRef);
         }
 
         var submitId = record.SubmitId;
@@ -1933,8 +2051,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
         else if ((vertexTable || pixelTable) && _host.KeepsReboundDraw)
         {
-            _replayVertex = vertexInput.Stage;
-            _replayPixel = state.PixelActive ? pixelInput.Stage : default;
+            _replayVertex = vertexInput.StageRef;
+            _replayPixel = PixelStageOf(state.PixelActive, pixelInput);
         }
 
         _replaySequence = sequence;
@@ -1944,13 +2062,31 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _drawReplays.Increment();
         }
 
-        if (recipe is null && (ReadsFlattenedTable(vertexInput.Stage.Program) || (state.PixelActive && ReadsFlattenedTable(pixelInput.Stage.Program))))
+        if (recipe is null && (ReadsFlattenedTable(vertexInput.StageRef.Program) || (state.PixelActive && ReadsFlattenedTable(pixelInput.StageRef.Program))))
         {
             _drawTableReplays.Increment();
         }
 
         ArmRepeat(record, in state, vertexInput, pixelInput, in draw, in emission);
         return true;
+    }
+
+    // The guard of the records the GPU reads, for a draw that binds through the replay: a guard pass of its own would end the scope
+    // whose bindings the replay keeps.
+    private bool TryGuardInScope(in DrawEmission emission, uint count, uint[]? offsets, ref BufferBinding arguments)
+    {
+        if (emission.IndirectArgumentsAddress == 0 || !_host.GuardsIndirectArguments)
+        {
+            return true;
+        }
+
+        if (_host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, count, offsets, out var known))
+        {
+            arguments = known;
+            return true;
+        }
+
+        return _host.TryGuardIndirectDrawInScope(arguments, emission.Indexed, count, offsets, out arguments);
     }
 
     private static readonly bool DirectMeshIndices = Environment.GetEnvironmentVariable("SHARPEMU_DIRECT_MESH_INDICES") != "0";
@@ -2018,7 +2154,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 Console.Error.WriteLine($"[GPU][WARN] A mesh draw over the device group limits was left out ({left} so far): " +
                     $"groups={groupCount}/{mesh.Execution.MaxGroupCountX} instances={draw.InstanceCount} instance_groups={instanceGroupCount}/{mesh.Execution.MaxGroupCountY} " +
                     $"total={totalGroupCount}/{mesh.Execution.MaxGroupTotalCount} vertices={draw.Count} " +
-                    $"hash=0x{(record.State.Programs.VertexInput.Stage.Program?.Hash ?? 0ul):X16}.");
+                    $"hash=0x{(record.State.Programs.VertexInput.StageRef.Program?.Hash ?? 0ul):X16}.");
             }
 
             return;
@@ -2042,7 +2178,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // its vertex buffers (as AcquireVertexBuffers sizes them), index and indirect-argument buffers, and colour and
     // depth targets. Only while the host owes a store, so a draw pays nothing for the walk otherwise.
     private void LandOwedStoresBeforeDraw(ResolvedDraw record, ref DrawState state, VertexInputInfo vertexInput,
-        ShaderStageResources pixelStage, in IndexSource indexSource, in DrawEmission emission)
+        in ShaderStageResources pixelStage, in IndexSource indexSource, in DrawEmission emission)
     {
         var ranges = new List<(ulong Address, ulong Size)>(VertexInputInfo.MaxBuffers + 8);
         var buffers = vertexInput.Buffers;
@@ -2086,7 +2222,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             ranges.Add((depth.HtileAddress, depth.HtileSize));
         }
 
-        ReadOnlySpan<ShaderStageResources> stages = state.PixelActive ? [vertexInput.Stage, pixelStage] : [vertexInput.Stage];
+        ReadOnlySpan<ShaderStageResources> stages = state.PixelActive ? [vertexInput.StageRef, pixelStage] : [vertexInput.StageRef];
         _host.LandOwedStoresBeforePreparation(stages, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges));
     }
 
@@ -2198,7 +2334,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         foreach (var attribute in vertexInput.Attributes)
         {
             var slot = attribute.BufferIndex;
-            _host.TraceVertexBuffer(vertexInput.Stage.Program?.Hash ?? 0, attribute, buffers[slot],
+            _host.TraceVertexBuffer(vertexInput.StageRef.Program?.Hash ?? 0, attribute, buffers[slot],
                 prepared[slot], sizes[slot], acquiredBytes[slot]);
         }
 
@@ -2228,16 +2364,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     private static int _mixedSampleDepthWarned;
 
-    private RenderingState AcquireAttachments(ContextRegisters context, ref DrawState state)
+    // Makes state.Rendering in place.
+    private void AcquireAttachments(ContextRegisters context, ref DrawState state)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawAttachmentPreparation);
-        var rendering = new RenderingState
-        {
-            Width = uint.MaxValue,
-            Height = uint.MaxValue,
-            Layers = uint.MaxValue,
-            ColorAttachmentCount = state.ColorCount,
-        };
+        ref var rendering = ref state.Rendering;
+        rendering = default;
+        rendering.Width = uint.MaxValue;
+        rendering.Height = uint.MaxValue;
+        rendering.Layers = uint.MaxValue;
+        rendering.ColorAttachmentCount = state.ColorCount;
         var attachmentSamples = 0u;
         // A host with SupportsMixedDepthSamples (Metal) draws at the color's count and stands in for the depth target
         // itself, and drop-depth draws without the depth: neither goes through multisample temporaries.
@@ -2430,14 +2566,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         rendering.Samples = attachmentSamples == 0 ? 1 : attachmentSamples;
-        return rendering;
     }
 
     // The draw's pipeline, kept from the previous draw when nothing it is made from changed. False
     // when the host is still compiling it and the draw may be left out meanwhile
     // (MayLeaveOutWhileCompiling, asked only then: a ready pipeline makes the answer moot).
     private bool ResolvePipeline(ResolvedDraw record, ref DrawState state, VertexInputInfo vertexInput, PixelInputInfo? pixelInput,
-        ShaderStageResources? pixelStage, bool indirectMesh, out PipelineHandle pipeline)
+        in ShaderStageResources pixelStage, bool indirectMesh, out PipelineHandle pipeline)
     {
         var boundSlots = 0u;
         for (var index = 0; index < state.ColorCount; index++)
@@ -2471,6 +2606,35 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         _pipelineMissed.Increment();
+        var memo = LiveSwitches.PipelineMemo.Value;
+        var memoKey = default(PipelineMemoKey);
+        var memoHash = 0;
+        var remembered = default(PipelineHandle);
+        if (memo != 0 && PipelineMemo.Takes(vertexInput))
+        {
+            memoKey = PipelineMemoKey.Of(DrawState.BoundColors(ref state), in state.Depth, pixelInput, record.Context, in state.Rendering,
+                record.Topology, record.PrimitiveRestart, state.Programs.DisableBlending, state.Programs.Vertex.Id, state.Programs.Pixel.Id);
+            memoHash = memoKey.Hash();
+            if (_pipelineMemo.TryFind(in memoKey, memoHash, vertexInput, out remembered))
+            {
+                if (memo == 1)
+                {
+                    pipeline = remembered;
+                    KeepPipeline(kept, in key, in state, pipeline);
+                    return true;
+                }
+            }
+            else
+            {
+                memo = 1;
+            }
+        }
+        else
+        {
+            memo = 0;
+        }
+
+        // From here on memo is 2 only for a draw the memo answered (verify).
         if (_pipelines.TryFindGraphicsPipeline(
                 DrawState.BoundColors(ref state),
                 in state.Depth,
@@ -2487,7 +2651,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             // Built already: whether the draw could have been left out does not matter.
         }
-        else if (MayLeaveOutWhileCompiling(record, ref state, vertexInput.Stage, pixelStage, indirectMesh))
+        else if (MayLeaveOutWhileCompiling(record, ref state, in vertexInput.StageRef, in pixelStage, indirectMesh))
         {
             if (!_pipelines.TryCreateGraphicsPipeline(
                     DrawState.BoundColors(ref state),
@@ -2523,15 +2687,54 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 state.Programs.Pixel);
         }
 
+        if (memo == 2)
+        {
+            // The key holds the one input the lookup reads that another thread sets (MipStatistics.TitleUsesCounters). A
+            // difference with other words than the memo was asked with is that, and the lookup's answer is the draw's.
+            if (!remembered.Equals(pipeline) && !PipelineMemoKey.Of(DrawState.BoundColors(ref state), in state.Depth, pixelInput, record.Context,
+                    in state.Rendering, record.Topology, record.PrimitiveRestart, state.Programs.DisableBlending, state.Programs.Vertex.Id,
+                    state.Programs.Pixel.Id).Same(in memoKey))
+            {
+                PipelineMemo.NoteRaced();
+                KeepPipeline(kept, in key, in state, pipeline);
+                return true;
+            }
+
+            if (!remembered.Equals(pipeline))
+            {
+                throw _host.Fatal(
+                    $"SHARPEMU_PIPELINE_MEMO=verify: the pipeline lookup of a draw differs from the pipeline it remembered: submit={record.SubmitId} " +
+                    $"packet=0x{record.PacketAddress:X16} vertex=0x{vertexInput.StageRef.Program?.Hash ?? 0:X16} pixel=0x{pixelStage.Program?.Hash ?? 0:X16} " +
+                    $"topology={record.Topology} colors={state.ColorCount} depth={state.Depth.HasTarget}.");
+            }
+
+            PipelineMemo.NoteVerified();
+        }
+        else if (memo == 1)
+        {
+            _pipelineMemo.Keep(in memoKey, memoHash, vertexInput, pipeline);
+        }
+
+        KeepPipeline(kept, in key, in state, pipeline);
+        return true;
+    }
+
+    // The draw's pipeline for the next draw. The rendering state is compared by what a pipeline takes from it alone
+    // (SamePipelineRendering), so one that is the same there is not copied over the kept one.
+    private static void KeepPipeline(KeptPipeline kept, in PipelineKey key, in DrawState state, PipelineHandle pipeline)
+    {
         if (kept.Valid && kept.Handle.Equals(pipeline))
         {
             _pipelineSame.Increment();
         }
 
+        if (!kept.Valid || !PipelineKey.ByContent || !PipelineKey.SamePipelineRendering(in kept.Rendering, in state.Rendering, state.ColorCount))
+        {
+            kept.Rendering = state.Rendering;
+        }
+
         kept.Key = key;
-        kept.Rendering = state.Rendering;
         kept.Handle = pipeline;
         kept.Valid = true;
-        return true;
     }
 }

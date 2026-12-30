@@ -152,6 +152,11 @@ public interface IConcurrentResolveHost
     {
     }
 
+    // The same for a draw's resolution: only counted, by what refused it.
+    void NoteDrawTakeRefused()
+    {
+    }
+
     // On the render thread, once a taken resolution's assumptions were checked: the host may reuse
     // them for a later resolution.
     void ReleaseAssumptions(object assumptions)
@@ -203,7 +208,8 @@ public enum DispatchEffectKind : byte
 // from the same register banks with the same inputs; otherwise it resolves its programs itself.
 public interface IProgramPrefetch
 {
-    bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs);
+    // path: what asks, for the count of the refused.
+    bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other);
 
     // The draw running now needs no programs: its job, if it has one, is given up where the draw runs.
     void DropGraphics(RegisterBanks banks)
@@ -326,6 +332,39 @@ public sealed partial class RenderExecutor
             inputs.StartInstanceUserData,
             inputs.BaseVertexUserData,
             inputs.SampleShading);
+    }
+
+    // What the programs of a delta or a take repair are verified against (IShaderPipelineProvider.GetReferenceGraphicsPrograms).
+    // Neither is ever made for a mesh draw (TryResolveGraphicsDelta).
+    internal GraphicsPrograms ResolveReferencePrograms(RegisterBanks banks, in GraphicsProgramInputs inputs) =>
+        _pipelines.GetReferenceGraphicsPrograms(
+            banks,
+            inputs.Mapping,
+            inputs.PixelActive,
+            inputs.DepthBound,
+            inputs.DepthAspectBound,
+            inputs.StencilAspectBound,
+            inputs.TriangleList,
+            inputs.StartInstanceUserData,
+            inputs.BaseVertexUserData,
+            inputs.SampleShading);
+
+    // The programs of a draw that differs from the one last describes in its user data words alone (ResolveDelta), or null.
+    internal GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
+    {
+        if (last.Programs!.MeshInput is not null || UsesMeshExecution(banks))
+        {
+            refusal = ResolveDeltaRefusal.Kind;
+            return null;
+        }
+
+        return _pipelines.TryResolveGraphicsDelta(banks, last, out refusal);
+    }
+
+    internal GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, in GraphicsProgramInputs inputs)
+    {
+        var held = inputs;
+        return _pipelines.VerifyGraphicsDelta(banks, last, delta, () => ResolveReferencePrograms(banks, in held));
     }
 
     // A dispatch's program resolved ahead of it (ParallelProgramPrefetch), or null with the reason it cannot stand for it.

@@ -46,9 +46,10 @@ internal sealed partial class ShaderPipelineCache
     private readonly record struct TakenShape(GraphicsResolveShapes.Shape Shape, VertexLayoutMemo? Layout, ulong AttributeTable, ulong BufferTable);
 
     // The draw's programs from the shape of its registers, or null with why it is resolved in full (counted). keep: the
-    // full resolution is to be kept as the shape of these registers (StoreResolveShape).
-    private GraphicsPrograms? TryTakeResolveShape(GraphicsResolveMemo memo, RegisterBanks banks, in KeptGraphicsFlags flags, out bool keep,
-        out TakenShape source)
+    // full resolution is to be kept as the shape of these registers (StoreResolveShape). kept: the memo is to hold the answer;
+    // only then will its stages be revalidated.
+    private GraphicsPrograms? TryTakeResolveShape(GraphicsResolveMemo memo, RegisterBanks banks, in KeptGraphicsFlags flags, bool kept,
+        out bool keep, out TakenShape source)
     {
         keep = false;
         source = default;
@@ -69,6 +70,7 @@ internal sealed partial class ShaderPipelineCache
         var first = shape;
         var vertex = shape.VertexSource;
         var pixel = shape.PixelSource;
+        var proved = kept || LiveSwitches.ResolveLeanTakes.Value == 0;
         if (!SameProgram(vertex, "vertex") || (pixel is not null && !SameProgram(pixel, "pixel")))
         {
             keep = true;
@@ -133,7 +135,7 @@ internal sealed partial class ShaderPipelineCache
             var words = UserData(registers.UserScalars, registers.Resource2.UserScalarCount, probeWrittenRegisters: true, pixel.Address, "pixel",
                 ref shape.PixelUserData);
             if (!_programs.TryCompleteProgramUnshared(shape.PixelEntry!, pixel with { UserData = words }, ShapeOptions, ref pushDataCursor,
-                out pixelProgram, out pixelStage, out refused))
+                out pixelProgram, out pixelStage, out refused, proved))
             {
                 GraphicsResolveShapes.NoteStageRefused(refused);
                 return null;
@@ -156,7 +158,7 @@ internal sealed partial class ShaderPipelineCache
             ? BehindGeometryPointer(vertex, vertexWords, vertexRegisters.GeometryUserDataAddress)
             : vertex with { UserData = vertexWords };
         if (!_programs.TryCompleteProgramUnshared(shape.VertexEntry, vertexSource, ShapeOptions, ref pushDataCursor,
-            out var vertexProgram, out var vertexStage, out refused))
+            out var vertexProgram, out var vertexStage, out refused, proved))
         {
             GraphicsResolveShapes.NoteStageRefused(refused);
             return null;
@@ -176,6 +178,11 @@ internal sealed partial class ShaderPipelineCache
         var pixelInput = pixel is null ? template.PixelInput : template.PixelInput.CopyWithStage(pixelStage);
         source = new(shape, layout, attributeTable, bufferTable);
         GraphicsResolveShapes.NoteTaken();
+        if (!proved)
+        {
+            GraphicsResolveShapes.NoteUnproved();
+        }
+
         return new GraphicsPrograms(vertexInput, pixelInput)
         {
             Vertex = vertexProgram,

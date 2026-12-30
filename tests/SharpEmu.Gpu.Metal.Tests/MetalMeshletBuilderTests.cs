@@ -9,10 +9,11 @@ namespace SharpEmu.Gpu.Metal.Tests;
 public sealed class MetalMeshletBuilderTests
 {
     // Rebuilds the index stream from the buffer the way the mesh prologue reads it.
-    private static uint[] Reassemble(MeshletBuilder.Result result, uint maxVertices, uint maxPrimitives)
+    internal static uint[] Reassemble(MeshletBuilder.Result result, uint maxVertices, uint maxPrimitives)
     {
         var indices = new List<uint>();
         var nextTriangle = 0u;
+        var nextVertex = 0u;
         for (var meshlet = 0u; meshlet < result.MeshletCount; meshlet++)
         {
             var vertexOffset = result.Words[(meshlet * 4) + 0];
@@ -25,6 +26,9 @@ public sealed class MetalMeshletBuilderTests
             Assert.True(vertexCount <= maxVertices, $"meshlet {meshlet} has {vertexCount} vertices");
             Assert.True(primitiveCount <= maxPrimitives, $"meshlet {meshlet} has {primitiveCount} triangles");
             Assert.Equal(nextTriangle, firstTriangle);
+            Assert.Equal(nextTriangle, primitiveOffset);
+            Assert.Equal(nextVertex, vertexOffset);
+            nextVertex += vertexCount;
             nextTriangle += primitiveCount;
 
             for (var primitive = 0u; primitive < primitiveCount; primitive++)

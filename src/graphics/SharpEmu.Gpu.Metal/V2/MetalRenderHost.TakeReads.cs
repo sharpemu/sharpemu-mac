@@ -206,6 +206,11 @@ internal sealed partial class MetalRenderHost
         return true;
     }
 
+    // Draws' takes refused for the host's answers, by kind. The worker's.
+    private readonly long[] _drawTakeRefusals = new long[5];
+
+    void SharpEmu.Libs.Gpu.Rendering.IConcurrentResolveHost.NoteDrawTakeRefused() => _drawTakeRefusals[(int)_lastTakeRefusal.Kind]++;
+
     // Dispatches whose take was refused, by program (SHARPEMU_METAL_V2_TAKE_REFUSALS=1): how often, what for, and where last.
     private readonly Dictionary<ulong, (long Count, long[] Kinds, ulong Address, ulong Size)> _takeRefusalsByProgram = new();
     private long _takeRefusalsReported;
@@ -245,7 +250,7 @@ internal sealed partial class MetalRenderHost
     }
 
     // kept: tests of a page or line a write (writes) or an owner (owners) touches beside what was read, each of which refused
-    // the take before. refused: dispatches still refused, by what refused them.
+    // the take before. refused, draws_refused: dispatches and draws still refused, by what refused them.
     internal string TakeExactReadCounters()
     {
         var text = new System.Text.StringBuilder("take_exact_reads=(kept=[writes:");
@@ -253,6 +258,12 @@ internal sealed partial class MetalRenderHost
         for (var index = 0; index < _takeRefusals.Length; index++)
         {
             text.Append(index == 0 ? string.Empty : ",").Append(TakeRefusalNames[index]).Append(':').Append(Interlocked.Exchange(ref _takeRefusals[index], 0));
+        }
+
+        text.Append("],draws_refused=[");
+        for (var index = 0; index < _drawTakeRefusals.Length; index++)
+        {
+            text.Append(index == 0 ? string.Empty : ",").Append(TakeRefusalNames[index]).Append(':').Append(Interlocked.Exchange(ref _drawTakeRefusals[index], 0));
         }
 
         return text.Append("])").ToString();

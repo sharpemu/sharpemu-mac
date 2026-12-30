@@ -44,6 +44,8 @@ public sealed class RegisterBanks
 
     public ulong Stamp(RegisterStamp stamp) => _stamps[(int)stamp];
 
+    internal void CopyStamps(ref RegisterStampSet stamps) => stamps = _stamps;
+
     public ulong Stamp(RegisterStamp first, RegisterStamp second) => Math.Max(_stamps[(int)first], _stamps[(int)second]);
 
     public ulong Stamp(RegisterStamp first, RegisterStamp second, RegisterStamp third) =>

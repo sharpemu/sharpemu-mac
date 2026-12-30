@@ -16,7 +16,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 // and sampled in their own format (or its sRGB twin, which Metal views without the usage),
 // so an image first asked for as a colour target is created with ShaderRead |
 // RenderTarget, and gains the rest of what ShapeFor gives the format the first time a
-// shader stores to it or a view reinterprets its format. Gaining usage means a new texture
+// shader stores to it or a view reinterprets its format (exchanging channels alone is no
+// reinterpretation). Gaining usage means a new texture
 // with a device copy of the old one; the guest address and format are remembered, so an
 // image made again over the same bytes starts with the usage it needed.
 //
@@ -54,7 +55,7 @@ internal sealed partial class MetalImageCache
     /// <summary>
     /// The view the presenter samples a display surface through. Its linear format and
     /// channel exchange are a view like any other, so the texture gains the usage the view
-    /// needs first: without it Metal would hand back the surface with its swizzle dropped.
+    /// needs first: an exchange together with another format would otherwise lose the exchange.
     /// </summary>
     public nint AcquirePresentationView(ResourceSlotIdentifier imageIdentifier, in ImageViewDescription view)
     {

@@ -288,7 +288,39 @@ internal sealed class RecordingRenderHost : IRenderHost
     public DrawScopeToken Scope { get; set; }
     public bool EndScopeOnBindingCommit { get; set; }
 
+    // Runs inside a draw, behind the restore or the acquisition of its targets.
+    public Action? OnBindingCommit { get; set; }
+
     public DrawScopeToken DrawScope => Scope;
+
+    // Runs at the end of a target's lookup, and at the end of a colour target's acquisition.
+    public Action? OnFindAttachment { get; set; }
+    public Action? OnAcquireColor { get; set; }
+
+    // Off: a host that does not tell who moved its scope.
+    public bool TellsScopeMoves { get; set; } = true;
+
+    [ThreadStatic]
+    private static (long Moves, long Changes) t_scopeMoves;
+
+    public DrawScopeMoves? DrawScopeMoves =>
+        TellsScopeMoves ? new DrawScopeMoves(SharpEmu.Libs.Gpu.Rendering.DrawScopeMoves.AllOf(_movedScope ?? Scope), t_scopeMoves.Moves, t_scopeMoves.Changes) : null;
+
+    private DrawScopeToken? _movedScope;
+
+    // The calling thread moves the image state under the scope, as a lookup or a guest thread's store does.
+    public void MoveScope(bool change = true)
+    {
+        Scope = Scope with { Lookups = Scope.Lookups + 1 };
+        t_scopeMoves = (t_scopeMoves.Moves + 1, t_scopeMoves.Changes + (change ? 1 : 0));
+    }
+
+    // The calling thread ends the pass: the image state stays, the scope is gone.
+    public void EndScope()
+    {
+        _movedScope = Scope;
+        Scope = default;
+    }
 
     public bool WideTargetReuse { get; set; }
 
@@ -304,6 +336,7 @@ internal sealed class RecordingRenderHost : IRenderHost
             extent = attachment.Extent;
             request.View = request.View with { BaseLevel = attachment.Level, BaseLayer = attachment.Layer };
         }
+        OnFindAttachment?.Invoke();
         return id;
     }
 
@@ -313,6 +346,7 @@ internal sealed class RecordingRenderHost : IRenderHost
         TryWrapRing("acquire_color");
         Calls.Add($"acquire_color {target.Slot} {address:X} image={target.Image.Index}");
         var metadataClear = ColorMetadataClears.TryGetValue(address, out var clearValue);
+        OnAcquireColor?.Invoke();
         return new ColorAttachmentAcquisition(
             target.Image,
             new GpuImageHandle(0x1000 + target.Image.Index),
@@ -405,7 +439,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public Func<ShaderStageResources, Exception?>? PreparationFailure { get; set; }
 
-    public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+    public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         Assert.NotEqual(0, PreparationDepth);
         if (PreparationFailure?.Invoke(stage) is { } failure)
@@ -433,6 +467,8 @@ internal sealed class RecordingRenderHost : IRenderHost
         {
             Scope = default;
         }
+
+        OnBindingCommit?.Invoke();
     }
 
     public void SetDynamicState(in DynamicDrawState state)
@@ -724,11 +760,34 @@ internal sealed class RecordingRenderHost : IRenderHost
     // Draw replay: off unless a test asks for it, so the draws of other tests take the full path as before.
     public bool AcceptDrawReplay { get; set; }
 
+    // Whether a recorded draw may arm the repeat's template (the host cannot encode one: CheckDrawRepeat refuses).
+    public bool AcceptDrawRepeat { get; set; }
+
+    public bool ArmDrawRepeat(bool indexed) => AcceptDrawRepeat;
+
     public bool ReplaysTableDraws { get; set; }
+
+    public bool ReplaysPointerReads { get; set; }
+
+    // What CompareDrawReplay answers after ExpectDrawReplay took the draw (AcceptDrawReplay).
+    public string? ReplayDifference { get; set; }
+
+    bool IRenderHost.ExpectDrawReplay(in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive, bool vertexTable, bool pixelTable)
+    {
+        Calls.Add($"expect_replay vertex={vertexTable} pixel={pixelTable}");
+        return AcceptDrawReplay;
+    }
+
+    string? IRenderHost.CompareDrawReplay(out bool compared)
+    {
+        Calls.Add("compare_replay");
+        compared = true;
+        return ReplayDifference;
+    }
 
     void IRenderHost.SealDrawReplay() => Calls.Add("seal_draw");
 
-    bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+    bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive)
     {
         Calls.Add("replay_draw");
         return AcceptDrawReplay;
@@ -918,6 +977,22 @@ internal sealed class RecordingRenderHost : IRenderHost
 }
 
 // Hands back the configured programs and records every pipeline request.
+// A live switch at a value for the length of a test.
+internal readonly struct SwitchValue : IDisposable
+{
+    private readonly SharpEmu.HLE.Diagnostics.LiveSwitch _item;
+    private readonly int _initial;
+
+    public SwitchValue(SharpEmu.HLE.Diagnostics.LiveSwitch item, int value)
+    {
+        _item = item;
+        _initial = item.Value;
+        item.SetNow(value);
+    }
+
+    public void Dispose() => _item.SetNow(_initial);
+}
+
 internal sealed class FakePipelineProvider : IShaderPipelineProvider
 {
     internal Action<VertexStageRegisters>? BeforeGraphicsResolve { get; set; }
@@ -925,6 +1000,18 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
 
     // What the program cache's stamp reads (IShaderPipelineProvider.ProgramState); a test moves it as a re-plan does.
     public ProgramStateStamp ProgramState { get; set; }
+
+    // TryResolveGraphicsDelta: what it answers (null: refused as unsupported), and the bases it was asked with.
+    internal Func<RegisterBanks, ResolveDeltaBase, GraphicsPrograms?>? Delta { get; set; }
+
+    internal List<long> DeltasAsked { get; } = [];
+
+    public GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
+    {
+        DeltasAsked.Add(last.Index);
+        refusal = ResolveDeltaRefusal.Unsupported;
+        return Delta?.Invoke(banks, last);
+    }
 
     // What a resolution with the pixel stage off returns, when it differs from Graphics.
     public GraphicsPrograms? GraphicsWithoutPixel { get; set; }
@@ -1006,6 +1093,11 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         DrawIndexedArguments? originalIndirectIndexedDraw = null) =>
         UnsupportedGraphics.Add((vertex, context, userConfig, draw, originalIndirectIndexedDraw));
 
+    // Runs inside a pipeline lookup.
+    public Action? OnCreateGraphics { get; set; }
+
+    public PipelineHandle GraphicsHandle { get; set; } = new(0xA1, 0xB1, false);
+
     public List<RenderingState> PipelineRenderings { get; } = new();
 
     public List<(GpuPrimitiveTopology Topology, bool Restart, bool PixelActive)> PipelineRequests { get; } = new();
@@ -1061,7 +1153,8 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         PipelineRequests.Add((topology, primitiveRestartEnabled, pixelInput is not null));
         AskedPipelines.Add(Describe(colors, in depth, pixelInput, in rendering, topology, primitiveRestartEnabled, disableBlending,
             vertexProgram, pixelProgram));
-        return new PipelineHandle(0xA1, 0xB1, false);
+        OnCreateGraphics?.Invoke();
+        return GraphicsHandle;
     }
 
     // Everything of a pipeline request that reaches the pipeline key and is not read from the context registers: what draws
@@ -1356,7 +1449,7 @@ internal sealed class InputsCheckingPrefetch(IRenderHost host) : IProgramPrefetc
 
     public int Checks { get; private set; }
 
-    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
+    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other)
     {
         Checks++;
         var expected = RenderExecutor.ProgramInputsOf(banks, host.FormatSupport, host.Fatal, inputs.Indexed, inputs.StartInstanceUserData);

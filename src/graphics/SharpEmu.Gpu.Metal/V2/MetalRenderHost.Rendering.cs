@@ -2733,7 +2733,7 @@ internal sealed partial class MetalRenderHost
 
     private MetalMeshletCache? _meshletCache;
 
-    private MetalMeshletCache MeshletCache => _meshletCache ??= new MetalMeshletCache(_guestMemory, _memory);
+    private MetalMeshletCache MeshletCache => _meshletCache ??= new MetalMeshletCache(_guestMemory, _memory, _workerCrew);
 
     // The cached meshlets of the bound draw's index range, or false (counted by reason)
     // when it runs as whole-triangle subgroups.
@@ -2903,6 +2903,15 @@ internal sealed partial class MetalRenderHost
         DrawScopeEnabled && _renderingActive && !_renderEncoder.IsNull && !_imageCache.HasDeferredRefreshes
             ? new DrawScopeToken(_renderPassScope, (ulong)_imageCache.Epochs.Binding, _imageCache.ImageSetVersion)
             : default;
+
+    public DrawScopeMoves? DrawScopeMoves
+    {
+        get
+        {
+            var (moves, changes) = MetalImageEpochs.Own;
+            return new DrawScopeMoves((ulong)_imageCache.Epochs.Binding + (ulong)_imageCache.ImageSetVersion, moves, changes);
+        }
+    }
 
     // Once the stream marks a dispatch that may run beside the one before it (DispatchOverlap),
     // compute encoders open concurrent. Every dispatch then leaves a barrier pending, which the

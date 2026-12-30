@@ -23,7 +23,7 @@ internal sealed partial class MetalRenderHost
         in DepthAttachmentState depth, in ImageRequest request, Libs.Gpu.Buffers.ResourceSlotIdentifier image)
     {
         var resolution = depth.Target.Target;
-        if (!resolution.HasHtile || depth.Target.State.AttachmentWriteAspects(resolution.Format) == 0 ||
+        if (!resolution.HasHtile || (depth.Target.State.Uses(resolution.Format) & DepthAttachmentUse.WritesAspects) == 0 ||
             !HtileIsMaintained(in resolution, in request))
         {
             return;

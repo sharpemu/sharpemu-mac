@@ -184,16 +184,7 @@ internal sealed partial class MetalRenderHost
     // depth aspect keeps everything in what it calls its data, so it always answers yes.
     private static bool DepthPlaneWrites(in DepthAttachmentState depth, (uint Depth, uint Stencil) pending)
     {
-        var resolution = depth.Target.Target;
-        var state = depth.Target.State;
-        if ((ViewFormatRules.DepthAspects(resolution.Format) & GpuImageAspect.DepthBit) == 0 ||
-            (state.AttachmentWriteAspects(resolution.Format) & GpuImageAspect.DepthBit) != 0 ||
-            state.DepthWriteEnabled)
-        {
-            return true;
-        }
-
-        return pending.Depth != 0;
+        return (depth.Target.State.Uses(depth.Target.Target.Format) & DepthAttachmentUse.WritesDepthPlane) != 0 || pending.Depth != 0;
     }
 
     // The pending HTILE clears of the layers a pass renders, by plane: how many layers have one. The stencil half is asked for only
@@ -236,8 +227,7 @@ internal sealed partial class MetalRenderHost
     }
 
     internal static bool WritesAttachment(in DepthStencilState state, GpuFormat format) =>
-        !state.IsReadOnly(format) ||
-        (state.DepthWriteEnabled && (ViewFormatRules.DepthAspects(format) & GpuImageAspect.DepthBit) != 0);
+        (state.Uses(format) & DepthAttachmentUse.Writes) != 0;
 
     DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
     {
@@ -259,9 +249,7 @@ internal sealed partial class MetalRenderHost
         var metadataLayer = request.SurfaceBaseLayer;
         var renderedLayers = Math.Max(request.View.LayerCount, 1);
         // The stencil plane is claimed only by a bind that tests or writes stencil (upstream DepthTargetUse).
-        var state = depth.Target.State;
-        var usesStencil = state.StencilTestEnabled || state.StencilClearEnabled ||
-            (state.AttachmentWriteAspects(resolution.Format) & GpuImageAspect.StencilBit) != 0;
+        var usesStencil = (depth.Target.State.Uses(resolution.Format) & DepthAttachmentUse.UsesStencil) != 0;
         var loadsStencilClear = usesStencil && request.Description.Metadata.StencilCompressed;
         var pending = PendingHtileClears(in resolution, metadataLayer, renderedLayers, loadsStencilClear);
         var writes = DepthAttachmentWrites(in depth, pending);

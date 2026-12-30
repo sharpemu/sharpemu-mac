@@ -14,7 +14,7 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // in issue order of its own jobs, while the render thread interprets and records. The render thread takes a result for
 // the draw it runs only when the resolution completed, used the inputs the draw derives and still matches the host's
 // GPU-ownership state; otherwise it resolves the draw itself.
-public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
+public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 {
     public sealed class Job
     {
@@ -35,6 +35,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         internal long ResolveTicks;
         // The jobs submitted before this one.
         internal long Index;
+        // A draw's job: the job of the draw submitted right before it when only the user data differs (DeltaOf), or -1.
+        internal long DeltaOf = -1;
         // The resolver shard whose queue holds it (ResolveShards): its resolution runs under that shard's state.
         internal int Shard;
         // 0 queued, 1 resolved, 2 abandoned, 3 nothing resolved because the draw draws nothing (DrawsNothing).
@@ -85,6 +87,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             ComputeRefusal = default;
             ResolveTicks = 0;
             Index = 0;
+            DeltaOf = -1;
             Shard = 0;
             State = 0;
             Kind = 0;
@@ -322,6 +325,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         public long ResolveTicks;
         public ulong ThreadId;
         public long LastCpu = -1;
+        // The graphics job resolved last, for a delta of it. Whoever resolves the shard's job (Running) uses it.
+        public readonly ResolveDeltaBase Last = new();
     }
 
     private readonly ResolverShard[] _shards;
@@ -479,15 +484,15 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         {
             if (job.ComputeResult is { Available: true } program)
             {
-                _concurrent.ReleaseBindingsAhead(program.Input.Stage);
+                _concurrent.ReleaseBindingsAhead(program.Input.StageRef);
             }
         }
         else if (job.Programs is { Available: true } programs)
         {
-            _concurrent.ReleaseBindingsAhead(programs.VertexInput.Stage);
+            _concurrent.ReleaseBindingsAhead(programs.VertexInput.StageRef);
             if (job.Inputs.PixelActive)
             {
-                _concurrent.ReleaseBindingsAhead(programs.PixelInput.Stage);
+                _concurrent.ReleaseBindingsAhead(programs.PixelInput.StageRef);
             }
         }
 
@@ -691,7 +696,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     {
         if (RecordsForVerify)
         {
-            _gateDispatchHashes[(Volatile.Read(ref _executedGate) + 1) & (GateKindRing - 1)] = program.Input.Stage.Program?.Hash ?? 0;
+            _gateDispatchHashes[(Volatile.Read(ref _executedGate) + 1) & (GateKindRing - 1)] = program.Input.StageRef.Program?.Hash ?? 0;
         }
     }
 
@@ -775,8 +780,9 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     // A draw's job whose resolution may start once the first gate items ran, before the rest up to fullGate (dispatches
     // and collector calls only, the sink's DispatchGate) did; with gate == fullGate, Submit.
     // countsAddress: the record of a non-indexed indirect draw (Job.CountsAddress).
+    // source: given by the command thread; without it the draw is no delta (DeltaOf).
     public Job SubmitDrawAhead(RegisterBanks banks, long gate, long fullGate, bool indexed = false, int startInstanceUserData = -1,
-        ulong countsAddress = 0, Job? into = null)
+        ulong countsAddress = 0, Job? into = null, DrawJobSource source = default)
     {
         fullGate = Math.Max(gate, fullGate);
         // The command thread alone submits draws with a gate.
@@ -790,7 +796,10 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         job.FullGate = fullGate;
         job.LastCollectGate = _lastCollectGate;
         job.CountsAddress = countsAddress;
-        return Enqueue(job);
+        job.DeltaOf = DeltaOf(job, in source);
+        Enqueue(job);
+        RememberDraw(job, in source);
+        return job;
     }
 
     private Job Enqueue(Job job)
@@ -949,7 +958,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     public (long NoJob, long OtherBanks, long Compute) TakeGraphicsMissCounters() =>
         (Interlocked.Exchange(ref _takeMissNoJob, 0), Interlocked.Exchange(ref _takeMissBanks, 0), Interlocked.Exchange(ref _takeMissCompute, 0));
 
-    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
+    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other)
     {
         programs = null!;
         var job = Current;
@@ -1018,7 +1027,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             }
 
             ReleaseAssumptions(job);
-            return false;
+            // A job left empty because the draw drew nothing then was not refused: it holds nothing (State 3).
+            return job.State != 3 && TryRepairTake(job, banks, in inputs, DrawLookaheadRefusal.Abandoned, path, out programs);
         }
 
         var refusal = !job.Inputs.Equals(inputs) ? DrawLookaheadRefusal.Inputs
@@ -1066,7 +1076,12 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             }
 
             Interlocked.Increment(ref _refusedCount);
-            return false;
+            if (refusal == DrawLookaheadRefusal.Ownership)
+            {
+                _concurrent.NoteDrawTakeRefused();
+            }
+
+            return TryRepairTake(job, banks, in inputs, refusal, path, out programs);
         }
 
         Interlocked.Increment(ref _takenCount);
@@ -1113,8 +1128,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     private List<(ulong Address, uint Word, bool Clean, bool Refused)>? CensusReadsOf(GraphicsPrograms? programs) =>
         LookaheadMode == DrawLookaheadMode.Census && CensusPixelHash != 0 &&
-        programs is { Available: true } && programs.PixelInput.Stage.Program?.Hash == CensusPixelHash
-            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.Stage.Resources, clean: true)
+        programs is { Available: true } && programs.PixelInput.StageRef.Program?.Hash == CensusPixelHash
+            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.StageRef.Resources, clean: true)
             : null;
 
     private string? DescribeRefusedCleanReads(List<(ulong Address, uint Word, bool Clean, bool Refused)>? reads)
@@ -1223,8 +1238,8 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
 
     // The worker's side of the census reads: its pixel stage's reads whatever program it picked.
     private static List<(ulong Address, uint Word, bool Clean, bool Refused)>? CensusReadsOfAny(GraphicsPrograms? programs) =>
-        programs is { Available: true } && programs.PixelInput.Stage.Program is not null
-            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.Stage.Resources, clean: true)
+        programs is { Available: true } && programs.PixelInput.StageRef.Program is not null
+            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.StageRef.Resources, clean: true)
             : null;
 
     // SHARPEMU_PREFETCH_DRAW_LOOKAHEAD=verify: the worker resolves the draw as it would have without the job, and the two
@@ -1329,7 +1344,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         // =verify keeps a taken job's assumptions to its comparison (VerifyCompute), as for a draw's look-ahead.
         if (refusal == ComputeRefusal.Ownership)
         {
-            _concurrent.NoteTakeRefused(job.ComputeResult!.Input.Stage.Program?.Hash ?? 0);
+            _concurrent.NoteTakeRefused(job.ComputeResult!.Input.StageRef.Program?.Hash ?? 0);
         }
 
         var verifies = refusal == ComputeRefusal.Count && (LookaheadMode == DrawLookaheadMode.Verify || TakeVerifies(job) || ClearVerifies(job));
@@ -1650,7 +1665,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             $"alloc_b_per_job={(sampledJobs == 0 ? 0 : sampledBytes / (double)sampledJobs).ToString("F0", culture)} " +
             $"alloc_by_path=({TakeAllocationByPath()}) alloc_by_step=({TakeAllocationByStep(sampledJobs)}) " +
             $"wait_by=({TakeWaitsByKind()}) {SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakePlanningReport()} " +
-            $"resolver_cpu_ms={cpuMs.ToString("F1", culture)} {TakeShardReport(shardCpu)} " +
+            $"resolver_cpu_ms={cpuMs.ToString("F1", culture)} {TakeShardReport(shardCpu)} {ResolveDelta.TakeReport()} {TakeRepairReport()} " +
             SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakeGraphicsResolveReport();
     }
 
@@ -2059,6 +2074,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         if (job.CountsAddress != 0 && DrawsNothing(job))
         {
             Interlocked.Increment(ref _emptyJobs);
+            KeepBaseOverEmptyDraw(job);
             Settle(job, 3);
             return;
         }
@@ -2096,7 +2112,7 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
                         Interlocked.Increment(ref _computeCompilesAhead);
                     }
 
-                    _concurrent.PrepareBindingsAhead(resolved.Input.Stage, dispatch: true);
+                    _concurrent.PrepareBindingsAhead(resolved.Input.StageRef, dispatch: true);
                 }
 
                 MarkAllocation(AllocationStep.Bindings, mark);
@@ -2109,11 +2125,27 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
             }
 
             var drawMark = MarkAllocation(AllocationStep.Begin, 0);
-            job.Inputs = RenderExecutor.ProgramInputsOf(job.Banks, _host.FormatSupport, WorkerScratch.Enabled ? _fatal : _host.Fatal, job.Indexed,
-                job.StartInstanceUserData, _host.SupportsShaderStencilExport);
-            drawMark = MarkAllocation(AllocationStep.Inputs, drawMark);
+            var last = _shards[job.Shard].Last;
+            var keepsLast = ResolveDelta.Mode != ResolveDelta.DeltaMode.Off;
             job.ProgramState = _executor.ProgramState;
-            job.Programs = _executor.ResolveGraphicsPrograms(job.Banks, in job.Inputs);
+            var delta = keepsLast && job.DeltaOf >= 0 && TryResolveDelta(job, last);
+            if (!delta)
+            {
+                job.Inputs = InputsOf(job);
+                drawMark = MarkAllocation(AllocationStep.Inputs, drawMark);
+                job.ProgramState = _executor.ProgramState;
+                job.Programs = _executor.ResolveGraphicsPrograms(job.Banks, in job.Inputs);
+            }
+
+            if (keepsLast)
+            {
+                last.Keep(job.Index, job.Programs!, in job.Inputs, job.ProgramState, delta);
+            }
+            else if (last.Programs is not null)
+            {
+                last.KeepNone(job.Index);
+            }
+
             drawMark = MarkAllocation(AllocationStep.Programs, drawMark);
             if (RecordsForVerify)
             {
@@ -2140,6 +2172,11 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
         {
             // The render thread resolves the draw itself, and fails there if the error is real.
             job.Assumptions = _concurrent.EndConcurrentResolve();
+            if (job.Compute is null)
+            {
+                _shards[job.Shard].Last.KeepNone(job.Index);
+            }
+
             Interlocked.Increment(ref _abandonedCount);
             if (MaxAbandonReports > 0 && Interlocked.Increment(ref _abandonReports) <= MaxAbandonReports)
             {
@@ -2172,14 +2209,14 @@ public sealed class ParallelProgramPrefetch : IProgramPrefetch, IDisposable
     // The vertex (or mesh) stage's and the active pixel stage's binding decode, after their programs resolved.
     private void PrepareGraphicsBindingsAhead(GraphicsPrograms programs, bool pixelActive)
     {
-        if (programs.VertexInput.Stage.Program is not null)
+        if (programs.VertexInput.StageRef.Program is not null)
         {
-            _concurrent.PrepareBindingsAhead(programs.VertexInput.Stage, dispatch: false);
+            _concurrent.PrepareBindingsAhead(programs.VertexInput.StageRef, dispatch: false);
         }
 
-        if (pixelActive && programs.PixelInput.Stage.Program is not null)
+        if (pixelActive && programs.PixelInput.StageRef.Program is not null)
         {
-            _concurrent.PrepareBindingsAhead(programs.PixelInput.Stage, dispatch: false);
+            _concurrent.PrepareBindingsAhead(programs.PixelInput.StageRef, dispatch: false);
         }
     }
 

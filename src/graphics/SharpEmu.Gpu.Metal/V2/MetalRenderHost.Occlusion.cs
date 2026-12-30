@@ -28,6 +28,32 @@ internal sealed partial class MetalRenderHost
     internal bool DeferOcclusionReductions { get; set; } =
         SharpEmu.ShaderCompiler.PerfSwitches.Enabled("SHARPEMU_METAL_V2_DEFER_OCCLUSION_REDUCTIONS");
 
+    // SHARPEMU_METAL_V2_OCCLUSION_SUMS_ON_USE=0 adds up every pass's counts from the start again. By default nothing is added
+    // up until the guest first dumps, resets or reads a counter: Demon's Souls leaves counting on and asks for no count in a
+    // thousand seconds, which cost it an encoder after most render passes (~25 a frame, 0.5 ms of GPU at 1080p). The pass open
+    // at that first use counts from its own start. A counter's value then starts later than it would have, as on the console,
+    // where it starts wherever the context left it: a guest takes the difference of two dumps, or resets first. A first use
+    // that reads the running count itself is reported once.
+    internal bool OcclusionSumsOnUse { get; set; } = SharpEmu.HLE.Diagnostics.LiveSwitches.OcclusionSumsOnUse.Value != 0;
+
+    private bool _oqCounterUsed;
+    private long _oqPassesNotSummed;
+
+    /// <summary>Passes that counted before the guest first asked for a count, whose counts were not added up.</summary>
+    internal long OcclusionPassesNotSummed => _oqPassesNotSummed;
+
+    // Worker, in stream order: the guest dumps, resets or reads a counter.
+    private void NoteOcclusionCounterUsed(bool readsRunningCount)
+    {
+        if (_oqCounterUsed) return;
+        _oqCounterUsed = true;
+        if (readsRunningCount && _oqPassesNotSummed != 0)
+        {
+            Console.Error.WriteLine($"[METAL-V2][WARN] The first use of an occlusion counter reads its running count: " +
+                $"{_oqPassesNotSummed} earlier passes are not in it (SHARPEMU_METAL_V2_OCCLUSION_SUMS_ON_USE=0 adds them up).");
+        }
+    }
+
     private static ulong DumpRangeBytes(uint instanceMask, uint strideBytes)
     {
         var mask = instanceMask & 0xFF_FFFFu;
@@ -238,6 +264,11 @@ internal sealed partial class MetalRenderHost
             _oqUnusedPasses++;
             return;
         }
+        if (OcclusionSumsOnUse && !_oqCounterUsed)
+        {
+            _oqPassesNotSummed++;
+            return;
+        }
         var length = (uint)Math.Min(batch.Slot + 1, OcclusionIntervalCapacity);
         if (DeferOcclusionReductions)
         {
@@ -344,6 +375,7 @@ internal sealed partial class MetalRenderHost
         DrainDraws();
         ValidateOcclusionQueue(queueId);
         InitializeNativeOcclusion();
+        NoteOcclusionCounterUsed(readsRunningCount: false);
         NativeOcclusionBeginQueue(queueId);
         if (instanceMask == 0) return true;
         Span<DeferredLabelCopy> copies = stackalloc DeferredLabelCopy[24];
@@ -416,6 +448,7 @@ internal sealed partial class MetalRenderHost
         DrainDraws();
         ValidateOcclusionQueue(queueId);
         InitializeNativeOcclusion();
+        NoteOcclusionCounterUsed(readsRunningCount: false);
         EndEncoders(PassEndCause.Other);
         var copy = new DeferredLabelCopy(_oqBank, (ulong)CommandStreamQueue.QueueCount * sizeof(ulong),
             _oqBank, (ulong)queueId * sizeof(ulong), sizeof(ulong), 0);
@@ -438,6 +471,7 @@ internal sealed partial class MetalRenderHost
         DrainDraws();
         ValidateOcclusionQueue(queueId);
         InitializeNativeOcclusion();
+        NoteOcclusionCounterUsed(readsRunningCount: true);
         // A counter bank the GPU has not finished holds a partial count: refused, not answered, when the stop cut the wait
         // short (as every read that stands on the GPU having finished).
         if (!FlushAndWaitForGpuLanded(MetalWaitReason.Other))

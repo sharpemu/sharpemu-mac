@@ -38,7 +38,7 @@ public sealed class GameDispatchCostBenchTests(ITestOutputHelper output) : Scene
 
     // Instructions and cycles of this thread so far: unlike its CPU time, the first hardly moves with what else the machine
     // runs, the other cores' share of the caches and the clock.
-    private static unsafe (ulong Instructions, ulong Cycles) ThreadCounts()
+    internal static unsafe (ulong Instructions, ulong Cycles) ThreadCounts()
     {
         var counts = stackalloc ulong[2];
         return thread_selfcounts(1, counts, 16) == 0 ? (counts[0], counts[1]) : default;

@@ -144,6 +144,8 @@ internal sealed class ResolvedDraw
     public ulong ContextStamp;
     public ulong DynamicStamp;
     public uint TargetVersion;
+    public uint AttachmentVersion;
+    public DepthAttachmentUse DepthUse;
     public DynamicDrawState Dynamic;
     public bool WritesMemory;
     public bool WritesGuestMemory;
@@ -202,6 +204,8 @@ internal sealed class ResolvedDraw
         ContextStamp = source.ContextStamp;
         DynamicStamp = source.DynamicStamp;
         TargetVersion = source.TargetVersion;
+        AttachmentVersion = source.AttachmentVersion;
+        DepthUse = source.DepthUse;
         Dynamic = source.Dynamic;
         WritesMemory = source.WritesMemory;
         WritesGuestMemory = source.WritesGuestMemory;
@@ -264,6 +268,8 @@ internal sealed class ResolvedDraw
         ContextStamp = 0;
         DynamicStamp = 0;
         TargetVersion = 0;
+        AttachmentVersion = 0;
+        DepthUse = DepthAttachmentUse.None;
         Dynamic = default;
         WritesMemory = false;
         WritesGuestMemory = false;

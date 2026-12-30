@@ -88,8 +88,8 @@ public sealed partial class RenderExecutor
             return false;
         }
 
-        return !(state.PixelActive && DrawWritesMemory(state.Programs.PixelInput.Stage)) &&
-            !DrawWritesMemory(state.Programs.VertexInput.Stage);
+        return !(state.PixelActive && DrawWritesMemory(state.Programs.PixelInput.StageRef)) &&
+            !DrawWritesMemory(state.Programs.VertexInput.StageRef);
     }
 
     // A targetless draw whose pixel program samples images and stores nothing may be
@@ -97,8 +97,8 @@ public sealed partial class RenderExecutor
     // before flip, so a draw that stores is never deferred.
     private bool MayRetainTargetlessDraw(ref DrawState state) =>
         state.ColorCount == 0 && !state.Depth.HasTarget && state.PixelActive &&
-        state.Programs.PixelInput.Stage.Program is { Images.Length: > 0 } &&
-        !DrawWritesMemory(state.Programs.PixelInput.Stage) && !DrawWritesMemory(state.Programs.VertexInput.Stage);
+        state.Programs.PixelInput.StageRef.Program is { Images.Length: > 0 } &&
+        !DrawWritesMemory(state.Programs.PixelInput.StageRef) && !DrawWritesMemory(state.Programs.VertexInput.StageRef);
 
     private static void TraceDrawDisposition(RegisterBanks banks, in DrawCall draw, string reason)
     {
@@ -136,8 +136,8 @@ public sealed partial class RenderExecutor
     // written buffer (whatever its range), storage image or device address, or a mesh stage.
     public static bool ProgramsMayWriteMemory(GraphicsPrograms programs) =>
         programs.Available &&
-        (programs.MeshInput is not null || StageMayWriteMemory(programs.VertexInput.Stage.Program) ||
-            StageMayWriteMemory(programs.PixelInput.Stage.Program));
+        (programs.MeshInput is not null || StageMayWriteMemory(programs.VertexInput.StageRef.Program) ||
+            StageMayWriteMemory(programs.PixelInput.StageRef.Program));
 
     private static bool StageMayWriteMemory(ShaderProgramInfo? program)
     {
@@ -177,7 +177,7 @@ public sealed partial class RenderExecutor
         var programs = state.Programs;
         var context = banks.Context;
         if ((GuestPrimitiveType)banks.UserConfig.PrimitiveType != GuestPrimitiveType.TriangleStrip ||
-            context.QuadDropOf(HostSamplesOf(ref state)) != QuadDrop.None || state.ColorCount == 0 || programs.PixelInput.Stage.Program is not { Images.Length: 0 } || programs.VertexInput.Stage.Program is not { Images.Length: 0 })
+            context.QuadDropOf(HostSamplesOf(ref state)) != QuadDrop.None || state.ColorCount == 0 || programs.PixelInput.StageRef.Program is not { Images.Length: 0 } || programs.VertexInput.StageRef.Program is not { Images.Length: 0 })
         {
             return false;
         }

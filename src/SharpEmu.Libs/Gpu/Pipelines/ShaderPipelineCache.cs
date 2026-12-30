@@ -420,13 +420,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         DrawRebuilt,    // the entry rebuilt from its words revalidation
         DrawFull,       // a full graphics resolution (memo miss)
         DrawShaped,     // the programs of an earlier draw with the same registers, for this draw's user data (ResolveShapes)
+        DrawDelta,      // the programs of the draw job before it, for this draw's user data (ResolveDelta)
         ComputeKept,    // the kept compute program
         ComputeRebound, // the kept program rebound to new user data
         ComputeResolve, // a full compute resolution
         Count,
     }
 
-    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "draw_shaped", "compute_kept", "compute_rebound", "compute_resolve"];
+    internal static readonly string[] ResolvePathNames = ["other", "draw_hit", "draw_rebuilt", "draw_full", "draw_shaped", "draw_delta", "compute_kept", "compute_rebound", "compute_resolve"];
 
     [ThreadStatic]
     internal static ResolvePath t_resolvePath;
@@ -561,6 +562,42 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
         finally
         {
+            Monitor.Exit(_resolveGate);
+        }
+    }
+
+    // What a draw made from another's programs is verified against (IShaderPipelineProvider.GetReferenceGraphicsPrograms): the
+    // full resolution, which evaluates both stages from the registers and guest memory. The usual resolution would not do: a memo
+    // hit revalidates the stages the memo holds, by the read proofs and the evaluation the draw under test was just made with, so
+    // a stale stage answers "current" to both. Nothing is stored in the memo or its shapes, and what a full resolution leaves for
+    // the store after it (_lastSources, _lastShape) is put back.
+    public GraphicsPrograms GetReferenceGraphicsPrograms(
+        RegisterBanks banks,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        bool pixelActive,
+        bool depthBound,
+        bool depthAspectBound,
+        bool stencilAspectBound,
+        bool triangleList,
+        int startInstanceUserData,
+        int baseVertexUserData,
+        DrawSampleShading sampleShading)
+    {
+        EnterShared(SharedReason.Verify);
+        var vertexSource = _lastSources[(int)ShaderStage.Vertex];
+        var pixelSource = _lastSources[(int)ShaderStage.Pixel];
+        var shape = _lastShape;
+        try
+        {
+            var flags = KeptFlags(banks.Context, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
+                baseVertexUserData, sampleShading);
+            return ResolveFull(banks, targetExportMapping, flags);
+        }
+        finally
+        {
+            _lastSources[(int)ShaderStage.Vertex] = vertexSource;
+            _lastSources[(int)ShaderStage.Pixel] = pixelSource;
+            _lastShape = shape;
             Monitor.Exit(_resolveGate);
         }
     }
@@ -850,7 +887,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                         t_resolvePath = ResolvePath.DrawHit;
                     }
 
-                    return memo.Mode == ResolveMemoMode.Verify
+                    var leanVerify = LiveSwitches.ResolveLeanTakes.Value == 2;
+                    if (leanVerify && memo.Mode != ResolveMemoMode.Verify)
+                    {
+                        // Only the memo's own verify keeps the fingerprint of what it holds.
+                        fingerprint = GraphicsProgramsComparer.Fingerprint(taken!);
+                    }
+
+                    return leanVerify || memo.Mode == ResolveMemoMode.Verify
                         ? VerifyResolveMemo(memo, entry, taken!, fingerprint, banks, targetExportMapping, flags)
                         : taken!;
                 }
@@ -872,12 +916,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     }
 
                     var shapes = LiveSwitches.ResolveShapes.Value;
-                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape, out var shapeSource) is { } shaped)
+                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, kept: cacheable, out keepShape, out var shapeSource) is { } shaped)
                     {
                         GraphicsResolveMemo.NoteKeyMiss(ResolveMemoKeyMiss.UserDataOnly);
                         _graphicsShaped.Increment();
                         t_resolvePath = ResolvePath.DrawShaped;
-                        var answer = shapes == 2 || memo.Mode == ResolveMemoMode.Verify
+                        var answer = shapes == 2 || LiveSwitches.ResolveLeanTakes.Value == 2 || memo.Mode == ResolveMemoMode.Verify
                             ? VerifyResolveShape(memo, shapeSource, shaped, banks, targetExportMapping, flags)
                             : shaped;
                         // Not what a full resolution answered in its place (verify), nor under another draw's key.
@@ -1100,6 +1144,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                             ResourceMaterializer.RebuildRefusal.Evaluate => ResolveMemoRebuildRefusal.Evaluate,
                             ResourceMaterializer.RebuildRefusal.Failed => ResolveMemoRebuildRefusal.Failed,
                             ResourceMaterializer.RebuildRefusal.Specialization => ResolveMemoRebuildRefusal.Specialization,
+                            ResourceMaterializer.RebuildRefusal.NullSlot => ResolveMemoRebuildRefusal.NullSlot,
                             _ => ResolveMemoRebuildRefusal.Refused,
                         });
                     }

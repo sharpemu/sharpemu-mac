@@ -238,7 +238,7 @@ public sealed class RenderExecutorPrefetchTests : IDisposable
             _programs = executor.ResolveGraphicsPrograms(banks, in _inputs);
         }
 
-        public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
+        public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other)
         {
             if (_programs is not null && ReferenceEquals(banks, _banks) && inputs.Equals(_inputs))
             {
