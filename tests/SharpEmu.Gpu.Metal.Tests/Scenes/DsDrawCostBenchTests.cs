@@ -821,6 +821,8 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             long allAllocated = 0;
             long passes = 0;
             var collections = 0;
+            MetalEncodeRing.Totals recorded = default;
+            var arms = EncodeArms.Requested(block: 4, warm);
             // The shard bench takes the resolutions of the worker's last warm round (its program takes, in order).
             var translation = shardBench ? TranslationField.GetValue(rig.Host)! : null;
             var liveExecutor = translation is not null ? (SharpEmu.Libs.Gpu.Rendering.RenderExecutor)TranslationExecutor.GetValue(translation)! : null;
@@ -874,11 +876,13 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                     _ = SharpEmu.Libs.Gpu.Rendering.RenderRecorderStatistics.TakeInPlaceReport();
                     _ = PrefetchCounters.Invoke(rig.Host, null);
                     _ = KeptProgramsReport.Invoke(null, null);
+                    recorded = rig.Host.EncodeRing?.Counters ?? default;
                 }
                 foreach (var (address, even, odd) in game.WordChurn ?? []) rig.Memory.Write<uint>(address, round % 2 == 0 ? even : odd);
                 foreach (var (stream, word) in game.KeyChurn ?? [])
                     rig.Memory.Write32(gameStreams![stream].Address + (ulong)word * 4, Descriptors.Lo(pixelConstantCopies[round % PixelConstantCopies]));
                 RenderPasses.SetValue(rig.Host, 0L);
+                arms?.Begin(rig.Host, round);
                 var before = profiling ? phases.Select(phase => PhaseTicks(phase)).ToArray() : null;
                 if (gameStreams is null) rig.Host.CommandStream.EnqueueGraphics(streamAddress, (uint)words.Length, ++submissionId, null);
                 var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -936,6 +940,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 var roundAll = GC.GetTotalAllocatedBytes(precise: false) - allBefore;
                 var roundCollections = GC.CollectionCount(0) - collectionsBefore;
                 rig.Drain();
+                arms?.End(round, cpuElapsed / 1e6, instructionsElapsed);
                 passes = (long)RenderPasses.GetValue(rig.Host)!;
                 var counters = rig.Host.ReadAndResetPerfCounters();
                 if (round < warm) continue;
@@ -993,6 +998,16 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             Output.WriteLine($"{variation}: wall median {wall[wall.Count / 2]:F2} us/{unit}, p25 {wall[wall.Count / 4]:F2}; " +
                 $"thread cpu median {cpu[cpu.Count / 2]:F2}, p25 {cpu[cpu.Count / 4]:F2}; instructions median {instructions[instructions.Count / 2]:F0}, p25 {instructions[instructions.Count / 4]:F0}; {allocated / (double)(rounds * items):F0} B/{unit} (all threads {allAllocated / (double)(rounds * items):F0}), " +
                 $"gen0 {collections}; checksum {checksum:X16}");
+            foreach (var arm in arms?.Report() ?? []) Output.WriteLine($"{variation}: {arm}");
+            // With SHARPEMU_METAL_V2_ENCODE_THREAD: what one of them takes to write into the encoder ring and to play.
+            if (rig.Host.EncodeRing?.Counters is { } ring)
+            {
+                double Each(double end, double start) => (end - start) / ((long)rounds * items);
+                Output.WriteLine($"{variation}: encoder ring, a {unit}: {Each(ring.Records, recorded.Records):F1} records, " +
+                    $"{Each(ring.Bytes, recorded.Bytes):F0} B, write {Each(ring.WriteMs, recorded.WriteMs) * 1000:F2} us, " +
+                    $"play {Each(ring.PlayMs, recorded.PlayMs) * 1000:F2} us, played by others {Each(ring.PlayElsewhereMs, recorded.PlayElsewhereMs) * 1000:F2} us");
+            }
+
             results.Add(new
             {
                 variation = variation.ToString(),
