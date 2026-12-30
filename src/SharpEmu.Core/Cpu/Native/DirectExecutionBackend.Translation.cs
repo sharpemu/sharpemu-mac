@@ -456,6 +456,6 @@ public sealed unsafe partial class DirectExecutionBackend
         var message = $"Guest code at 0x{state->Rip:X} cannot go on ({what}).";
         Console.Error.WriteLine("[LOADER][FATAL] " + message);
         Console.Error.Flush();
-        Environment.FailFast(message);
+        SharpEmu.Logging.ConsoleFileMirror.FailFast(message);
     }
 }

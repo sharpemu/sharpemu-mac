@@ -63,7 +63,7 @@ internal static unsafe class Metal4Feedback
         catch (Exception exception)
         {
             // Nothing above this frame can take an exception, and a completion nobody hears of hangs the host.
-            Environment.FailFast("A Metal 4 completion could not be handled.", exception);
+            SharpEmu.Logging.ConsoleFileMirror.FailFast("A Metal 4 completion could not be handled.", exception);
         }
     }
 }

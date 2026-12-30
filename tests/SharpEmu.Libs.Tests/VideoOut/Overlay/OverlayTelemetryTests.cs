@@ -338,9 +338,9 @@ public sealed class OverlayTelemetryTests : IDisposable
         var floor = RenderPhaseProfile.OverlayPhaseMinTicks;
         try
         {
-            RenderPhaseProfile.OverlayPhaseMinTicks = 1000 * Ms;
-            Assert.Equal(1000 * Ms, RenderPhaseProfile.OverlayPhaseInterval(16 * Ms));
-            Assert.Equal(4400 * Ms, RenderPhaseProfile.OverlayPhaseInterval(220 * Ms));
+            RenderPhaseProfile.OverlayPhaseMinTicks = 4000 * Ms;
+            Assert.Equal(4000 * Ms, RenderPhaseProfile.OverlayPhaseInterval(16 * Ms));
+            Assert.Equal(8000 * Ms, RenderPhaseProfile.OverlayPhaseInterval(100 * Ms));
             Assert.Equal(10_000 * Ms, RenderPhaseProfile.OverlayPhaseInterval(8000 * Ms));
 
             // Sampling by frame count alone.
