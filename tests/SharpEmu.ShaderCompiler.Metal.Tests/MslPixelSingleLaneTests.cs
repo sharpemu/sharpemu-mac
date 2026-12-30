@@ -366,7 +366,7 @@ public sealed partial class MslPixelSingleLaneTests(ITestOutputHelper output)
         Assert.False(shader.RunsSingleLanes);
         Assert.True(shader.MasksHoldLaneBits, shader.WaveLanesReason);
         Assert.Contains("[[thread_index_in_simdgroup]]", shader.Source, StringComparison.Ordinal);
-        Assert.DoesNotMatch(@"s\[\d+\] = sharpemu_ballot\(", shader.Source);
+        Assert.DoesNotMatch(@"\bs\[?\d+\]? = sharpemu_ballot\((?!\(s\[?\d+\]? & 1u\))", shader.Source);
         Assert.False(Compile(LaneBits[name], new Gen5MslCodegenOptions { PixelLaneBits = false }).MasksHoldLaneBits);
     }
 

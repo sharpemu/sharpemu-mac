@@ -14,13 +14,16 @@ namespace SharpEmu.ShaderCompiler.Ir;
 /// <param name="QuadMasks">The PCs of the S_WQM whose mask the lanes of a quad need not agree in. Only with CrossLanes.</param>
 /// <param name="MaskNumbers">By PC, what a scalar instruction reads as a number of the wave and holds a lane's bit: the registers to
 /// ballot for it, and SCC (128), which asks whether any lane is set. Only with CrossLanes.</param>
+/// <param name="AbsentBranches">Those of the WaveBranches on a VCC with bits of lanes that do not run: such a VCC is not 0 for the
+/// wave even when no running lane is set in it.</param>
 public sealed record Gen5SingleLanePlan(
     IReadOnlySet<uint> LaneScc,
     IReadOnlySet<uint> LaneVccBranches,
     IReadOnlySet<uint> LaneBranches,
     IReadOnlySet<uint> WaveBranches,
     IReadOnlySet<uint> QuadMasks,
-    IReadOnlyDictionary<uint, IReadOnlyList<Gen5MaskNumber>> MaskNumbers);
+    IReadOnlyDictionary<uint, IReadOnlyList<Gen5MaskNumber>> MaskNumbers,
+    IReadOnlySet<uint> AbsentBranches);
 
 /// <summary>A register that holds a lane's bit where one instruction needs the wave's mask.</summary>
 /// <param name="Register">The SGPR, or 128 for SCC.</param>
@@ -213,9 +216,11 @@ public static partial class Gen5SingleLaneAnalysis
     /// backend found that the lanes must stay together there.</param>
     /// <param name="spills">With FollowsSpills, the copies of parked scalars the backend keeps
     /// (<see cref="Gen5LaneSpillAnalysis"/>).</param>
+    /// <param name="relativeOffsets">With FollowsSpills, the M0 values of the relative moves where they are known
+    /// (<see cref="Gen5MoveRelativeOffsets"/>); asked only when a program with parked scalars has such a move.</param>
     public static Gen5SingleLanePlan? Analyze(
         Gen5ShaderProgram program, MaskLayout layout, out string reason, IReadOnlySet<uint>? waveBranches = null,
-        Gen5LaneSpillPlan? spills = null)
+        Gen5LaneSpillPlan? spills = null, Func<IReadOnlyDictionary<uint, uint[]>>? relativeOffsets = null)
     {
         reason = string.Empty;
         if (program.Instructions.Count == 0)
@@ -226,7 +231,7 @@ public static partial class Gen5SingleLaneAnalysis
 
         try
         {
-            return new Analysis(program.Instructions, layout, waveBranches, spills).Run();
+            return new Analysis(program.Instructions, layout, waveBranches, spills, relativeOffsets).Run();
         }
         catch (RefusedException refused)
         {
@@ -265,7 +270,8 @@ public static partial class Gen5SingleLaneAnalysis
     }
 
     private sealed partial class Analysis(
-        IReadOnlyList<Gen5ShaderInstruction> instructions, MaskLayout layout, IReadOnlySet<uint>? namedWaveBranches, Gen5LaneSpillPlan? spills)
+        IReadOnlyList<Gen5ShaderInstruction> instructions, MaskLayout layout, IReadOnlySet<uint>? namedWaveBranches, Gen5LaneSpillPlan? spills,
+        Func<IReadOnlyDictionary<uint, uint[]>>? relativeOffsets)
     {
         private readonly List<Block> _blocks = [];
         private readonly HashSet<uint> _laneScc = [];
@@ -288,7 +294,9 @@ public static partial class Gen5SingleLaneAnalysis
             var inputs = FollowHoldings();
             CheckLaneBranches(inputs);
             _laneBranches.ExceptWith(_waveBranches);
-            return new Gen5SingleLanePlan(_laneScc, _laneVcc, _laneBranches, _waveBranches, _quadMasks, _maskNumbers);
+            _absentBranches.IntersectWith(_waveBranches);
+            _absentBranches.ExceptWith(_cleanBranches);
+            return new Gen5SingleLanePlan(_laneScc, _laneVcc, _laneBranches, _waveBranches, _quadMasks, _maskNumbers, _absentBranches);
         }
 
         private static RefusedException Refuse(Gen5ShaderInstruction instruction, string why) =>
@@ -822,6 +830,7 @@ public static partial class Gen5SingleLaneAnalysis
                         _laneVcc.Add(instruction.Pc);
                         if (!IsZeroForAll(state[VccLo]) || (!layout.VccIsLowHalf && state[VccHi] != Holds.Zero))
                         {
+                            NoteAbsentLanes(instruction);
                             NoteLaneBranch(
                                 instruction, Shape.Of(state[VccLo]).IsClean && (layout.VccIsLowHalf || state[VccHi] == Holds.Zero));
                         }
@@ -1348,7 +1357,7 @@ public static partial class Gen5SingleLaneAnalysis
                     }
                     catch (RefusedException) when (layout.CrossLanes)
                     {
-                        if (!_cleanBranches.Contains(branch.Pc))
+                        if (!_cleanBranches.Contains(branch.Pc) && !_absentBranches.Contains(branch.Pc))
                         {
                             throw Refuse(branch, "a branch of the wave on a mask with bits of lanes that do not run");
                         }

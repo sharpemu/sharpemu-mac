@@ -134,7 +134,8 @@ public static partial class Gen5MslTranslator
                 out reason,
                 waveBranches,
                 // The copies LaneSpillPlan() keeps in this form.
-                _options.PixelLaneSpills && (!crossLanes || _options.LaneSpillCopies) ? Gen5LaneSpillAnalysis.Analyze(_request.Program) : null);
+                _options.PixelLaneSpills && (!crossLanes || _options.LaneSpillCopies) ? Gen5LaneSpillAnalysis.Analyze(_request.Program) : null,
+                MoveRelativeOffsets);
             reason = plan is null ? reason : null;
             return plan;
         }
@@ -189,6 +190,11 @@ public static partial class Gen5MslTranslator
                 ? instruction.Opcode == "SCbranchVccz" ? "!vcc" : "vcc"
                 : null;
 
+        // Whether VCC has any bit set, those of lanes that never ran included: all bits above the lane's own are theirs.
+        private string VccOfAbsentLanes =>
+            $"simd_any(vcc) || {(VccIsLowHalfOnly ? "" : $"s[{VccHiRegister}] != 0u || ")}" +
+            $"((s[{VccLoRegister}] >> 31) != 0u && sharpemu_ballot(true) != 0xFFFFFFFFu)";
+
         /// <summary>The condition of a branch the wave takes by masks that hold lane bits; null for any other.</summary>
         private string? WaveBranchCondition(Gen5ShaderInstruction instruction) =>
             _laneBits is { } plan && plan.WaveBranches.Contains(instruction.Pc)
@@ -196,8 +202,8 @@ public static partial class Gen5MslTranslator
                 {
                     "SCbranchExecz" => "!simd_any(exec)",
                     "SCbranchExecnz" => "simd_any(exec)",
-                    "SCbranchVccz" => "!simd_any(vcc)",
-                    "SCbranchVccnz" => "simd_any(vcc)",
+                    "SCbranchVccz" => plan.AbsentBranches.Contains(instruction.Pc) ? $"!({VccOfAbsentLanes})" : "!simd_any(vcc)",
+                    "SCbranchVccnz" => plan.AbsentBranches.Contains(instruction.Pc) ? VccOfAbsentLanes : "simd_any(vcc)",
                     "SCbranchScc0" => "!simd_any(scc)",
                     "SCbranchScc1" => "simd_any(scc)",
                     _ => null,

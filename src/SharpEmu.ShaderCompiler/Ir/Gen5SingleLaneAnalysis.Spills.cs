@@ -17,7 +17,9 @@ namespace SharpEmu.ShaderCompiler.Ir;
 // put a mask of quads there (S_QUADMASK of a compare, shifted to the word's reserved bits).
 //
 // BallotsNumbers: with real lanes a scalar instruction that needs a mask of the wave gets it from a ballot of the lanes' bits,
-// if the mask has no bit of a lane that does not run. The rest of the program keeps the bits.
+// if the mask has no bit of a lane that does not run. The rest of the program keeps the bits. A VCCZ branch of the wave on a mask
+// that has such bits (compilers skip a body by `condition | ~exec`) is told about them: they are all alike, and above the lane's
+// own bit in its register. Only S_WQM of such a mask gives them bits that the register does not show.
 public static partial class Gen5SingleLaneAnalysis
 {
     // The border colour's index, reserved bits and the border colour's type are in the fourth.
@@ -35,8 +37,21 @@ public static partial class Gen5SingleLaneAnalysis
         // The VGPRs scalars are parked in: the slot of each says whether its lanes hold the same in both forms.
         private readonly List<uint> _parked = [];
         private readonly Dictionary<uint, (VectorRegisterSet Reads, VectorRegisterSet Replaced)> _vectors = [];
+        private readonly HashSet<uint> _absentBranches = [];
+        private bool? _losesAbsentLanes;
         private int _firstParked = FirstCopy;
         private int _slotCount = FirstCopy;
+
+        private void NoteAbsentLanes(Gen5ShaderInstruction branch)
+        {
+            _losesAbsentLanes ??= instructions.Any(static instruction =>
+                instruction.Encoding is Gen5ShaderEncoding.Sop1 && TryDecode(instruction, out var operation) &&
+                operation.Logic == Logic.WholeQuad && instruction.Destinations[0].Value != ExecLo);
+            if (layout.CrossLanes && layout.BallotsNumbers && !_losesAbsentLanes.Value)
+            {
+                _absentBranches.Add(branch.Pc);
+            }
+        }
 
         private static bool IsWritelane(Gen5ShaderInstruction instruction) =>
             instruction.Opcode.StartsWith("VWritelane", StringComparison.Ordinal);
@@ -87,7 +102,11 @@ public static partial class Gen5SingleLaneAnalysis
             {
                 if (!IsScalar(instruction) && !IsWritelane(instruction) && SpillRead(instruction) is null)
                 {
-                    _vectors[instruction.Pc] = Gen5VectorObservationAnalysis.TryDescribeExact(instruction, out var effect)
+                    var isDescribed = instruction.Opcode == "VMovrelsB32"
+                        ? Gen5VectorObservationAnalysis.TryDescribeRelativeRead(
+                            instruction, relativeOffsets?.Invoke().GetValueOrDefault(instruction.Pc), out var effect)
+                        : Gen5VectorObservationAnalysis.TryDescribeExact(instruction, out effect);
+                    _vectors[instruction.Pc] = isDescribed
                         ? (effect.Reads.Union(effect.CrossReads), effect.FullWrites)
                         : (all, default);
                 }

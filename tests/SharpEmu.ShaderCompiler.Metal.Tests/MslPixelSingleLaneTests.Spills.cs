@@ -67,6 +67,12 @@ public sealed partial class MslPixelSingleLaneTests
             MovB64(Live, Exec), .. Park(2, Live), .. Sample, .. Reload(Data, 2), MovB64(Exec, Live), Mov(Parking, V(4)),
             Mov(8, V(Parking)), .. ExportAndEnd,
         ],
+        // M0 is known, and so is the register it picks.
+        ["relative-read-beside-a-parked-scalar"] =
+        [
+            .. Park(4, Live), 0xBEFC0381, Vop1(0x43, 8, V(4)), .. Reload(Data, 4), .. Reload(Data + 1, 4), Vopc(CmpEqU32, Zero, 6),
+            .. If(Store), .. ExportAndEnd,
+        ],
         ["quad-mask-in-a-sampler"] =
             [Vopc(CmpGtF32, Literal, 4), F(1.7f), .. QuadsIntoTheSampler, .. SampleAdjusted, .. ExportAndEnd],
         ["unread-numbers"] =
@@ -84,6 +90,8 @@ public sealed partial class MslPixelSingleLaneTests
     private static Dictionary<string, (uint[] Words, string Reason)> RefusedSpills => new(StringComparer.Ordinal)
     {
         ["parked-register-read"] = ([.. Park(0, Live), Mov(8, V(Parking)), .. ExportAndEnd], "scalars are parked in"),
+        ["parked-register-read-by-a-relative-move"] =
+            ([.. Park(4, Live), 0xBEFC0381, Vop1(0x43, 8, V(Parking - 1)), .. ExportAndEnd], "scalars are parked in"),
         // Some lanes keep what was parked in them.
         ["parked-register-partly-replaced"] =
         ([
@@ -123,10 +131,17 @@ public sealed partial class MslPixelSingleLaneTests
             Sop1(BitCount, Data + 2, Exec), Sop2(AddU32, Data, Data, Data + 1), Sop2(SubU32, Data, Data, Data + 2), Vop1(6, 8, Data),
             Vop2(0x01, 9, Zero, 11), .. If(Store), .. ExportAndEnd,
         ],
-        // A lane whose bit is set finds that some lane's is; the others are told so too and do not look.
+        // Every lane finds its own bit in EXEC read as a number, which it would not in a mask of one lane.
+        ["own-bit-of-a-number"] =
+        [
+            Vopc(CmpEqU32, Zero, 6), Vop2(0x01, 9, Zero, 11), AndSaveexecB64(Mask, Vcc), Sop2(AddU32, Data, Exec, Zero), OrB64(Exec, Exec, Mask),
+            0xD765000D, 0x000100C1, Mov(14, Data), Vop2(0x16, 14, V(13), 14), Vop2(0x1B, 14, One, 14), Vop1(6, 8, V(14)), .. If(Store),
+            .. ExportAndEnd,
+        ],
+        // Both colours of the checkerboard are in every quad, and a quad is in one SIMD-group: every lane is told of a set one.
         ["select-by-any-lane"] =
         [
-            Vopc(CmpEqU32, Zero, 6), AndB64(Mask, Exec, Vcc), Sop2(0x0A, Data, One, Zero), .. If([Vop1(6, 8, Data), .. Store]), .. ExportAndEnd,
+            Vopc(CmpEqU32, Zero, 6), AndB64(Mask, Exec, Vcc), Sop2(0x0A, Data, One, Zero), Vop1(6, 8, Data), .. If(Store), .. ExportAndEnd,
         ],
         // The mask split by a number and put together again as a number: |m & n| + |m & ~n| - |m|
         ["mask-split-by-a-number"] =
@@ -134,6 +149,16 @@ public sealed partial class MslPixelSingleLaneTests
             Vopc(CmpEqU32, Zero, 6), Sop2(0x0E, Data, Vcc, 12), Sop2(0x14, Data + 1, Vcc, 12), Sop1(0x0F, Data, Data), Sop1(0x0F, Data + 1, Data + 1),
             Sop1(0x0F, Data + 2, Vcc), Sop2(AddU32, Data, Data, Data + 1), Sop2(SubU32, Data, Data, Data + 2), Vop1(6, 8, Data),
             .. If(Store), .. ExportAndEnd,
+        ],
+        // condition ? exec : 0, | ~exec, as compilers leave a loop: a condition that holds, one that does not, and a lane mask.
+        ["branch-on-a-complement"] =
+        [
+            MovB64(Live, Exec), 0xBF060C0C, Sop2(0x0B, Vcc, Exec, Zero), Sop2(0x17, Vcc, Vcc, Exec), AndB64(Exec, Exec, Vcc),
+            .. Skip(Vccz, [.. Sample, .. Store]), MovB64(Exec, Live),
+            0xBF060E0C, Sop2(0x0B, Vcc, Exec, Zero), Sop2(0x17, Vcc, Vcc, Exec), AndB64(Exec, Exec, Vcc),
+            .. Skip(Vccz, [.. Sample, Mov(9, 242)]), MovB64(Exec, Live),
+            Vopc(CmpEqU32, Zero, 6), Sop2(0x17, Vcc, Vcc, Exec), AndB64(Exec, Exec, Vcc),
+            .. Skip(Vccz, [.. Sample, Mov(10, 242)]), MovB64(Exec, Live), .. ExportAndEnd,
         ],
         // The search is in a body each lane would else skip on its own.
         ["search-in-a-branch"] =
@@ -182,7 +207,10 @@ public sealed partial class MslPixelSingleLaneTests
         var shader = Compile(MaskNumbers[name]);
         Assert.False(shader.RunsSingleLanes);
         Assert.True(shader.MasksHoldLaneBits, shader.WaveLanesReason);
-        Assert.Matches(@"s\[\d+\] = sharpemu_ballot\(\(s\[\d+\] & 1u\) != 0u\);|scc = simd_any\(scc\);", shader.Source);
+        Assert.Matches(
+            name.StartsWith("branch-on", StringComparison.Ordinal) ? @"sharpemu_ballot\(true\) != 0xFFFFFFFFu"
+            : name.StartsWith("select", StringComparison.Ordinal) ? @"scc = simd_any\(scc\);"
+            : @"\bs(\[?\d+\]?) = sharpemu_ballot\(\(s\1 & 1u\) != 0u\);", shader.Source);
         var plain = Compile(MaskNumbers[name], new Gen5MslCodegenOptions { PixelMaskNumbers = false });
         Assert.False(plain.MasksHoldLaneBits);
         Assert.Equal(Compile(MaskNumbers[name], Ballots).Source, plain.Source);
@@ -225,6 +253,8 @@ public sealed partial class MslPixelSingleLaneTests
     private sealed class RandomProgram
     {
         private readonly Random _random;
+        // Every other program keeps to what needs no other lane.
+        private readonly bool _needsWave;
         private readonly List<uint> _words = [];
         private readonly HashSet<uint> _parkedMasks = [];
         private readonly HashSet<uint> _parkedNumbers = [];
@@ -232,6 +262,7 @@ public sealed partial class MslPixelSingleLaneTests
         public RandomProgram(int seed)
         {
             _random = new Random(seed);
+            _needsWave = seed % 2 == 0;
             // The live mask, which every kill takes lanes from, and a mask to start with.
             _words.AddRange([MovB64(Live, Exec), Vopc(CmpEqU32, Zero, 6), MovB64(MaskOf(0), Vcc), 0xBE800380u | (NumberOf(0) << 16)]);
             if (_random.Next(2) == 0)
@@ -320,15 +351,15 @@ public sealed partial class MslPixelSingleLaneTests
                     _words.AddRange([MovB64(Vcc, mask), Vop2(0x01, 8 + (uint)_random.Next(3), V(4), 11)]);
                     break;
                 case 6:
-                    _words.AddRange(_random.Next(3) == 0 ? Sample : SampleLz);
+                    _words.AddRange(_random.Next(3) == 0 && (_needsWave || depth == 0) ? Sample : SampleLz);
                     break;
-                case 7:
+                case 7 when _needsWave || depth == 0:
                     _words.AddRange([MovB64(Vcc, mask), .. QuadsIntoTheSampler, .. SampleAdjusted]);
                     break;
                 case 8 when depth == 0:
                     _words.Add(Andn2B64(Live, Live, mask));
                     break;
-                case 9:
+                case 9 when _needsWave:
                     // A number of the wave that comes to nothing.
                     _words.AddRange(
                     [
