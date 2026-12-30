@@ -57,7 +57,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
-        " draw_recipes=[" + DrawRecipes.TakeReport() + "]" +
+        " draw_recipes=[" + DrawRecipes.TakeReport() + "] " + TakePointerReadReport() +
         " " + TakeDispatchReplayReport() + FormattableString.Invariant($" store_read_releases={TakeImageReadReleases()} own_pixel_reads={TakeOwnPixelReads()}") + TakeHeldReleaseReport() +
         (DrawReplayClassifier.Enabled ? " " + DrawReplayClassifier.TakeReport() : "");
 
@@ -128,8 +128,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private ShaderProgram _replayPixelProgram;
     private bool _replayCanShareRun;
 
-    private bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept) =>
-        mismatch is 3 or 4 && _host.RebindsReplayedStages(current.Program) && StageInputMismatchAfterTable(in current, in kept) < 0;
+    // The device-address ranges of a stage count as such an input where the host binds them again (RenderRecorder.PointerReads).
+    private bool OnlyTableInputsDiffer(int mismatch, in ShaderStageResources current, in ShaderStageResources kept)
+    {
+        var rangesRebound = ReplaysPointerReads;
+        return (mismatch is 3 or 4 || (mismatch == 6 && rangesRebound)) && _host.RebindsReplayedStages(current.Program) &&
+            StageInputMismatchAfterTable(in current, in kept, rangesRebound) < 0;
+    }
 
     private static readonly string[] ReplayMissNames =
         ["sequence", "pixel_active", "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras",
@@ -907,6 +912,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         issuedRun = false;
         _recipeToLearn = null;
         _recipeExpected = false;
+        _pointerReplayExpected = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawResourcePreparation);
         var submitId = record.SubmitId;
         var draw = record.Draw;
@@ -963,10 +969,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var pixelTable = false;
         var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput, in emission,
             out vertexTable, out pixelTable);
+        // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify: the draw takes the full path, which is compared with its replay.
+        var readsPointers = ReplaysPointerReads && ReadsPointers(in vertexInput.StageRef, in PixelStageOf(state.PixelActive, pixelInput));
+        var verifiesPointers = readsPointers && VerifiesPointerReads;
+        var verifiesPointerReplay = replayCandidate && verifiesPointers;
+        replayCandidate &= !verifiesPointerReplay;
         LastReplay = new ReplayOutcome(_host.CurrentItemSequence, replayCandidate, false, vertexTable, pixelTable);
         // One that repeats an earlier draw instead of the last (DrawRecipes) is drawn the same way, for the same reasons.
-        var recipe = replayCandidate || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
-        var expectedRecipe = DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify ? recipe : null;
+        var recipe = replayCandidate || verifiesPointerReplay || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
+        var expectedRecipe = DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify || verifiesPointers ? recipe : null;
         if (expectedRecipe is not null)
         {
             recipe = null;
@@ -1036,24 +1047,34 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             },
             meshInput is not null || indirectMesh is not null ? "mesh"
             : record.Kind != ResolvedDrawKind.Draw ? "kind"
-            : record.WritesMemory ? "writes"
+            : StoresMemory(record) ? "writes"
             : record.WriteStages != GpuPipelineStage.None ? "stores"
             : record.IndirectOffsets is not null ? "indirect_offsets"
             : record.IndexedTrace is not null ? "trace"
             : vertexInput.Tessellation is not null ? "tessellation"
             : null,
-            static program => UnreplayableReason(program, ignoreFlattenedTable: true));
+            static program => UnreplayableReason(program, ignoreFlattenedTable: true, ignorePointerReads: LiveSwitches.DrawReplayPointerReads.Value != 0));
 
         if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw, vertexTable, pixelTable, recipe))
         {
             issuedRun = record.IndirectOffsets is not null;
             LastReplay = LastReplay with { Replayed = true };
+            if (readsPointers)
+            {
+                _pointerReplays.Increment();
+            }
+
             return;
         }
 
         if (expectedRecipe is not null)
         {
             ExpectRecipe(expectedRecipe, in state, vertexInput, pixelInput);
+        }
+
+        if (verifiesPointerReplay)
+        {
+            ExpectPointerReplay(in state, vertexInput, pixelInput, vertexTable, pixelTable);
         }
 
         _replayValid = false;
@@ -1352,6 +1373,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         Span<IPreparedBindings> stages = pixelBindings is null ? [vertexBindings] : [vertexBindings, pixelBindings];
         _host.CommitBindings(GpuBindPoint.Graphics, in pipeline, stages);
         VerifyRecipe(in state);
+        VerifyPointerReplay(in state);
         if (indexBuffer.Size != 0)
         {
             _host.BindIndexBuffer(indexBuffer.Binding, indexBuffer.Type);
@@ -1535,8 +1557,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // table rule (IRenderHost.ReplaysTableDraws; the Metal host's SHARPEMU_DRAW_TABLE_REPLAY=0 turns it off): a draw
     // replays it when everything StageInputMismatch compares is equal, the table's snapshot words included, so the sealed
     // draw's upload is what the full path would upload, or when the host binds what differs again (OnlyTableInputsDiffer). Off, such draws are refused at seal as before (replay_seal_refused vertex/pixel).
+    // One that reads through device addresses does when the host binds its ranges again (RenderRecorder.PointerReads).
     private bool IsDrawReplayable(ShaderProgramInfo? program) =>
-        IsReplayable(program) || (_host.ReplaysTableDraws && IsTableReplayable(program));
+        program is { UsesDeviceAddresses: true } && ReplaysPointerReads
+            ? PointerReplayRefusal(program) < 0
+            : IsReplayable(program) || (_host.ReplaysTableDraws && IsTableReplayable(program));
 
     private static bool ReadsFlattenedTable(ShaderProgramInfo? program) =>
         program?.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null;
@@ -1559,12 +1584,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     }
 
     // Why a program cannot seal a replay basis, or null.
-    private static string? UnreplayableReason(ShaderProgramInfo program, bool ignoreFlattenedTable = false)
+    // ignorePointerReads: a program that only reads through device addresses is asked about the rest.
+    private static string? UnreplayableReason(ShaderProgramInfo program, bool ignoreFlattenedTable = false, bool ignorePointerReads = false)
     {
         var layout = program.Bindings;
         return layout is null ? "no_layout"
             : layout.UsesBindlessHeap ? "bindless"
-            : program.UsesDeviceAddresses ? "device_addresses"
+            : program.UsesDeviceAddresses && !(ignorePointerReads && !program.WritesDeviceAddresses) ? "device_addresses"
             : program.CallRecordCallees.Count != 0 || layout.CallTargetCount != 0 || layout.CallArgumentCount != 0 ? "calls"
             : layout.UsesTessellationData ? "tessellation"
             : layout.UsesObjectId ? "object_id"
@@ -1581,11 +1607,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     }
 
     // StageInputMismatch's checks after the flattened table, for a stage whose table differs.
-    private static int StageInputMismatchAfterTable(in ShaderStageResources current, in ShaderStageResources kept)
+    // rangesRebound: the host binds the stage's device-address ranges again.
+    private static int StageInputMismatchAfterTable(in ShaderStageResources current, in ShaderStageResources kept, bool rangesRebound = false)
     {
         var resources = current.Resources;
         var keptResources = kept.Resources;
-        if (!ReferenceEquals(resources.DeviceAddressRanges, keptResources.DeviceAddressRanges) &&
+        if (!rangesRebound && !ReferenceEquals(resources.DeviceAddressRanges, keptResources.DeviceAddressRanges) &&
             !resources.DeviceAddressRanges.AsSpan().SequenceEqual(keptResources.DeviceAddressRanges))
         {
             return 6;
@@ -1703,7 +1730,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var sequence = _host.CurrentItemSequence;
         var refusal = sequence == 0 ? 7
             : record.Kind != ResolvedDrawKind.Draw ? 0
-            : record.WritesMemory ? 1
+            : StoresMemory(record) ? 1
             : record.IndexedTrace is not null ? 2
             : vertexInput.Tessellation is not null ? 3
             : !_inPlace.Valid ? 4
@@ -1714,6 +1741,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (refusal >= 0)
         {
             _sealRefusals[refusal].Increment();
+            if (refusal is 5 or 6)
+            {
+                NotePointerSealRefusal(vertexInput.StageRef.Program);
+                NotePointerSealRefusal(PixelStageOf(state.PixelActive, pixelInput).Program);
+            }
+
             return;
         }
 
@@ -1743,7 +1776,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         vertexTable = false;
         pixelTable = false;
         var offsets = record.IndirectOffsets;
-        if ((offsets is not null && !_host.IsRecordingWorker) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || record.WritesMemory ||
+        if ((offsets is not null && !_host.IsRecordingWorker) || !DrawReplayEnabled || !_replayValid || !inPlace || record.Kind != ResolvedDrawKind.Draw || StoresMemory(record) ||
             record.WriteStages != GpuPipelineStage.None || record.IndexedTrace is not null || MeshDrawTrace.Active)
         {
             return false;
@@ -1847,13 +1880,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return true;
         }
 
-        // A guard pass of its own would end the scope whose bindings the replay keeps.
         var guarded = emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments;
-        if (guarded && _host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, draw.Count, offsets, out var knownArguments))
-        {
-            indirectArguments = knownArguments;
-        }
-        else if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
+        if (!TryGuardInScope(in emission, draw.Count, offsets, ref indirectArguments))
         {
             return recipe is null ? ReplayMiss(24) : RefuseRecipe(recipe, DrawRecipes.Refusal.Guard);
         }
@@ -1966,6 +1994,24 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         ArmRepeat(record, in state, vertexInput, pixelInput, in draw, in emission);
         return true;
+    }
+
+    // The guard of the records the GPU reads, for a draw that binds through the replay: a guard pass of its own would end the scope
+    // whose bindings the replay keeps.
+    private bool TryGuardInScope(in DrawEmission emission, uint count, uint[]? offsets, ref BufferBinding arguments)
+    {
+        if (emission.IndirectArgumentsAddress == 0 || !_host.GuardsIndirectArguments)
+        {
+            return true;
+        }
+
+        if (_host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, count, offsets, out var known))
+        {
+            arguments = known;
+            return true;
+        }
+
+        return _host.TryGuardIndirectDrawInScope(arguments, emission.Indexed, count, offsets, out arguments);
     }
 
     private static readonly bool DirectMeshIndices = Environment.GetEnvironmentVariable("SHARPEMU_DIRECT_MESH_INDICES") != "0";

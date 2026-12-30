@@ -841,6 +841,7 @@ public sealed partial class RenderExecutor
         {
             if (arguments.IndirectArgumentsAddress != 0)
             {
+                ReadCountsForLaunch = false;
                 var cpu = TracesIndirectArguments(banks) || !CanDrawAutoIndirectOnGpu(banks, in arguments) ||
                     TriangulatesFans(banks.UserConfig);
                 var vertexOrder = !cpu && RoutesForVertexOrderRewrite(banks);
@@ -927,14 +928,7 @@ public sealed partial class RenderExecutor
 
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(bytes);
         TraceIndirectArguments(banks, submitId, arguments.IndirectArgumentsAddress, words);
-        var resolved = arguments with
-        {
-            VertexCount = words[0],
-            InstanceCount = words[1],
-            FirstVertex = words[2],
-            FirstInstance = words[3],
-            IndirectArgumentsAddress = 0,
-        };
+        var resolved = WithRecord(in arguments, words);
         var empty = resolved.VertexCount == 0 || resolved.InstanceCount == 0;
         NoteExpectedEmptyDraw(empty);
         if (empty)
@@ -1090,6 +1084,7 @@ public sealed partial class RenderExecutor
         {
             // A mesh pipeline or a rectangle list drawn as patches may be sized from the
             // counts, so they are read here, before any pass is open.
+            ReadCountsForLaunch = !IsRectangleList(banks.UserConfig.PrimitiveType);
             DrawAutoAgainWithCpuArguments(submitId, banks, in arguments, record);
             return;
         }
@@ -1138,14 +1133,8 @@ public sealed partial class RenderExecutor
         }
 
         TraceDrawState(submitId, banks, in draw, in state);
-        var indirect = arguments.OffsetSource == DrawOffsetSource.IndirectArguments;
         // As for indexed draws: a named register's offset reaches a fetch the host replaced.
-        var vertexOffset = indirect
-            ? (int)arguments.FirstVertex + (arguments.FirstVertexInRegister ? ResolveVertexOffset(0, vertexInput) : 0)
-            : ResolveVertexOffset(userConfig.IndexOffset, vertexInput) + (int)arguments.FirstVertex;
-        var firstInstance = indirect
-            ? arguments.FirstInstance + (arguments.FirstInstanceInRegister ? ResolveInstanceOffset(vertexInput) : 0)
-            : ResolveInstanceOffset(vertexInput);
+        var (firstVertex, firstInstance) = ResolveAutoOffsets(userConfig.IndexOffset, in arguments, vertexInput);
         if (TriangulatesFans(userConfig))
         {
             // The vertices are numbered from zero and the first vertex becomes the indexed
@@ -1168,7 +1157,7 @@ public sealed partial class RenderExecutor
             var wide = arguments.VertexCount > ushort.MaxValue;
             var bytes = ListIndexBytesScratch(list, wide, out var byteCount);
             var listSource = new IndexSource(true, 0, RecordIndexData(bytes, byteCount), (ulong)byteCount, wide ? GpuIndexType.Uint32 : GpuIndexType.Uint16);
-            var listEmission = new DrawEmission(true, vertexOffset, 0, firstInstance, TriangleListIndices: (uint)list.Length);
+            var listEmission = new DrawEmission(true, unchecked((int)firstVertex), 0, firstInstance, TriangleListIndices: (uint)list.Length);
             FillDraw(record, banks, in draw, ref state, GpuPrimitiveTopology.TriangleList, in listEmission, in listSource,
                 primitiveRestart: false, setBindDebug: false, setAutoDebug: true);
             TraceDrawTargets(banks, "recorded");
@@ -1179,7 +1168,7 @@ public sealed partial class RenderExecutor
         var emission = new DrawEmission(
             false,
             0,
-            (uint)vertexOffset,
+            firstVertex,
             firstInstance,
             arguments.IndirectArgumentsAddress);
         record.PacketAddress = arguments.PacketAddress;

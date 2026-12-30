@@ -37,6 +37,18 @@ public static class DrawDelta
         set => LiveSwitches.DrawDelta.SetNow((int)value);
     }
 
+    /// <summary>
+    /// SHARPEMU_DRAW_DELTA_NON_INDEXED (on by default): a draw without an index buffer arms a template and is drawn as a delta, with
+    /// the counts of its packet, of its record read on the CPU, or of its record read by the GPU, as its full path would. One with
+    /// counts the CPU knows repeats too, and one of those that draws nothing leaves the sealed draw as it is for the draw after it. 0: each takes the full path. verify: each is verified as SHARPEMU_DRAW_DELTA=verify does.
+    /// </summary>
+    internal static bool TakesNonIndexed => LiveSwitches.DrawDeltaNonIndexed.Value != 0;
+
+    public static bool VerifiesNonIndexed => LiveSwitches.DrawDeltaNonIndexed.Value == (int)DeltaMode.Verify;
+
+    // Whether a delta of the kind takes the full path, to be compared.
+    internal static bool Verifies(bool indexed) => Mode == DeltaMode.Verify || (!indexed && VerifiesNonIndexed);
+
     // Whether draws are encoded as deltas or checked: the census of repeats takes none and Off arms no template.
     internal static bool Active =>
         Mode != DeltaMode.Off && DrawRepeat.Mode is DrawRepeat.RepeatMode.On or DrawRepeat.RepeatMode.Verify;
@@ -64,6 +76,8 @@ public static class DrawDelta
         CommitDue,
         // The open pass holds a guest fill, which the full path lands first when the draw may read its bytes.
         HeldFills,
+        // The template reads through device addresses, and SHARPEMU_DRAW_REPLAY_POINTER_READS went off or compares its replay.
+        PointerReads,
         // What the sealed replay stands on besides the programs.
         NoReplay,
         Targets,
@@ -99,6 +113,9 @@ public static class DrawDelta
         Interpolators,
         // Obtaining the index range moved the host's state, or the host's replay refused, or left another state than it found.
         IndexMoved,
+        // The same for a record whose counts the GPU reads; the host cannot guard it inside the open pass.
+        RecordMoved,
+        RecordGuard,
         HostReplay,
         HostReplayMoved,
         Count,
@@ -107,13 +124,13 @@ public static class DrawDelta
     private static readonly string[] RefusalNames =
     [
         "kind", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores", "host_moved",
-        "record_pending", "index_unmapped", "empty", "commit_due", "held_fills", "no_replay", "targets", "no_job", "inputs", "take", "programs",
+        "record_pending", "index_unmapped", "empty", "commit_due", "held_fills", "pointer_reads", "no_replay", "targets", "no_job", "inputs", "take", "programs",
         "pixel_active", "handles", "stores",
         "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras", "vertex_ranges",
         "vertex_heaps", "vertex_mips",
         "pixel_program", "pixel_images", "pixel_samplers", "pixel_buffers", "pixel_table", "pixel_extras", "pixel_ranges",
         "pixel_heaps", "pixel_mips",
-        "vertex_input", "interpolators", "index_moved", "host_replay", "host_replay_moved",
+        "vertex_input", "interpolators", "index_moved", "record_moved", "record_guard", "host_replay", "host_replay_moved",
     ];
 
     // Of RegisterStamp, in its order; then the snapshot's fields no stamp covers.
@@ -174,6 +191,9 @@ public static class DrawDelta
     private static readonly ThreadCounter _candidates = new();
     private static readonly ThreadCounter _drawn = new();
     private static readonly ThreadCounter _rebound = new();
+    private static readonly ThreadCounter _nonIndexed = new();
+    private static readonly ThreadCounter _gpuCounts = new();
+    private static readonly ThreadCounter _empty = new();
     private static readonly ThreadCounter _verified = new();
     private static readonly ThreadCounter _verifyMissed = new();
     private static readonly ThreadCounter[] _refusals = Array.ConvertAll(RefusalNames, _ => new ThreadCounter());
@@ -181,14 +201,27 @@ public static class DrawDelta
 
     internal static void NoteCandidate() => _candidates.Increment();
 
-    internal static void NoteDrawn(bool rebound)
+    internal static void NoteDrawn(bool rebound, bool indexed = true, bool gpuCounts = false)
     {
         _drawn.Increment();
+        if (!indexed)
+        {
+            _nonIndexed.Increment();
+        }
+
+        if (gpuCounts)
+        {
+            _gpuCounts.Increment();
+        }
+
         if (rebound)
         {
             _rebound.Increment();
         }
     }
+
+    // An indirect draw with nothing to draw, passed over with the sealed draw kept for the next one.
+    internal static void NoteEmpty() => _empty.Increment();
 
     internal static void NoteVerified() => _verified.Increment();
 
@@ -214,13 +247,13 @@ public static class DrawDelta
 
     /// <summary>
     /// The counters since the last call, for the repeat's report: candidates, deltas drawn and those of them that bound a
-    /// stage again, the ones verified and those whose check the host's replay left out, the refusals, and what had moved
+    /// stage again or have no index buffer or counts the GPU reads, the empty draws passed over, the ones verified and those whose check the host's replay left out, the refusals, and what had moved
     /// in the draws whose other registers did (moved_*).
     /// </summary>
     internal static void AppendReport(StringBuilder builder)
     {
         builder.Append(CultureInfo.InvariantCulture,
-            $" delta={Mode.ToString().ToLowerInvariant()} delta_candidates={_candidates.Take()} deltas={_drawn.Take()} deltas_rebound={_rebound.Take()} delta_verified={_verified.Take()} delta_verify_missed={_verifyMissed.Take()} delta_refused=(");
+            $" delta={Mode.ToString().ToLowerInvariant()} delta_candidates={_candidates.Take()} deltas={_drawn.Take()} deltas_rebound={_rebound.Take()} deltas_non_indexed={_nonIndexed.Take()} deltas_gpu_counts={_gpuCounts.Take()} deltas_empty={_empty.Take()} delta_verified={_verified.Take()} delta_verify_missed={_verifyMissed.Take()} delta_refused=(");
         DrawRepeat.AppendCounts(builder, RefusalNames, _refusals, "delta_");
         builder.Append(") moved=(");
         DrawRepeat.AppendCounts(builder, MovedNames, _moved, "moved_");

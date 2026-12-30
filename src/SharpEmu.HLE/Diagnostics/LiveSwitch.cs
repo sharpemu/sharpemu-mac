@@ -241,6 +241,15 @@ public static class LiveSwitches
     // whose buffers or table differ bound again (DrawDelta.DeltaMode order).
     public static readonly LiveSwitch DrawDelta = Add(Verified("SHARPEMU_DRAW_DELTA"));
 
+    // Draws whose programs read guest memory through device addresses, and store nothing, are replayed, kept as recipes and
+    // drawn as deltas with their ranges bound again (RenderRecorder.PointerReads). Read on the GPU worker at each draw: what a
+    // draw sealed under one value is refused under the other.
+    public static readonly LiveSwitch DrawReplayPointerReads = Add(Verified("SHARPEMU_DRAW_REPLAY_POINTER_READS"));
+
+    // A draw without an index buffer, wherever its counts are, repeats and is drawn as a delta as an indexed one does (DrawRepeat,
+    // DrawDelta). Read on the GPU worker at each draw.
+    public static readonly LiveSwitch DrawDeltaNonIndexed = Add(Verified("SHARPEMU_DRAW_DELTA_NON_INDEXED"));
+
     // Diagnostic: counts what each compute dispatch is against the dispatch replay, in the worker's report line
     // (RenderRecorder.DispatchCensus). It hashes every dispatch's snapshot words, so it is off unless asked for.
     public static readonly LiveSwitch DispatchCensus = Add(Flag("SHARPEMU_DISPATCH_CENSUS", unset: 0));

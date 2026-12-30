@@ -411,8 +411,8 @@ public interface IRenderHost
     long DrawRepeatItem => 0;
 
     // After a draw recorded as one plain native draw call: whether the host can draw it again with only another index
-    // range (the draw branch, the face passes), keeping the bindings it was encoded with. False disarms.
-    bool ArmDrawRepeat() => false;
+    // range or other counts (the draw branch, the face passes), keeping the bindings it was encoded with. False disarms.
+    bool ArmDrawRepeat(bool indexed) => false;
 
     // Once the armed draw's item has ended (its binding reset included): what its bindings stand on.
     void SealDrawRepeat()
@@ -426,6 +426,18 @@ public interface IRenderHost
     // encoder still holds everything else it was drawn with), and seals it for the item after this one.
     void RepeatDrawIndexed(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount, uint firstIndex,
         int vertexOffset, uint firstInstance) => throw Fatal("This host repeats no draw.");
+
+    // The same for a sealed draw without an index buffer. rebound: a delta (DrawDeltaIndexed), whose bindings are sent first and
+    // whose caller seals it.
+    void DrawSealedNonIndexed(uint vertexCount, uint instanceCount, uint firstVertex, uint firstInstance, bool rebound) =>
+        throw Fatal("This host repeats no draw.");
+
+    // Whether a delta without an index buffer may leave its record's counts to the GPU: PrepareIndirectDraw and DrawDeltaIndirect in
+    // the open pass, with no BeginRendering between them.
+    bool DrawsDeltasIndirect => false;
+
+    // DrawSealedNonIndexed for a delta whose counts the GPU reads from these (guarded, prepared) arguments.
+    void DrawDeltaIndirect(BufferBinding arguments) => throw Fatal("This host draws no delta.");
 
     // SHARPEMU_DRAW_REPEAT=verify: the state the last armed draw was encoded with besides its index buffer, as named
     // values.
@@ -455,6 +467,22 @@ public interface IRenderHost
     // again (vertexTable, pixelTable) whose value only the binding gives holds DrawRepeat.Rebound.
     IReadOnlyList<(string Name, object? Value)> DescribeDrawDeltaState(in ShaderStageResources vertex, in ShaderStageResources pixel,
         bool pixelActive, bool vertexTable, bool pixelTable) => [];
+
+    // Whether TryReplayDraw, TryReplayDrawTables, the recipes and a delta take a stage that reads guest memory through device
+    // addresses and stores nothing through them: its ranges are bound again at every replay, as BindResources binds them.
+    bool ReplaysPointerReads => false;
+
+    // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, inside the open preparation: replays the sealed draw for these stages, keeps
+    // what that left bound and named, and puts the preparation back as it was opened. False: the replay refused the draw.
+    // CompareDrawReplay, after the full path of the same draw committed its bindings, says what differs (null: nothing).
+    // compared: false when a commit between the two left nothing to compare.
+    bool ExpectDrawReplay(in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive, bool vertexTable, bool pixelTable) => false;
+
+    string? CompareDrawReplay(out bool compared)
+    {
+        compared = false;
+        return null;
+    }
 
     void SealDispatchReplay()
     {

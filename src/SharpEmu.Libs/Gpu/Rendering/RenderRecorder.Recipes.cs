@@ -104,7 +104,7 @@ internal sealed partial class RenderRecorder
     private DrawRecipe? FindRecipe(ResolvedDraw record, in DrawState state, bool inPlace, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
         if (!_host.KeepsDrawRecipes || DrawRecipes.Mode == DrawRecipes.RecipeMode.Off || !DrawReplayEnabled || !inPlace ||
-            record.Kind != ResolvedDrawKind.Draw || record.WritesMemory || record.WriteStages != GpuPipelineStage.None ||
+            record.Kind != ResolvedDrawKind.Draw || StoresMemory(record) || record.WriteStages != GpuPipelineStage.None ||
             record.IndirectOffsets is not null || record.IndexedTrace is not null || vertexInput.Tessellation is not null ||
             MeshDrawTrace.Active || _host.CurrentItemSequence == 0 || !IsRecipeStage(vertexInput.StageRef) ||
             (state.PixelActive && !IsRecipeStage(pixelInput.StageRef)))
@@ -138,7 +138,7 @@ internal sealed partial class RenderRecorder
     private bool IsRecipeStage(in ShaderStageResources stage) =>
         IsDrawReplayable(stage.Program) && _host.RebindsReplayedStages(stage.Program) && stage.ThreadLimits is null && !stage.GpuThreadLimits && stage.MeshDraw is null &&
         stage.TessellationData is not { Length: > 0 } && stage.CallArguments is not { Length: > 0 } &&
-        stage.Resources.DeviceAddressRanges.Length == 0 && stage.Resources.BindlessImages.Length == 0 && stage.Resources.Heaps.Length == 0;
+        (stage.Resources.DeviceAddressRanges.Length == 0 || ReplaysPointerReads) && stage.Resources.BindlessImages.Length == 0 && stage.Resources.Heaps.Length == 0;
 
     private DrawRecipe RecipeOf(in RecipeKey key)
     {
@@ -255,7 +255,7 @@ internal sealed partial class RenderRecorder
         if (_host.CompareDrawRecipe(out var compared) is { } difference)
         {
             throw _host.Fatal(
-                $"SHARPEMU_DIRECT_DRAWS=verify: a draw differs from its recipe: vertex=0x{state.Programs.VertexInput.StageRef.Program?.Hash ?? 0:X16} " +
+                $"{(DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify ? "SHARPEMU_DIRECT_DRAWS" : "SHARPEMU_DRAW_REPLAY_POINTER_READS")}=verify: a draw differs from its recipe: vertex=0x{state.Programs.VertexInput.StageRef.Program?.Hash ?? 0:X16} " +
                 $"pixel=0x{(state.PixelActive ? state.Programs.PixelInput.StageRef.Program?.Hash ?? 0 : 0):X16}: {difference}.");
         }
 

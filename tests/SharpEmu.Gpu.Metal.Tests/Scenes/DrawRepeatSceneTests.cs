@@ -119,6 +119,13 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
         // The stripes' vertices, four each, as the float4 positions of a vertex buffer.
         public float[] Positions => [.. _vertices.SelectMany(vertex => new[] { vertex.X, vertex.Y, vertex.Z, 1f })];
 
+        // The stripes as triangle lists of six vertices each, as float4 positions.
+        public float[] ListPositions => [.. Enumerable.Range(0, Stripes).SelectMany(stripe => new[] { 0, 1, 2, 2, 1, 3 }.Select(corner => _vertices[(stripe * 4) + corner]))
+            .SelectMany(vertex => new[] { vertex.X, vertex.Y, vertex.Z, 1f })];
+
+        // Its vertex programs are primitive shaders from here on.
+        public void DrawPrimitiveShaders() => _state.PassthroughPrimitiveShader();
+
         // The same stripes in other buffers, each quad's upper vertices at another height.
         public uint[] MeshWithTop(float top) =>
             _rig.UploadMesh([.. _vertices.Select((vertex, index) => index % 4 < 2 ? vertex : SceneVertex.At(_vertices[index].X, top, 0.5f, 0, 0, 0))]);
@@ -346,6 +353,7 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
     public void TheSecondDrawRefusesTheRepeatByName(string refusal)
     {
         using var repeat = new RepeatMode(DrawRepeat.RepeatMode.On);
+        using var nonIndexed = new NonIndexedMode(refusal == "automatic" ? 0 : 1);
         using var rig = CreateRig();
         if (rig is null) return;
         var mesh = new StripeMesh(rig);

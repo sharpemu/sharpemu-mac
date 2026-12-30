@@ -70,6 +70,10 @@ internal static class Cx
     public const uint PaClVsOutCntl = 0x207;
     public const uint PaSuLineCntl = 0x282;
     public const uint PaScModeCntl0 = 0x292;
+    public const uint GeMaxOutputPerSubgroup = 0x1FF;
+    public const uint VgtGsOnchipCntl = 0x291;
+    public const uint VgtGsOutPrimType = 0x29B;
+    public const uint GeNggSubgroupCntl = 0x2D3;
     public const uint VgtShaderStagesEn = 0x2D5;
     public const uint DbAlphaToMask = 0x2DC;
     public const uint PaSuPolyOffsetDbFmtCntl = 0x2DE;
@@ -276,6 +280,20 @@ internal sealed class SceneState
             Shader[Sh.UserDataGs0 + index] = userData[index];
         }
 
+        return this;
+    }
+
+    /// <summary>
+    /// The vertex program is a primitive shader in NGG passthrough mode (it exports v0 as its primitive): triangles, up to 60
+    /// vertices and 20 primitives a subgroup. One with an S_BARRIER runs as a mesh pipeline.
+    /// </summary>
+    public SceneState PassthroughPrimitiveShader()
+    {
+        Context[Cx.VgtShaderStagesEn] = (1u << 13) | (1u << 25);
+        Context[Cx.VgtGsOnchipCntl] = 60 | (20u << 11);
+        Context[Cx.GeMaxOutputPerSubgroup] = 60;
+        Context[Cx.GeNggSubgroupCntl] = 1;
+        Context[Cx.VgtGsOutPrimType] = 2;
         return this;
     }
 

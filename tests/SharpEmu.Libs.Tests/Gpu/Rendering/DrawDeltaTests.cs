@@ -7,6 +7,7 @@ using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -128,7 +129,8 @@ public sealed class DrawDeltaTests : IDisposable
         DrawDelta.NoteMoved((1u << (RegisterStamps.Count + 3)) - 1);
         DrawDelta.NoteCandidate();
         DrawDelta.NoteDrawn(rebound: true);
-        DrawDelta.NoteDrawn(rebound: false);
+        DrawDelta.NoteDrawn(rebound: false, indexed: false, gpuCounts: true);
+        DrawDelta.NoteEmpty();
 
         var report = DrawRepeat.TakeReport();
 
@@ -136,7 +138,7 @@ public sealed class DrawDeltaTests : IDisposable
         Assert.Equal(names.Length, names.Distinct().Count());
         Assert.Equal((int)DrawDelta.Refusal.Count, names.Count(name => name.StartsWith("delta_", StringComparison.Ordinal)) - 3);
         Assert.Equal(RegisterStamps.Count + 3, names.Count(name => name.StartsWith("moved_", StringComparison.Ordinal)));
-        Assert.Contains(" delta_candidates=1 deltas=2 deltas_rebound=1 ", report, StringComparison.Ordinal);
+        Assert.Contains(" delta_candidates=1 deltas=2 deltas_rebound=1 deltas_non_indexed=1 deltas_gpu_counts=1 deltas_empty=1 ", report, StringComparison.Ordinal);
         Assert.DoesNotContain("moved_", DrawRepeat.TakeReport(), StringComparison.Ordinal);
     }
 
@@ -186,6 +188,44 @@ public sealed class DrawDeltaTests : IDisposable
         Assert.Equal(3u, described.Emission.FirstIndex);
         // An offset register of the draw state wins over the shader's own.
         Assert.Equal(13, RenderRecorder.DescribeDelta(in before, 11, in arguments, OffsetInput(7, 5)).Emission.VertexOffset);
+    }
+
+    // Without an index buffer the counts are the draw's own too, a record's as the full path takes them, and an offset in a named
+    // register is added to the record's.
+    [Theory]
+    [InlineData(false, false, 40u, 3u)]
+    [InlineData(true, false, 47u, 3u)]
+    [InlineData(true, true, 47u, 8u)]
+    public void ADrawWithoutAnIndexBufferTakesTheCountsOfItsOwnRecord(bool vertexInRegister, bool instanceInRegister, uint firstVertex, uint firstInstance)
+    {
+        var arguments = new DrawAutoArguments(0, 0, 1, 0, 0, 0, DrawOffsetSource.IndirectArguments, IndirectArgumentsAddress: 0x1000,
+            FirstVertexInRegister: vertexInRegister, FirstInstanceInRegister: instanceInRegister);
+        var before = new RenderRecorder.RepeatedDraw(new DrawCall("DrawAuto", RecordedOperation.DrawIndexAuto, 99, 98, 97),
+            new DrawEmission(false, 0, 96, 95), default);
+
+        var resolved = RenderExecutor.WithRecord(in arguments, [12, 2, 40, 3]);
+        var described = RenderRecorder.DescribeDelta(in before, 11, in resolved, OffsetInput(7, 5));
+
+        Assert.Equal(new DrawCall("DrawAuto", RecordedOperation.DrawIndexAuto, 12, 2, 3), described.Draw);
+        Assert.Equal(new DrawEmission(false, 0, firstVertex, firstInstance), described.Emission);
+        Assert.False(described.DrawsNothing);
+        resolved = RenderExecutor.WithRecord(in arguments, [12, 0, 40, 3]);
+        Assert.True(RenderRecorder.DescribeDelta(in before, 11, in resolved, OffsetInput(7, 5)).DrawsNothing);
+        // Left to the GPU, the record is named and what it says is not known here.
+        described = RenderRecorder.DescribeDelta(in before, 11, in arguments, OffsetInput(7, 5));
+        Assert.Equal(0x1000ul, described.Emission.IndirectArgumentsAddress);
+        Assert.False(described.DrawsNothing);
+    }
+
+    // A direct one takes its packet's count and the offsets of its registers.
+    [Fact]
+    public void ADirectDrawWithoutAnIndexBufferTakesTheOffsetsOfItsOwnUserData()
+    {
+        var arguments = new DrawAutoArguments(0, 0, 6, 1, 0, 0, DrawOffsetSource.Packet);
+        var before = new RenderRecorder.RepeatedDraw(default, new DrawEmission(false, 0, 96, 95), default);
+        Assert.Equal(new DrawEmission(false, 0, 7, 5), RenderRecorder.DescribeDelta(in before, 0, in arguments, OffsetInput(7, 5)).Emission);
+        Assert.Equal(11u, RenderRecorder.DescribeDelta(in before, 11, in arguments, OffsetInput(7, 5)).Emission.FirstVertex);
+        Assert.Equal(6u, RenderRecorder.DescribeDelta(in before, 0, in arguments, OffsetInput(7, 5)).Draw.Count);
     }
 
     // The offsets a delta derives are those its full path draws with.

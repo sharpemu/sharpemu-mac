@@ -80,4 +80,26 @@ public sealed partial class RenderExecutor
             ? (arguments.BaseVertex + (arguments.BaseVertexInRegister ? ResolveVertexOffset(0, vertexInput) : 0),
                 arguments.FirstInstance + (arguments.FirstInstanceInRegister ? ResolveInstanceOffset(vertexInput) : 0))
             : (ResolveVertexOffset(indexOffset, vertexInput) + arguments.BaseVertex, ResolveInstanceOffset(vertexInput));
+
+    // The same for a draw without an index buffer, once its counts are read (WithRecord): its first vertex and first instance.
+    internal static (uint FirstVertex, uint FirstInstance) ResolveAutoOffsets(uint indexOffset, in DrawAutoArguments arguments,
+        VertexInputInfo vertexInput) =>
+        arguments.OffsetSource == DrawOffsetSource.IndirectArguments
+            ? (unchecked((uint)((int)arguments.FirstVertex + (arguments.FirstVertexInRegister ? ResolveVertexOffset(0, vertexInput) : 0))),
+                arguments.FirstInstance + (arguments.FirstInstanceInRegister ? ResolveInstanceOffset(vertexInput) : 0))
+            : (unchecked((uint)(ResolveVertexOffset(indexOffset, vertexInput) + (int)arguments.FirstVertex)), ResolveInstanceOffset(vertexInput));
+
+    // Whether the counts of the last indirect draw without an index buffer were read on the CPU for the host's launch alone
+    // (IRenderHost.TakesIndirectDrawArguments): another draw of its state, whose record the GPU still writes, leaves them there.
+    internal bool ReadCountsForLaunch { get; private set; }
+
+    // An indirect draw's arguments with the counts and offsets its record holds, as a draw that has them.
+    internal static DrawAutoArguments WithRecord(in DrawAutoArguments arguments, ReadOnlySpan<uint> record) => arguments with
+    {
+        VertexCount = record[0],
+        InstanceCount = record[1],
+        FirstVertex = record[2],
+        FirstInstance = record[3],
+        IndirectArgumentsAddress = 0,
+    };
 }

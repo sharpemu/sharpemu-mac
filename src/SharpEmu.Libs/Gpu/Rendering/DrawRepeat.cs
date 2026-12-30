@@ -17,6 +17,7 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 /// moved since (command buffer, encoder, pass, image epochs, pipeline). The command thread, which sees the same
 /// snapshot, submits no resolution for such a draw (SHARPEMU_DRAW_REPEAT_WITHOUT_JOBS); one that cannot repeat after
 /// all takes the full path with the programs resolved for the draw before it (RenderExecutor.ProgramCarry).
+/// A draw without an index buffer repeats too, unless SHARPEMU_DRAW_DELTA_NON_INDEXED=0; it keeps its resolution.
 /// <list type="bullet">
 /// <item>unset or 1: on.</item>
 /// <item>0: off, every draw takes the full path.</item>
@@ -43,6 +44,9 @@ public static class DrawRepeat
 
     internal static RepeatMode Parse(string? value) => (RepeatMode)LiveSwitches.ParseDrawRepeatEnvironment(value);
 
+    // Whether a repeat of the kind takes the full path, to be compared.
+    internal static bool Verifies(bool indexed) => Mode == RepeatMode.Verify || (!indexed && DrawDelta.VerifiesNonIndexed);
+
     // The command thread leaves out the resolution of a draw it expects to repeat.
     internal static bool SkipsJobs => LiveSwitches.DrawRepeatWithoutJobs.Value != 0 && Mode == RepeatMode.On;
 
@@ -58,7 +62,7 @@ public static class DrawRepeat
         OtherKind,
         // One of the two is direct and the other indirect, or a run of indirect draws in one item.
         Indirect,
-        // Candidates the fast path refuses.
+        // Candidates the fast path refuses. Automatic: not indexed, with SHARPEMU_DRAW_DELTA_NON_INDEXED=0.
         Automatic,
         Snapshots,
         Queue,
@@ -66,6 +70,8 @@ public static class DrawRepeat
         ArgumentWindow,
         ZeroCount,
         NoTemplate,
+        // The template reads through device addresses, whose ranges only a replay binds again.
+        DeviceAddresses,
         Trace,
         PendingStores,
         HostOff,
@@ -108,7 +114,7 @@ public static class DrawRepeat
     private static readonly string[] RefusalNames =
     [
         "not_adjacent", "other_banks", "other_kind", "indirect",
-        "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores",
+        "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "device_addresses", "trace", "pending_stores",
         "host_off", "host_sequence", "host_relay", "host_serial", "host_pass", "host_images", "host_pipeline",
         "host_bindings", "host_owed_stores", "record_pending", "index_unmapped", "index_moved", "held_fills",
     ];

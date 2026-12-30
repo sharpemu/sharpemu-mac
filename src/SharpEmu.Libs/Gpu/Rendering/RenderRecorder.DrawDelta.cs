@@ -46,6 +46,12 @@ internal sealed partial class RenderRecorder
             return DrawDelta.Refusal.Trace;
         }
 
+        // The switch may have moved since the template armed; under verify the replay itself is what is compared.
+        if (_repeatReadsPointers && (!ReplaysPointerReads || VerifiesPointerReads))
+        {
+            return DrawDelta.Refusal.PointerReads;
+        }
+
         var sequence = _host.CurrentItemSequence;
         if (!DrawReplayEnabled || !_replayValid || sequence == 0 || sequence != _replaySequence + 1)
         {
@@ -69,9 +75,9 @@ internal sealed partial class RenderRecorder
     /// <list type="bullet">
     /// <item>Its kind, topology, restart, dynamic state, targets, object id and quad coverage come from the registers and from
     /// program properties: both are the sealed draw's, once the handles and the stages' programs are.</item>
-    /// <item>No trace, run, mesh or tessellation program, metadata clear quad or device address: the template armed without
+    /// <item>No trace, run, mesh or tessellation program, or metadata clear quad: the template armed without
     /// (RefuseArm), and each follows from the registers and the programs. CheckRepeat asks for the traces again.</item>
-    /// <item>No store: a program without written buffers, storage images or device addresses has none in any draw; the
+    /// <item>No store: a program without written buffers, storage images or device-address stores has none in any draw; the
     /// descriptors of written buffers are the draw's own, so those are asked again (StoresMemory).</item>
     /// <item>The pipeline: its key is the registers' stamps, the targets, the handles, the vertex input, the interpolator words
     /// and the blending flag. The last three come from the resolution and are compared.</item>
@@ -168,12 +174,40 @@ internal sealed partial class RenderRecorder
     }
 
     /// <summary>
+    /// The same for a draw without an index buffer: its counts are those of <paramref name="resolved"/>, which TryDescribeRepeat read,
+    /// or left to the GPU at its record's address.
+    /// </summary>
+    internal static RepeatedDraw DescribeDelta(in RepeatedDraw repeated, uint indexOffset, in DrawAutoArguments resolved, VertexInputInfo vertexInput)
+    {
+        var (firstVertex, firstInstance) = RenderExecutor.ResolveAutoOffsets(indexOffset, in resolved, vertexInput);
+        return repeated with
+        {
+            Draw = repeated.Draw with { Count = resolved.VertexCount, InstanceCount = resolved.InstanceCount, FirstInstance = resolved.FirstInstance },
+            Emission = repeated.Emission with
+            {
+                FirstVertex = firstVertex, FirstInstance = firstInstance, IndirectArgumentsAddress = resolved.IndirectArgumentsAddress,
+            },
+        };
+    }
+
+    /// <summary>
     /// Binds the delta through the host's replay and encodes it (CheckRepeat, CheckDelta and CompareDelta passed just before).
     /// Afterwards the template, the sealed replay and the host's seals are those the full path's replay of the draw leaves.
     /// On a refusal nothing is drawn, the template is disarmed and the draw takes the full path.
     /// </summary>
     internal DrawDelta.Refusal TryDrawDelta(ulong submitId, in RepeatedDraw repeated, in DeltaStages stages)
     {
+        // As before a full path's preparation: single-copy chunks under the ranges are given back, which can end the submission.
+        if (_repeatReadsPointers)
+        {
+            _host.BeforeDeviceAddressPreparation(stages.PixelActive ? [stages.Vertex, stages.Pixel] : [stages.Vertex]);
+            if (_host.CheckDrawRepeat() != DrawRepeat.Refusal.Count)
+            {
+                _repeatArmed = false;
+                return DrawDelta.Refusal.HostMoved;
+            }
+        }
+
         var refusal = DrawDelta.Refusal.Count;
         using (_host.BeginDrawDelta())
         {
@@ -215,6 +249,21 @@ internal sealed partial class RenderRecorder
             }
         }
 
+        var arguments = default(BufferBinding);
+        if (repeated.CountsOnGpu)
+        {
+            arguments = _host.ObtainBuffer(emission.IndirectArgumentsAddress, RenderExecutor.AutoIndirectArgumentsSize, isWritten: false);
+            if (_host.CheckDrawRepeat() != DrawRepeat.Refusal.Count)
+            {
+                return DrawDelta.Refusal.RecordMoved;
+            }
+
+            if (!TryGuardInScope(in emission, draw.Count, null, ref arguments))
+            {
+                return DrawDelta.Refusal.RecordGuard;
+            }
+        }
+
         var replayed = stages.Rebinds
             ? _host.TryReplayDrawTables(in _repeatPipeline, in vertex, in stages.Pixel, stages.PixelActive, stages.VertexTable, stages.PixelTable)
             : _host.TryReplayDraw(in _repeatPipeline, vertex.Resources.UserData,
@@ -234,7 +283,7 @@ internal sealed partial class RenderRecorder
             return DrawDelta.Refusal.HostReplayMoved;
         }
 
-        _host.SetDebugInformation(RecordedOperation.DrawIndex, submitId, draw.Count, 0, 1, draw.InstanceCount, index.Address);
+        SetSealedDrawDebugInformation(submitId, in repeated);
         // Whether the stages count any texture depends on the program and its mip statistics, which the comparison covers.
         if (_repeatNotesSampled)
         {
@@ -247,7 +296,20 @@ internal sealed partial class RenderRecorder
             SetDrawDebugPhase(submitId, in draw, 0x100);
         }
 
-        _host.DrawDeltaIndexed(binding, index.Type, draw.Count, draw.InstanceCount, emission.FirstIndex, emission.VertexOffset, emission.FirstInstance);
+        if (_repeatIndexed)
+        {
+            _host.DrawDeltaIndexed(binding, index.Type, draw.Count, draw.InstanceCount, emission.FirstIndex, emission.VertexOffset, emission.FirstInstance);
+        }
+        else if (repeated.CountsOnGpu)
+        {
+            _host.PrepareIndirectDraw(in _repeatPipeline, emission.IndirectArgumentsAddress, arguments, indexed: false, emission.IndirectIndexLimit);
+            _host.DrawDeltaIndirect(arguments);
+        }
+        else
+        {
+            _host.DrawSealedNonIndexed(draw.Count, draw.InstanceCount, emission.FirstVertex, emission.FirstInstance, rebound: true);
+        }
+
         if (_repeatSetAutoDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x600);
@@ -263,11 +325,17 @@ internal sealed partial class RenderRecorder
         _replaySequence = _host.CurrentItemSequence;
         _host.SealDrawReplay();
         _drawReplays.Increment();
+        if (_repeatReadsPointers)
+        {
+            _pointerReplays.Increment();
+        }
+
         if (ReadsFlattenedTable(vertex.Program) || (stages.PixelActive && ReadsFlattenedTable(stages.Pixel.Program)))
         {
             _drawTableReplays.Increment();
         }
 
+        _repeatVertexInput = stages.VertexInput;
         KeepRepeatStages(in vertex, in stages.Pixel);
         _repeatIndex = index;
         _repeatDraw = draw;

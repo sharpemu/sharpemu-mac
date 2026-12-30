@@ -9,8 +9,8 @@ using SharpEmu.Libs.Gpu.Scheduling;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
-// Draw repeat (DrawRepeat): the recorder's half. An indexed draw recorded as one plain native draw call (a direct one, or
-// an indirect one drawn from its final record, TakeFinalRecord), with no stores and nothing left to land, arms a template
+// Draw repeat (DrawRepeat): the recorder's half. A draw recorded as one plain native draw call (a direct one, or an indirect
+// one drawn from its final record, TakeFinalRecord, or from the counts the executor read, DrawAutoWithCpuArguments), with no stores and nothing left to land, arms a template
 // where the replay is sealed; the next draw of its kind under the same register snapshot (CommandStreamTranslation checks
 // that) is encoded from it with its own index range and counts.
 internal sealed partial class RenderRecorder
@@ -18,12 +18,20 @@ internal sealed partial class RenderRecorder
     // A draw as the template encodes it: the template's, with this draw's own index range, counts and offsets.
     internal readonly record struct RepeatedDraw(DrawCall Draw, DrawEmission Emission, IndexSource Index)
     {
-        // An indirect record can say nothing, and then nothing is encoded (as EmitDraw).
-        public bool DrawsNothing => Draw.Count == 0 || Draw.InstanceCount == 0;
+        // An indirect record can say nothing, and then nothing is encoded (as EmitDraw and DrawAutoWithCpuArguments). What one
+        // says that the GPU reads is not known.
+        public bool DrawsNothing => !CountsOnGpu && (Draw.Count == 0 || Draw.InstanceCount == 0);
+
+        public bool CountsOnGpu => Emission.IndirectArgumentsAddress != 0;
     }
 
     private bool _repeatArmed;
+    private bool _repeatIndexed;
     private bool _repeatIndirect;
+    private bool _repeatReadsPointers;
+    // Its offsets are what a repeat without an index buffer adds to its own first vertex and first instance.
+    private VertexInputInfo _repeatVertexInput = new();
+    private ShaderProgram _repeatVertexProgram;
     private ShaderStageResources _repeatVertexStage;
     private ShaderStageResources _repeatPixelStage;
     private bool _repeatNotesSampled;
@@ -42,8 +50,12 @@ internal sealed partial class RenderRecorder
 
     internal bool RepeatArmed => _repeatArmed;
 
-    // The armed template was an indirect draw: it repeats as indirect draws only, a direct one as direct draws.
+    // The armed template was recorded as an indirect draw: an indexed one repeats as indirect draws only, a direct one as direct
+    // draws. One without an index buffer whose counts the executor read is recorded as a direct one.
     internal bool RepeatIndirect => _repeatIndirect;
+
+    // The armed template reads through device addresses, whose ranges a repeat does not bind again: only a delta draws it.
+    internal bool RepeatReadsPointers => _repeatReadsPointers;
 
     // The template the last arm captured, for SHARPEMU_DRAW_REPEAT=verify.
     internal (DrawCall Draw, DrawEmission Emission, IndexSource Index, GuestPrimitiveType PrimitiveType) RepeatTemplate =>
@@ -52,8 +64,8 @@ internal sealed partial class RenderRecorder
     internal void DisarmRepeat() => _repeatArmed = false;
 
     // Where the replay is sealed: the draw kept its targets and stores nothing. draw and emission are what the recorder
-    // drew (an indirect record's words once TakeFinalRecord read them). Only an indexed draw drawn from guest index memory
-    // through the plain host draw call arms.
+    // drew (an indirect record's words once they are read). Only a draw through the plain host draw call arms, an indexed one from
+    // guest index memory.
     private void ArmRepeat(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput,
         in DrawCall draw, in DrawEmission emission)
     {
@@ -63,20 +75,26 @@ internal sealed partial class RenderRecorder
             return;
         }
 
-        if (RefuseArm(record, in state, vertexInput, pixelInput, in draw, in emission) is { } refusal)
+        var readsPointers = ReadsPointers(in vertexInput.StageRef, in PixelStageOf(state.PixelActive, pixelInput));
+        // A template that reads through device addresses is drawn as a delta alone, which binds through the sealed replay.
+        if (RefuseArm(record, in state, vertexInput, pixelInput, in draw, in emission, readsPointers && ReplaysPointerReads && _replayValid) is { } refusal)
         {
             DrawRepeat.RefuseArm(refusal);
             NoteArmRefusalDetail(refusal, record, in emission);
             return;
         }
 
-        if (!_host.ArmDrawRepeat())
+        if (!_host.ArmDrawRepeat(emission.Indexed))
         {
             DrawRepeat.RefuseArm(DrawRepeat.ArmRefusal.Host);
             return;
         }
 
+        _repeatReadsPointers = readsPointers;
+        _repeatIndexed = emission.Indexed;
         _repeatIndirect = record.Emission.IndirectArgumentsAddress != 0;
+        _repeatVertexInput = vertexInput;
+        _repeatVertexProgram = state.Programs.Vertex;
         ref readonly var pixelStage = ref PixelStageOf(state.PixelActive, pixelInput);
         _repeatNotesSampled = CountsSampledMips(in vertexInput.StageRef) || CountsSampledMips(in pixelStage);
         KeepRepeatStages(in vertexInput.StageRef, in pixelStage);
@@ -133,7 +151,7 @@ internal sealed partial class RenderRecorder
         : DrawRepeat.ArmEmission.Patches;
 
     internal static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput,
-        PixelInputInfo pixelInput, in DrawCall draw, in DrawEmission emission)
+        PixelInputInfo pixelInput, in DrawCall draw, in DrawEmission emission, bool pointersRebound = false)
     {
         ref readonly var index = ref record.Index;
         if (record.Kind != ResolvedDrawKind.Draw || record.TessellationHull is not null || vertexInput.Tessellation is not null)
@@ -141,7 +159,8 @@ internal sealed partial class RenderRecorder
             return DrawRepeat.ArmRefusal.Kind;
         }
 
-        if (record.WritesMemory || record.WritesGuestMemory || record.WriteStages != GpuPipelineStage.None)
+        // WritesMemory alone is a device-address read.
+        if ((record.WritesMemory && !pointersRebound) || record.WritesGuestMemory || record.WriteStages != GpuPipelineStage.None)
         {
             return DrawRepeat.ArmRefusal.Stores;
         }
@@ -162,19 +181,21 @@ internal sealed partial class RenderRecorder
             return DrawRepeat.ArmRefusal.Traced;
         }
 
-        // An indirect draw left on the GPU (its record not final) keeps its argument buffer.
-        if (!emission.Indexed || emission.IndirectArgumentsAddress != 0 || emission.TriangleListIndices != 0 || emission.PatchControlPoints != 0)
+        // An indexed indirect draw left on the GPU (its record not final) keeps its argument buffer. One without an index buffer is
+        // drawn as a delta from its own.
+        if ((!emission.Indexed && !DrawDelta.TakesNonIndexed) || (emission.Indexed && emission.IndirectArgumentsAddress != 0) || emission.TriangleListIndices != 0 || emission.PatchControlPoints != 0)
         {
             return DrawRepeat.ArmRefusal.Emission;
         }
 
         // Nothing was encoded: the encoder may not hold the draw's state.
-        if (draw.Count == 0 || draw.InstanceCount == 0)
+        if (emission.IndirectArgumentsAddress == 0 && (draw.Count == 0 || draw.InstanceCount == 0))
         {
             return DrawRepeat.ArmRefusal.ZeroCount;
         }
 
-        if (!index.Enabled || index.HostData is not null || index.Type is not (GpuIndexType.Uint16 or GpuIndexType.Uint32))
+        if (emission.Indexed &&
+            (!index.Enabled || index.HostData is not null || index.Type is not (GpuIndexType.Uint16 or GpuIndexType.Uint32)))
         {
             return DrawRepeat.ArmRefusal.Index;
         }
@@ -191,9 +212,10 @@ internal sealed partial class RenderRecorder
             return DrawRepeat.ArmRefusal.Topology;
         }
 
-        // A program that reads device addresses names memory no binding does.
-        if (vertexInput.StageRef.Program is not { UsesDeviceAddresses: false } ||
-            (state.PixelActive && pixelInput.StageRef.Program is not { UsesDeviceAddresses: false }))
+        // A program that reads device addresses names memory no binding does. pointersRebound: whoever draws the template binds
+        // its ranges again.
+        if (!pointersRebound && (vertexInput.StageRef.Program is not { UsesDeviceAddresses: false } ||
+            (state.PixelActive && pixelInput.StageRef.Program is not { UsesDeviceAddresses: false })))
         {
             return DrawRepeat.ArmRefusal.DeviceAddresses;
         }
@@ -299,6 +321,47 @@ internal sealed partial class RenderRecorder
     }
 
     /// <summary>
+    /// The same for a draw without an index buffer, whose counts and offsets are its packet's or its record's (resolved), as
+    /// DrawAutoWithCpuArguments and DrawAutoCore derive them. leavesRecord: its full path leaves the record to the GPU when the host
+    /// takes it so. False when it is to be read here and GPU work may still write it.
+    /// </summary>
+    internal bool TryDescribeRepeat(in DrawAutoArguments arguments, uint indexOffset, bool leavesRecord, out DrawAutoArguments resolved,
+        out RepeatedDraw repeated)
+    {
+        resolved = arguments;
+        if (arguments.IndirectArgumentsAddress != 0 && !(leavesRecord && _host.DrawsDeltasIndirect &&
+            LeavesRecord(arguments.IndirectArgumentsAddress)))
+        {
+            Span<uint> words = stackalloc uint[(int)(RenderExecutor.AutoIndirectArgumentsSize / sizeof(uint))];
+            if (!_host.TryReadFinalDrawCounts(arguments.IndirectArgumentsAddress, MemoryMarshal.AsBytes(words)))
+            {
+                repeated = default;
+                return false;
+            }
+
+            resolved = RenderExecutor.WithRecord(in arguments, words);
+        }
+
+        repeated = DescribeDelta(new RepeatedDraw(_repeatDraw, _repeatEmission, _repeatIndex), indexOffset, in resolved, _repeatVertexInput);
+        return true;
+    }
+
+    // Of the record alone, what RenderExecutor.CanDrawAutoIndirectOnGpu and the host ask before they leave it to the GPU.
+    private bool LeavesRecord(ulong address) =>
+        (address & 3) == 0 && address <= ulong.MaxValue - RenderExecutor.AutoIndirectArgumentsSize &&
+        _host.ClampMappedSize(address, RenderExecutor.AutoIndirectArgumentsSize) == RenderExecutor.AutoIndirectArgumentsSize &&
+        _host.TakesIndirectDrawArguments(_repeatVertexProgram, address, RenderExecutor.AutoIndirectArgumentsSize);
+
+    /// <summary>
+    /// Leaves the sealed draw to the next item in place of one that draws nothing (CheckRepeat passed just before).
+    /// </summary>
+    internal void PassSealedDraw()
+    {
+        _host.SealDrawRepeat();
+        KeepReplayAcrossRepeat();
+    }
+
+    /// <summary>
     /// Whether the repeated draw's index range is mapped whole. The full path stops a range at its mapped part
     /// (RenderExecutor); the armed template's own range went through it.
     /// </summary>
@@ -323,8 +386,7 @@ internal sealed partial class RenderRecorder
         var (draw, emission, index) = repeated;
         if (repeated.DrawsNothing)
         {
-            _host.SealDrawRepeat();
-            KeepReplayAcrossRepeat();
+            PassSealedDraw();
             return true;
         }
 
@@ -349,7 +411,7 @@ internal sealed partial class RenderRecorder
             }
         }
 
-        _host.SetDebugInformation(RecordedOperation.DrawIndex, submitId, draw.Count, 0, 1, draw.InstanceCount, index.Address);
+        SetSealedDrawDebugInformation(submitId, in repeated);
         if (_repeatNotesSampled)
         {
             NoteSampledTextures(_repeatVertexStage);
@@ -361,8 +423,16 @@ internal sealed partial class RenderRecorder
             SetDrawDebugPhase(submitId, in draw, 0x100);
         }
 
-        _host.RepeatDrawIndexed(binding, index.Type, draw.Count, draw.InstanceCount, emission.FirstIndex, emission.VertexOffset,
-            emission.FirstInstance);
+        if (_repeatIndexed)
+        {
+            _host.RepeatDrawIndexed(binding, index.Type, draw.Count, draw.InstanceCount, emission.FirstIndex, emission.VertexOffset,
+                emission.FirstInstance);
+        }
+        else
+        {
+            _host.DrawSealedNonIndexed(draw.Count, draw.InstanceCount, emission.FirstVertex, emission.FirstInstance, rebound: false);
+        }
+
         if (_repeatSetAutoDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x600);
@@ -373,6 +443,20 @@ internal sealed partial class RenderRecorder
         _repeatEmission = emission;
         KeepReplayAcrossRepeat();
         return true;
+    }
+
+    // As the executor describes the draw's record.
+    private void SetSealedDrawDebugInformation(ulong submitId, in RepeatedDraw repeated)
+    {
+        var (draw, emission, index) = repeated;
+        if (_repeatIndexed)
+        {
+            _host.SetDebugInformation(RecordedOperation.DrawIndex, submitId, draw.Count, 0, 1, draw.InstanceCount, index.Address);
+        }
+        else
+        {
+            _host.SetDebugInformation(RecordedOperation.DrawIndexAuto, submitId, draw.Count, 0, emission.FirstVertex, draw.InstanceCount, draw.FirstInstance);
+        }
     }
 
     // A repeat changes nothing of what the adjacent-draw replay sealed (it commits no binding): a draw after it may still

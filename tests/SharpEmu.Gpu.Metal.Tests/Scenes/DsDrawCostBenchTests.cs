@@ -231,7 +231,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
     // CLOCK_THREAD_CPUTIME_ID: the recording thread's own CPU time.
     private static ulong ThreadCpuNanoseconds() => clock_gettime_nsec_np(16);
 
-    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas, TakeRepair }
+    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas, Pointers, MeshPointers, TakeRepair }
 
     // GameShaped: the draw stream split into this many submissions a round, a command buffer committed about every
     // SubmissionsPerCommit of them (Demon's Souls: ~39 submissions and ~17.5 command buffers a frame).
@@ -537,6 +537,67 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             return pm4.ToArray();
         }
 
+        // Pointers and MeshPointers: DeltaStream's passes as an open-world title draws them: no draw is indexed, the vertex
+        // stage (PointerVertex, or PointerMeshVertex as a primitive shader) loads its positions through a pointer in the user
+        // data, and that pointer and the tables move with every draw. Of ten draws _CPU_COUNTED (1) take their counts from a
+        // record the CPU wrote, _EMPTY (2) more have one that says to draw nothing, and _GPU_COUNTED (5) one that GPU work of the
+        // same command buffer may still write; the others are direct.
+        uint[] PointerStream(bool mesh)
+        {
+            var pm4 = new ScenePm4();
+            var passLength = (drawCount + Passes - 1) / Passes;
+            for (var set = 0; set < TargetSets; set++)
+            {
+                depths[set] = rig.Memory.Allocate(TargetSize * TargetSize * 4 + 0x10000, 0x10000);
+                rig.Memory.Write<float>(depths[set], [.. Enumerable.Repeat(1f, (int)(TargetSize * TargetSize))]);
+            }
+
+            int Share(string name, int fallback) =>
+                int.TryParse(Environment.GetEnvironmentVariable($"SHARPEMU_DS_DRAW_BENCH_{name}"), out var value) && value >= 0 ? value : fallback;
+            var counted = Share("CPU_COUNTED", 1);
+            var empty = Share("EMPTY", 2);
+            var gpuCounted = Share("GPU_COUNTED", 5);
+            // The record of the GPU's own store comes first, and no draw names it.
+            var gpuRecords = rig.Memory.Upload<uint>([.. Enumerable.Range(0, drawCount + 1).SelectMany(_ => new uint[] { 6, 1, 0, 0 })], 256);
+            IndirectArgumentSceneTests.WriteRecordsOnTheGpu(rig, pm4, gpuRecords, ((uint)drawCount + 1) * 16, 6, 1, 0);
+            var vertexProgram = rig.Program(mesh ? PointerMeshVertex : PointerVertex);
+            var pixels = new[] { 5, 6 }.Select(attachments => rig.Program(TablePixel(attachments, textures: 4))).ToArray();
+            var constants = Enumerable.Range(0, 64).Select(_ => rig.Memory.Upload<float>([0.0625f, 0, 0, 0, 0, 0, 0, 0], 256)).ToArray();
+            var positions = meshes.Select(item => rig.Read<uint>(item.table, 2)).Select(words => words[0] | ((ulong)(words[1] & 0xFFFF) << 32)).ToArray();
+            for (var draw = 0; draw < drawCount; draw++)
+            {
+                var pass = draw / passLength;
+                var item = (draw * 5 + pass) % Meshes;
+                var material = materials[pass % Materials];
+                if (draw % passLength == 0)
+                {
+                    EmitDraw(pm4, 0, pass, fullState: true, meshes[item], material, constants[draw % constants.Length]);
+                    continue;
+                }
+
+                uint[] vertexData = [Descriptors.Lo(meshes[item].table), Descriptors.Hi(meshes[item].table), Descriptors.Lo(positions[item]), Descriptors.Hi(positions[item])];
+                uint[] pixelData = [Descriptors.Lo(material), Descriptors.Hi(material), 0, 0, .. Descriptors.Buffer(constants[draw % constants.Length], 16, 2)];
+                if (draw % passLength == 1)
+                {
+                    var state = new SceneState(TargetSize, TargetSize);
+                    state.Context.Clear();
+                    state.Uconfig.Clear();
+                    state.Shader.Clear();
+                    if (mesh) state.PassthroughPrimitiveShader();
+                    state.VertexShader(vertexProgram, vertexData).PixelShader(pixels[pass % 2], pixelData).Emit(pm4);
+                }
+
+                pm4.Shader(Sh.UserDataGs0, vertexData);
+                pm4.Shader(Sh.UserDataPs0, pixelData);
+                var kind = draw * 7 % 10;
+                if (kind < counted + empty) pm4.DrawIndirect(rig.Memory.Upload<uint>([kind < counted ? 6u : 0u, 1, 0, 0], 16));
+                else if (kind < counted + empty + gpuCounted) pm4.DrawIndirect(gpuRecords + (((ulong)draw + 1) * 16));
+                else pm4.DrawAuto(6);
+            }
+
+            return pm4.ToArray();
+        }
+
         // RGBA32F 16x16 storage images: the first sixteen dispatches sample sources, the others what dispatch n - 16
         // stored; every dispatch stores two images and a buffer no other writes, so the results do not depend on order.
         var sources = Enumerable.Range(0, StorageImages).Select(index =>
@@ -803,6 +864,13 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 results.Add(MeasureDeltas(rig, deltas, drawCount, warm, rounds, [.. targets.SelectMany(set => set)]));
                 results.Add(MeasureResolveDeltas(rig, deltas, warm, rounds, [.. targets.SelectMany(set => set)],
                     [.. materials.Select(static material => (Descriptors.Lo(material), Descriptors.Hi(material)))]));
+                continue;
+            }
+
+            if (variation is Variation.Pointers or Variation.MeshPointers)
+            {
+                var pointers = PointerStream(mesh: variation == Variation.MeshPointers);
+                results.Add(MeasurePointers(rig, pointers, drawCount, warm, rounds, [.. targets.SelectMany(set => set)], variation));
                 continue;
             }
 
