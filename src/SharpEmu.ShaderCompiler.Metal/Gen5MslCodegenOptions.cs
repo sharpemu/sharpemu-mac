@@ -245,6 +245,11 @@ public sealed record Gen5MslCodegenOptions(
     /// every read.</summary>
     public bool RunningLaneSwizzles { get; init; } = true;
 
+    /// <summary>A compute program's threads test their ids only against a thread count the dispatch has, and the launch mask of a
+    /// group the dispatch can end inside comes from three counts, not from a loop over its lanes
+    /// (Gen5MslTranslator.LeanEntry.cs). SHARPEMU_MSL_LEAN_ENTRY=0 emits both as before.</summary>
+    public bool LeanComputeEntry { get; init; } = true;
+
     /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
     /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
     /// and the range check of a V# in scalar registers. With ?: and &amp;&amp; in place Metal keeps each as branches. The results
@@ -598,6 +603,7 @@ public sealed record Gen5MslCodegenOptions(
                 ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         RunningLaneSwizzles = Environment.GetEnvironmentVariable("SHARPEMU_MSL_RUNNING_LANE_SWIZZLES") != "0",
+        LeanComputeEntry = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LEAN_ENTRY") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",

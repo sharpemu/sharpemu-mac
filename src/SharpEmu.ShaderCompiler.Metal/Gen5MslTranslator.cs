@@ -2189,6 +2189,10 @@ public static partial class Gen5MslTranslator
                 {
                     EmitBridgedLaunchMask(source);
                 }
+                else if (EntryExecIsLaunchMask && _options.LeanComputeEntry)
+                {
+                    EmitLaunchBox(source);
+                }
                 else if (EntryExecIsLaunchMask)
                 {
                     // The launch EXEC of the one wave: the group's lanes inside the dispatch. Every thread works it
@@ -2222,6 +2226,10 @@ public static partial class Gen5MslTranslator
                     source.AppendLine(
                         "    exec = ((sharpemu_wave_lane < 32u ? (sharpemu_launch_lo >> sharpemu_wave_lane) : " +
                         "(sharpemu_launch_hi >> (sharpemu_wave_lane - 32u))) & 1u) != 0u;");
+                }
+                else if (_options.LeanComputeEntry)
+                {
+                    EmitBoundedLaneTest(source);
                 }
                 else
                 {

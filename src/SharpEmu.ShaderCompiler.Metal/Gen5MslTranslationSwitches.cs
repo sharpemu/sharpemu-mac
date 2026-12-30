@@ -75,6 +75,7 @@ public static class Gen5MslTranslationSwitches
         "SHARPEMU_MSL_LDSSIZE",
         "SHARPEMU_MSL_LDS_ATOMIC_ORDER",
         "SHARPEMU_MSL_LDS_RANGE_PROOF",
+        "SHARPEMU_MSL_LEAN_ENTRY",
         "SHARPEMU_MSL_MASKBALLOT",
         "SHARPEMU_MSL_MASK_PAIRS",
         "SHARPEMU_MSL_MATHMODE",
