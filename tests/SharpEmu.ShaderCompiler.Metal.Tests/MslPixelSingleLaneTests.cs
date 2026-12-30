@@ -19,7 +19,9 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
 {
     private const uint Size = 32;
 
-    private static readonly Gen5MslCodegenOptions Ballots = new() { SinglePixelLanes = false, PixelLaneBits = false };
+    private static readonly Gen5MslCodegenOptions Ballots = new() { SinglePixelLanes = false, PixelLaneBits = false, QuadWaves = false };
+    private static readonly Gen5MslCodegenOptions QuadBallots = Ballots with { QuadWaves = true };
+    private static readonly Gen5MslCodegenOptions SimdLaneBits = new() { QuadWaves = false };
 
     // SGPRs: s[0:7] the image, s[8:11] the sampler, s[12:15] the buffer, from s16 on free.
     // VGPRs: v0, v1 the position; the prologue makes v2, v3 the pixel, v4, v5 a texture coordinate, v6 its checkerboard bit,
@@ -351,7 +353,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         var shader = Compile(words, new Gen5MslCodegenOptions { PixelLaneBits = false });
         Assert.False(shader.RunsSingleLanes, shader.Source);
         Assert.Contains(reason, shader.WaveLanesReason, StringComparison.Ordinal);
-        Assert.Equal(Compile(words, Ballots).Source, shader.Source);
+        Assert.Equal(Compile(words, QuadBallots).Source, shader.Source);
     }
 
     [Theory]
@@ -361,8 +363,13 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         var shader = Compile(LaneBits[name]);
         Assert.False(shader.RunsSingleLanes);
         Assert.True(shader.MasksHoldLaneBits, shader.WaveLanesReason);
-        Assert.Contains("[[thread_index_in_simdgroup]]", shader.Source, StringComparison.Ordinal);
-        Assert.DoesNotMatch(@"s\[\d+\] = sharpemu_ballot\(", shader.Source);
+        // A program that only wants its lane's number asks the wave nothing.
+        Assert.Contains(name is "lane-number" or "scratch-by-lane" ? "[[thread_index_in_simdgroup]]" : "[[thread_index_in_quadgroup]]",
+            shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"s\[\d+\] = sharpemu_(quad_)?ballot\(", shader.Source);
+        var simd = Compile(LaneBits[name], SimdLaneBits);
+        Assert.Contains("[[thread_index_in_simdgroup]]", simd.Source, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"s\[\d+\] = sharpemu_ballot\(", simd.Source);
         Assert.False(Compile(LaneBits[name], new Gen5MslCodegenOptions { PixelLaneBits = false }).MasksHoldLaneBits);
     }
 
@@ -372,7 +379,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     {
         var shader = Compile(Refused[name].Words);
         Assert.False(shader.MasksHoldLaneBits, shader.Source);
-        Assert.Equal(Compile(Refused[name].Words, Ballots).Source, shader.Source);
+        Assert.Equal(Compile(Refused[name].Words, QuadBallots).Source, shader.Source);
     }
 
     [Fact]
@@ -388,7 +395,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     {
         var source = Compile(LaneBits["both-kinds-of-branch"]).Source;
         // The derivative's and the loop's; the store's branch asks for the lane's bit.
-        Assert.Equal(2, source.Split("simd_any(exec)").Length - 1);
+        Assert.Equal(2, source.Split("quad_any(exec)").Length - 1);
         Assert.Matches(@"if \(!?\(?!?exec\)?\)", source);
     }
 
@@ -403,7 +410,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         var laneBitsRefused = Gen5MslTranslator.LaneBitsRefused;
         var laneBits = Compile(Qualifying["whole-quad-then-exact"], labelled);
         Assert.True(laneBits.MasksHoldLaneBits);
-        Assert.Contains("simd_any(exec)", laneBits.Source, StringComparison.Ordinal);
+        Assert.Contains("quad_any(exec)", laneBits.Source, StringComparison.Ordinal);
         Assert.Equal(laneBitsRefused, Gen5MslTranslator.LaneBitsRefused);
         Assert.True(Gen5MslTranslator.SingleLanesRefused > refused);
         Assert.True(Compile(Qualifying["stores-under-exec"], labelled).RunsSingleLanes);
@@ -471,6 +478,16 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
             // A picture with nothing in it would match whatever the program did.
             Assert.InRange(drawn, 50, (int)(Size * Size) - 50);
             Assert.True(written > 20 || !(words.AsSpan().IndexOf(Store) >= 0 || words.AsSpan().IndexOf(AtomicAdd) >= 0), name);
+            // The waves of a SIMD-group and of a quad, with each kind of mask.
+            foreach (var (form, options) in new[] { ("ballots of a quad", QuadBallots), ("lane bits of a SIMD-group", SimdLaneBits) })
+            {
+                var other = Draw(Compile(words, options), triangles, texture, sampler);
+                if (!other.Texels.AsSpan().SequenceEqual(wave.Texels) || !other.Buffer.AsSpan().SequenceEqual(wave.Buffer))
+                {
+                    failures.Add($"{name}: {form} differ");
+                }
+            }
+
             if (!single.Texels.AsSpan().SequenceEqual(wave.Texels))
             {
                 failures.Add($"{name}: the pictures differ");

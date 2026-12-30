@@ -260,17 +260,21 @@ public sealed class Gen5MslLaneSlotLdsTests(ITestOutputHelper output)
     // The array (wave64: rows of 32 are too close) and the slots (wave32) have to give every covered pixel the same: on a
     // draw of one pixel, whose quad is three helpers, and on one with a slanted edge, whose quads are of every kind.
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    public void HelperLanesKeepTheirSpills(bool wave32, bool onePixel)
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    public void HelperLanesKeepTheirSpills(bool wave32, bool onePixel, bool quads)
     {
         if (SkipWithoutMetalDevice("the helper lanes' spill draw")) return;
 
         const uint size = 64;
         const float pixel = 2f / size;
-        var shader = Compile(QuadSpillWords, structured: true, wave32);
+        var shader = Compile(QuadSpillWords, structured: true, wave32, quads);
         Assert.Contains(wave32 ? "    thread uint sharpemu_lds[4];" : "    thread uint sharpemu_lds[2048];", shader.Source, StringComparison.Ordinal);
         Assert.True(MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out var error), $"{error}\n{shader.Source}");
         float[] triangle = onePixel
@@ -310,7 +314,7 @@ public sealed class Gen5MslLaneSlotLdsTests(ITestOutputHelper output)
         }
 
         output.WriteLine($"wave32={wave32} lanes={lanes.Count} pixels of partial quads={partialQuads}");
-        Assert.Equal(onePixel ? 1 : 32, lanes.Count);
+        Assert.Equal(onePixel ? 1 : quads ? 4 : 32, lanes.Count);
         Assert.True(onePixel ? partialQuads == 1 : partialQuads > 8, $"{partialQuads} pixels in partial quads");
     }
 
@@ -395,7 +399,7 @@ public sealed class Gen5MslLaneSlotLdsTests(ITestOutputHelper output)
         }
         """;
 
-    private static Gen5MslShader Compile(uint[] words, bool structured, bool wave32 = false)
+    private static Gen5MslShader Compile(uint[] words, bool structured, bool wave32 = false, bool quads = true)
     {
         var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("lane-slot-lds", words, 0, 0));
         var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Pixel,
@@ -403,7 +407,7 @@ public sealed class Gen5MslLaneSlotLdsTests(ITestOutputHelper output)
             enableGraphicsSubgroupOperations: true, pixelGuestWave32: wave32);
         Assert.True(
             Gen5MslTranslator.TryCompileProgram(
-                request, out var shader, out var error, new Gen5MslCodegenOptions(StructuredControlFlow: structured)),
+                request, out var shader, out var error, new Gen5MslCodegenOptions(StructuredControlFlow: structured) { QuadWaves = quads }),
             error);
         return shader;
     }

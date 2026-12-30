@@ -240,6 +240,11 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_PACK_HALF_STEP=0 keeps the clamp and the bit mask.</summary>
     public bool PackHalfStep { get; init; } = true;
 
+    /// <summary>A pixel program that asks its wave something asks its quad: which fragments share a wave is not the program's to
+    /// know, and a wave of one quad is one the guest makes (Gen5MslTranslator.QuadWaves.cs). SHARPEMU_MSL_QUAD_WAVES=0 makes the
+    /// SIMD-group the wave.</summary>
+    public bool QuadWaves { get; init; } = true;
+
     /// <summary>What a pixel program with host interpolants interpolates lies in as few vectors as hold it
     /// (Gen5InterpolantPacking). Its vertex stage follows the process-wide setting, so only a test sets it here.</summary>
     public bool PackInterpolants { get; init; } = Gen5InterpolantPacking.Enabled;
@@ -598,6 +603,7 @@ public sealed record Gen5MslCodegenOptions(
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
         PackHalfStep = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACK_HALF_STEP") != "0",
+        QuadWaves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_QUAD_WAVES") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
         WaveUniformValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_UNIFORM") != "0",

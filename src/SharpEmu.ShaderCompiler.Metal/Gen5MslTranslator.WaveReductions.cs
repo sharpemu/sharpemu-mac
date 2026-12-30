@@ -36,6 +36,9 @@ public static partial class Gen5MslTranslator
         // Rows: a bit per row of 16 lanes the read covers, 0 for the V_CNDMASK.
         private readonly record struct WaveReduction(int CndmaskIndex, uint Vector, string Operation, bool Signed, uint Identity, uint Rows);
 
+        // Rows of the V_PERMLANEX16 between the two rows' scans.
+        private const uint RowExchange = uint.MaxValue;
+
         // VCC_LO: SGPRs from here on (VCC, trap registers, M0, NULL, EXEC) are written by instructions that do not name them.
         private const uint FirstSpecialScalarRegister = VccLoRegister;
 
@@ -86,6 +89,21 @@ public static partial class Gen5MslTranslator
             }
 
             var destination = _request.Program.Instructions[index].Destinations[0].Value;
+            _reducedLaneReads.Add(index);
+            if (reduction.Rows == RowExchange)
+            {
+                // Lane 15 of a row that has no thread at all: every lane of it had the identity, and so has the scan. A wave that
+                // is one quad never has the other row; the SIMD-group's text stays as it was without them.
+                if (_options.QuadWaves)
+                {
+                    StoreVector(destination,
+                        $"((sharpemu_ballot(true) >> ((sharpemu_lane & 16u) ^ 16u)) & 0xFFFFu) == 0u ? " +
+                        $"{FormatUInt(reduction.Identity)} : {VectorExpression(destination)}");
+                }
+
+                return;
+            }
+
             var rows = reduction.Rows & 3u;
             if (rows == 0)
             {
@@ -169,6 +187,7 @@ public static partial class Gen5MslTranslator
 
             at++;
             var halves = wave64 && IsRowExchange(block, at, vector, scan!);
+            var exchangeIndex = at;
             if (halves)
             {
                 at += 2;
@@ -210,6 +229,11 @@ public static partial class Gen5MslTranslator
 
             found ??= new Dictionary<int, WaveReduction>();
             found[cndmaskIndex] = new WaveReduction(cndmaskIndex, vector, operation, signed, identity, 0);
+            if (halves)
+            {
+                found[exchangeIndex] = new WaveReduction(cndmaskIndex, vector, operation, signed, identity, RowExchange);
+            }
+
             foreach (var (readIndex, rows) in reads)
             {
                 found[readIndex] = new WaveReduction(cndmaskIndex, vector, operation, signed, identity, rows);

@@ -1230,6 +1230,7 @@ public static partial class Gen5MslTranslator
                     $"[[function_constant({Gen5MslShader.MipStatisticsFunctionConstantIndex})]];");
             }
 
+            var ownText = source.Length;
             AppendBufferWordConstants(source);
             if (_usesRuntimeFormatStore)
             {
@@ -1843,6 +1844,7 @@ public static partial class Gen5MslTranslator
             }
 
             source.AppendLine("}");
+            NarrowWavesToQuads(source, ownText);
         }
 
         // Shared helpers: MSL allows free functions, so unaligned and subdword

@@ -15,7 +15,7 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// DPP, DS_SWIZZLE, a ballot, readlane/readfirstlane and an EXEC waterfall loop. Metal
 /// packs quads into simdgroups as it likes, and not always 32 lanes' worth, so each
 /// expectation comes from what the fragment itself reports: its lane (V_MBCNT) and the
-/// wave's entry EXEC, the lanes that run.
+/// wave's entry EXEC, the lanes that run. By default the wave is one quad (Gen5MslTranslator.QuadWaves.cs).
 /// </summary>
 public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
 {
@@ -76,6 +76,16 @@ public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
         0xBF810000,             // s_endpgm
     ];
 
+    // The same without its two reads past the quad: V_READLANE reads lane 1, and v7, a lane 16 away, is 0. Lanes that may not
+    // exist are still turned on before the loop. Its wave may be one quad.
+    private static readonly uint[] QuadLaneWords = [.. CrossLaneWords.Select(static word => word switch
+    {
+        0x00010B01u => 0x00010301u, // v_readlane_b32 s0, v1, 1
+        0xD8D4401Fu => 0x7E0E0280u, // v_mov_b32 v7, 0
+        0x07000101u => 0xBF800000u, // s_nop 0
+        _ => word,
+    })];
+
     private const string VertexSource = """
 
         struct SharpEmuWaveTestVertex
@@ -96,7 +106,7 @@ public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
     [Fact]
     public void PixelStageAddressesRealSimdgroupLanes()
     {
-        var source = Compile(enableGraphicsSubgroupOperations: true, structured: true).Source;
+        var source = Compile(enableGraphicsSubgroupOperations: true, structured: true, quads: false).Source;
 
         Assert.Contains("uint sharpemu_lane [[thread_index_in_simdgroup]]", source, StringComparison.Ordinal);
         Assert.Contains("(uint)(uint64_t)simd_ballot(value)", source, StringComparison.Ordinal);
@@ -106,6 +116,38 @@ public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
         // An EXEC write keeps only lanes that are running, so S_MOV EXEC, -1 in a part-filled
         // simdgroup leaves no bit that the waterfall loop could never clear.
         Assert.Contains("& sharpemu_ballot(true)", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ThePixelStagesWaveIsAQuad()
+    {
+        var source = Compile(enableGraphicsSubgroupOperations: true, structured: true).Source;
+        var own = source[source.IndexOf("fragment Gen5PsOut", StringComparison.Ordinal)..];
+
+        Assert.Contains("uint sharpemu_lane [[thread_index_in_quadgroup]]", own, StringComparison.Ordinal);
+        Assert.Contains("quad_shuffle(", own, StringComparison.Ordinal);
+        Assert.Contains("& sharpemu_quad_ballot(true)", own, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"\bsimd_(?!is_helper_thread)", own);
+        Assert.DoesNotContain("sharpemu_ballot(", own, StringComparison.Ordinal);
+    }
+
+    // Lanes that may not exist are turned on and lane 5 is read: a wave of one quad would have it on the guest, not here.
+    [Fact]
+    public void AReadPastTheQuadInWholeWaveCodeKeepsTheSimdgroup()
+    {
+        var source = Compile(enableGraphicsSubgroupOperations: true, structured: true, words: CrossLaneWords).Source;
+        Assert.Equal(Compile(enableGraphicsSubgroupOperations: true, structured: true, quads: false).Source, source);
+        Assert.Contains("[[thread_index_in_simdgroup]]", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnOperationAQuadDoesNotHaveKeepsTheSimdgroup()
+    {
+        Assert.Null(Gen5MslTranslator.QuadForms("uint t0 = simd_any(exec); uint t1 = simd_prefix_exclusive_sum(v0);"));
+        Assert.Equal("bool t0 = simd_is_helper_thread() && quad_any(exec);",
+            Gen5MslTranslator.QuadForms("bool t0 = simd_is_helper_thread() && simd_any(exec);"));
+        const string alone = "uint t0 = v0 + 1u;";
+        Assert.Same(alone, Gen5MslTranslator.QuadForms(alone));
     }
 
     [Fact]
@@ -135,14 +177,16 @@ public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void CoveredFragmentsExchangeLaneValues(bool structured)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public void CoveredFragmentsExchangeLaneValues(bool structured, bool quads)
     {
         if (SkipWithoutMetalDevice("the pixel wave execution test")) return;
 
         // One triangle over the whole target: no helpers, every fragment a live lane.
-        var texels = RenderOrThrow(structured, [-1f, -1f, 3f, -1f, -1f, 3f]);
+        var texels = RenderOrThrow(structured, quads, [-1f, -1f, 3f, -1f, -1f, 3f]);
 
         for (uint y = 0; y < TargetSize; y++)
         {
@@ -153,20 +197,27 @@ public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
                 // The guest quad layout: top-left, top-right, bottom-left, bottom-right.
                 Assert.Equal((x & 1u) | ((y & 1u) << 1), lane & 3u);
                 AssertGuestSemantics(texels, x, y, $"({x},{y})");
+                if (quads)
+                {
+                    Assert.Equal(0xFu, Texel(texels, x, y).A);
+                    Assert.Equal(Value(1), (Texel(texels, x, y).B >> 16) & 0xFFu);
+                }
             }
         }
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ASinglePixelSeesItsHelperQuadAndNothingElse(bool structured)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public void ASinglePixelSeesItsHelperQuadAndNothingElse(bool structured, bool quads)
     {
         if (SkipWithoutMetalDevice("the pixel wave execution test")) return;
 
         // Covers only the center of pixel (1,1), the bottom-right of its quad; the other
         // three run as helpers and the rest of the simdgroup does not run at all.
-        var texels = RenderOrThrow(structured, [-0.8f, 0.8f, -0.4f, 0.8f, -0.8f, 0.4f]);
+        var texels = RenderOrThrow(structured, quads, [-0.8f, 0.8f, -0.4f, 0.8f, -0.8f, 0.4f]);
 
         for (uint y = 0; y < TargetSize; y++)
         {
@@ -246,9 +297,9 @@ public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
 
     private static uint Value(uint lane) => (3 * lane) + 7;
 
-    private byte[] RenderOrThrow(bool structured, float[] triangle)
+    private byte[] RenderOrThrow(bool structured, bool quads, float[] triangle)
     {
-        var shader = Compile(enableGraphicsSubgroupOperations: true, structured);
+        var shader = Compile(enableGraphicsSubgroupOperations: true, structured, quads);
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out var error),
             $"Metal rejected the pixel wave MSL: {error}\n{shader.Source}");
@@ -273,15 +324,15 @@ public sealed class Gen5MslPixelWaveTests(ITestOutputHelper output)
         return texels;
     }
 
-    private static Gen5MslShader Compile(bool enableGraphicsSubgroupOperations, bool structured)
+    private static Gen5MslShader Compile(bool enableGraphicsSubgroupOperations, bool structured, bool quads = true, uint[]? words = null)
     {
-        var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-wave", CrossLaneWords, 0, 0));
+        var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-wave", words ?? (quads ? QuadLaneWords : CrossLaneWords), 0, 0));
         var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Pixel,
             pixelOutputs: [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Uint)],
             enableGraphicsSubgroupOperations: enableGraphicsSubgroupOperations);
         Assert.True(
             Gen5MslTranslator.TryCompileProgram(
-                request, out var shader, out var error, new Gen5MslCodegenOptions(StructuredControlFlow: structured)),
+                request, out var shader, out var error, new Gen5MslCodegenOptions(StructuredControlFlow: structured) { QuadWaves = quads }),
             error);
         return shader;
     }

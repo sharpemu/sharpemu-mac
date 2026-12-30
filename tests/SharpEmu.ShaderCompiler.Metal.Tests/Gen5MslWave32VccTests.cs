@@ -83,7 +83,7 @@ public sealed class Gen5MslWave32VccTests(ITestOutputHelper output)
         var laneShader = CompileGraphics(pixel, ShaderStage.Pixel, pixelGuestWave32: !wave64);
         Assert.Equal(wave64, ClearsVccHi(laneShader.Source));
         var pixelShader = CompileGraphics(pixel, ShaderStage.Pixel, pixelGuestWave32: !wave64,
-            options: new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false });
+            options: new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false, QuadWaves = false });
         Assert.Contains("s106 = sharpemu_ballot(vcc);", pixelShader.Source);
         Assert.Equal(wave64, ClearsVccHi(pixelShader.Source));
         // S_CBRANCH_VCCZ reads VCC_LO alone in wave32.
