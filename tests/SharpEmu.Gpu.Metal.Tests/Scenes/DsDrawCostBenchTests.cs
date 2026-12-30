@@ -231,7 +231,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
     // CLOCK_THREAD_CPUTIME_ID: the recording thread's own CPU time.
     private static ulong ThreadCpuNanoseconds() => clock_gettime_nsec_np(16);
 
-    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas }
+    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas, Shaders }
 
     // GameShaped: the draw stream split into this many submissions a round, a command buffer committed about every
     // SubmissionsPerCommit of them (Demon's Souls: ~39 submissions and ~17.5 command buffers a frame).
@@ -799,6 +799,13 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 results.Add(MeasureDeltas(rig, deltas, drawCount, warm, rounds, [.. targets.SelectMany(set => set)]));
                 results.Add(MeasureResolveDeltas(rig, deltas, warm, rounds, [.. targets.SelectMany(set => set)],
                     [.. materials.Select(static material => (Descriptors.Lo(material), Descriptors.Hi(material)))]));
+                continue;
+            }
+
+            if (variation == Variation.Shaders)
+            {
+                var shaders = ShaderStream(rig, drawCount, targets, depths, meshes, materials, out var stored);
+                results.Add(MeasureShaders(rig, shaders, drawCount, warm, rounds, [.. targets.SelectMany(set => set)], stored));
                 continue;
             }
 
