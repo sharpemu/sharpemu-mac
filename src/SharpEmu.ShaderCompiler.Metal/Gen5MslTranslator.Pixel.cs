@@ -1461,7 +1461,9 @@ public static partial class Gen5MslTranslator
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
             var channel = packed
                 ? $"as_type<float>({WithDefaultHalf(interpolation.Attribute, interpolation.Channel, $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]")})"
-                : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
+                : IsPackedSmooth(interpolation.Attribute)
+                    ? PackedInput(PixelInputControl(interpolation.Attribute) & 0x1Fu, Gen5InterpolantKind.Float, interpolation.Channel)!
+                    : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
             if (IsManuallyInterpolated(interpolation.Attribute))
             {
                 // Only feeds a hand interpolation whose result the host's replaces. That of V_INTERP_P2_F16 goes beside

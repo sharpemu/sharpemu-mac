@@ -80,8 +80,18 @@ public sealed class Gen5ManualInterpolationPlan
     public required IReadOnlyList<Gen5InterpolationRewrite> Rewrites { get; init; }
 
     /// <summary>What the paired vertex stage writes (ShaderCompileRequest.VertexInterpolants).</summary>
-    public uint[] EncodedInterpolants(ulong sampleZeroState) =>
-        Interpolants.Select(interpolant => interpolant.EncodedFor(sampleZeroState)).ToArray();
+    public uint[] EncodedInterpolants(ulong sampleZeroState)
+    {
+        var packed = Gen5InterpolantPacking.Pack(this, sampleZeroState);
+        return Interpolants
+            .Where(interpolant => !packed.Any(channel => channel.Location == interpolant.Location && channel.Kind == interpolant.Kind))
+            .Select(interpolant => interpolant.EncodedFor(sampleZeroState))
+            .Concat(packed.Select(static channel => channel.Encoded)).ToArray();
+    }
+
+    /// <summary>The params the program only interpolates, which can share vectors with <see cref="Interpolants"/>
+    /// (Gen5InterpolantPacking).</summary>
+    public IReadOnlyList<Gen5SmoothInput> SmoothInputs { get; init; } = [];
 
     /// <summary>The SPI_PS_INPUT_ADDR bits of the barycentrics whose I or J the program reads for something other than an
     /// interpolation: their input VGPRs have to hold them.</summary>
@@ -246,6 +256,8 @@ public static class Gen5ManualInterpolation
                 UnreadAttributes = unread,
                 Interpolants = [.. interpolants.Values],
                 Rewrites = rewrites,
+                SmoothInputs = Gen5InterpolantPacking.SmoothInputs(program, controls, customInterpolationMask, inputAddress,
+                    attributes | shared),
                 Barycentrics = barycentricsRead,
                 LeavesFirstPhases = besideFirstPhases is not null,
             };

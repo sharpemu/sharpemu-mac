@@ -235,6 +235,10 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_NATIVE_FLOAT_EDGES=0 emits the guest's rules around each.</summary>
     public bool NativeFloatEdges { get; init; } = true;
 
+    /// <summary>What a pixel program with host interpolants interpolates lies in as few vectors as hold it
+    /// (Gen5InterpolantPacking). Its vertex stage follows the process-wide setting, so only a test sets it here.</summary>
+    public bool PackInterpolants { get; init; } = Gen5InterpolantPacking.Enabled;
+
     /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
     /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
     /// and the range check of a V# in scalar registers. With ?: and &amp;&amp; in place Metal keeps each as branches. The results

@@ -187,7 +187,7 @@ public static class Gen5PixelInputMapping
     }
 
     // SPI_PS_INPUT_CNTL_n.FLAT_SHADE.
-    private const uint FlatShadeBit = 1u << 10;
+    internal const uint FlatShadeBit = 1u << 10;
 
     /// <summary>
     /// SHARPEMU_SMOOTH_FLAT_PARAMS (on unless "0"): a parameter one smooth and one flat slot read reaches both (see

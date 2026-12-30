@@ -229,7 +229,7 @@ public static partial class Gen5MslTranslator
             }
         }
 
-        return 16u + (16u * (uint)(parameters.Count + request.VertexInterpolants.Count)) + 48u;
+        return 16u + (16u * (uint)(parameters.Count + Gen5InterpolantPacking.Count(request.VertexInterpolants).Vectors)) + 48u;
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> MeshBudgetReported = new();
@@ -254,10 +254,8 @@ public static partial class Gen5MslTranslator
 
             offset = (offset + 15u) & ~15u;
             offset += 16u * (uint)_vertexOutputs.Count;
-            foreach (var encoded in _request.VertexInterpolants)
-            {
-                offset += Gen5Interpolant.IsEncodedAsHalves(encoded) ? 8u : 16u;
-            }
+            var (interpolants, halves) = Gen5InterpolantPacking.Count(_request.VertexInterpolants);
+            offset += (16u * (uint)interpolants) - (8u * (uint)halves);
 
             return (offset + 15u) & ~15u;
         }
