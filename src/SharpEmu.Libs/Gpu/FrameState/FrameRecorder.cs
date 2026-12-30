@@ -33,7 +33,7 @@ public sealed unsafe partial class FrameRecorder
     public const string FolderVariable = "SHARPEMU_FRAME_RECORD_DIR";
     public const string LimitVariable = "SHARPEMU_FRAME_RECORD_MAX_GB";
     // What stays free on the disk (a test writes megabytes and needs none).
-    internal static long KeepFreeBytes = 40L << 30;
+    public static long KeepFreeBytes { get; set; } = 40L << 30;
     // One request looks at frame after frame for a start, this long at most; each time the queues get this long to finish what they
     // have. The writing back of the images, once begun, and the last frame's end have a limit of their own.
     internal static TimeSpan MostSearch = TimeSpan.FromSeconds(60);
