@@ -241,6 +241,10 @@ public static class LiveSwitches
     // whose buffers or table differ bound again (DrawDelta.DeltaMode order).
     public static readonly LiveSwitch DrawDelta = Add(Verified("SHARPEMU_DRAW_DELTA"));
 
+    // Diagnostic: counts what each compute dispatch is against the dispatch replay, in the worker's report line
+    // (RenderRecorder.DispatchCensus). It hashes every dispatch's snapshot words, so it is off unless asked for.
+    public static readonly LiveSwitch DispatchCensus = Add(Flag("SHARPEMU_DISPATCH_CENSUS", unset: 0));
+
     // Whether a program resolution made ahead of its draw or dispatch still stands at its take. Both are read on the
     // worker alone, at the take or while a dispatch is consumed: what the resolving thread records does not depend on them.
     public static readonly LiveSwitch TakeOwnedShortcut = Add(Verified("SHARPEMU_TAKE_OWNED_SHORTCUT"));

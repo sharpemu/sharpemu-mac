@@ -342,6 +342,11 @@ internal sealed partial class RenderRecorder
                 _keptComputePipeline = pipeline;
             }
 
+            if (DispatchCensusOn)
+            {
+                NoteDispatchCensus(record, input.Stage);
+            }
+
             if (!TryReplayDispatch(record, computeProgram, input, in pipeline))
             {
                 RecordPreparedDispatch(record, computeProgram, input, program, in pipeline, spill.Groups, spill.Slots);
@@ -525,6 +530,20 @@ internal sealed partial class RenderRecorder
                 _dispatchReplaySequence = sequence;
                 _dispatchReplayValid = true;
                 _host.SealDispatchReplay();
+                if (DispatchCensusOn)
+                {
+                    NoteDispatchSeal(0);
+                }
+            }
+            else if (DispatchCensusOn)
+            {
+                NoteDispatchSeal(!DispatchReplayEnabled ? 1
+                    : record.IndirectArgumentsAddress != 0 ? 2
+                    : record.GpuThreadCounts ? 3
+                    : threadDispatch is not null ? 4
+                    : imageSnapshot != 0 ? 5
+                    : _host.CurrentItemSequence == 0 ? 6
+                    : 7);
             }
         }
     }
@@ -558,7 +577,7 @@ internal sealed partial class RenderRecorder
         }
 
         return FormattableString.Invariant($"dispatch_replays={_dispatchReplays.Take()} dispatch_replay_miss=") +
-            (parts.Count == 0 ? "none" : string.Join(",", parts));
+            (parts.Count == 0 ? "none" : string.Join(",", parts)) + TakeDispatchCensusReport();
     }
 
     private bool TryReplayDispatch(ResolvedDispatch record, ComputeProgram computeProgram, ComputeInputInfo input, in PipelineHandle pipeline)
