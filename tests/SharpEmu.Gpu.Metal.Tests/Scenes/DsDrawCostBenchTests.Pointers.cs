@@ -16,9 +16,9 @@ public sealed partial class DsDrawCostBenchTests
     // s[8:9] the vertex table (its second V# is loaded), s[10:11] a pointer to the positions, four floats a vertex.
     internal static readonly uint[] PointerVertex = [.. PointerFetch, 0xBF810000];
 
-    // The same as a primitive shader: its subgroup's space from the wave's counts in s3, then an S_BARRIER, the primitive
-    // from v0 (NGG passthrough) and the vertex as above.
-    internal static readonly uint[] PointerMeshVertex =
+    // What makes a vertex program a primitive shader the host runs as a mesh pipeline: its subgroup's space from the wave's
+    // counts in s3, then an S_BARRIER and the primitive from v0 (NGG passthrough).
+    internal static uint[] PrimitiveShaderHead =>
     [
         0x8700FF03, 0x000000FF,    // s_and_b32 s0, s3, 0xff
         0x9381FF03, 0x00080008,    // s_bfe_u32 s1, s3, 0x80008
@@ -27,9 +27,10 @@ public sealed partial class DsDrawCostBenchTests
         0xBF900009,                // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
         0xBF8A0000,                // s_barrier
         0xF8000941, 0x00000000,    // exp prim v0, off, off, off done
-        .. PointerFetch,
-        0xBF810000,                // s_endpgm
     ];
+
+    // PointerVertex as a primitive shader.
+    internal static readonly uint[] PointerMeshVertex = [.. PrimitiveShaderHead, .. PointerVertex];
 
     private static uint[] PointerFetch =>
     [
@@ -45,18 +46,25 @@ public sealed partial class DsDrawCostBenchTests
 
     private object MeasurePointers(SceneRig rig, uint[] words, int draws, int warm, int rounds, ulong[] targets, Variation variation)
     {
-        var pointers = LiveSwitches.DrawReplayPointerReads.Value;
+        var (pointers, nonIndexed) = (LiveSwitches.DrawReplayPointerReads.Value, LiveSwitches.DrawDeltaNonIndexed.Value);
         try
         {
             return MeasureArms(rig, words, draws, warm, rounds, targets, variation.ToString(),
             [
-                ("Full", static () => LiveSwitches.DrawReplayPointerReads.SetNow(0)),
-                ("Replay", static () => LiveSwitches.DrawReplayPointerReads.SetNow(1)),
+                ("Full", static () => Set(pointers: 0, nonIndexed: 0)),
+                ("Replay", static () => Set(pointers: 1, nonIndexed: 0)),
+                ("Delta", static () => Set(pointers: 1, nonIndexed: 1)),
             ]);
         }
         finally
         {
+            Set(pointers, nonIndexed);
+        }
+
+        static void Set(int pointers, int nonIndexed)
+        {
             LiveSwitches.DrawReplayPointerReads.SetNow(pointers);
+            LiveSwitches.DrawDeltaNonIndexed.SetNow(nonIndexed);
         }
     }
 }

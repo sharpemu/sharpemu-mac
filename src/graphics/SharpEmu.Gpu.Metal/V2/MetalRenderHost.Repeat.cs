@@ -10,10 +10,11 @@ using SharpEmu.ShaderCompiler.Resources;
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
-/// Draw repeat on the Metal host (DrawRepeat, RenderRecorder.Repeat.cs). An indexed draw recorded through the plain
-/// drawIndexedPrimitives branch arms. Once its item has ended the engine seals it: what the state it left on the encoder
+/// Draw repeat on the Metal host (DrawRepeat, RenderRecorder.Repeat.cs). A draw recorded through the plain
+/// drawIndexedPrimitives branch arms, and one without an index buffer through the drawPrimitives branch or as a mesh pipeline's
+/// launch (DrawMesh and DrawMeshIndirect, which send what the counts size for each draw). Once its item has ended the engine seals it: what the state it left on the encoder
 /// stands on (item count, command buffer, encoder, pass, image cache epochs, acquisitions). The next draw may be one more
-/// drawIndexedPrimitives on that encoder, with no other state sent, only while all of it stands: no other item and no
+/// such call on that encoder, with no other state sent, only while all of it stands: no other item and no
 /// relay command ran on the worker since, the same command buffer, encoder and pass, the binding epoch and image set
 /// unchanged with no refresh waiting, no completion stores owed, the same pipeline on the encoder, and no acquisition or
 /// binding reset since the seal.
@@ -22,6 +23,7 @@ internal sealed partial class MetalRenderHost
 {
     private bool _repeatArmed;
     private bool _repeatSealed;
+    private bool _repeatIndexed;
     private long _repeatItem;
     private ulong _repeatSerial;
     private MetalCommandBuffer _repeatCommandBuffer;
@@ -45,21 +47,23 @@ internal sealed partial class MetalRenderHost
     private long DrawRepeatItem =>
         UsesCommandThread && _commandThread is not null ? 1 + _replayItemSequence + _relay.CommandsRun : 0;
 
-    bool IRenderHost.ArmDrawRepeat()
+    bool IRenderHost.ArmDrawRepeat(bool indexed)
     {
         _repeatArmed = _repeatSealed = false;
         var entry = _boundGraphicsPipeline;
-        // The plain branch of IRenderHost.DrawIndexed, drawn once (no face passes, no pass-profile repeats).
+        // The plain branch of IRenderHost.DrawIndexed, or that or the mesh branch of Draw and DrawIndirect, drawn once (no face passes, no
+        // pass-profile repeats).
         if (DrawRepeatItem == 0 || _commandBuffer.IsNull || _renderEncoder.IsNull || !_renderingActive || entry is null ||
-            !ReferenceEquals(_pendingGraphicsPipeline, entry) || entry.Mesh is not null || entry.RectangleList ||
-            RewritesDraw(entry) || FacePassCount(entry) != 1 || _tinyPass || _indexBuffer == 0)
+            !ReferenceEquals(_pendingGraphicsPipeline, entry) || entry.RectangleList || FacePassCount(entry) != 1 || _tinyPass ||
+            (entry.Mesh is null ? RewritesDraw(entry) : indexed) || (indexed && _indexBuffer == 0))
         {
             return false;
         }
 
         _repeatEntry = entry;
         _repeatRequested = _requestedGraphicsPipeline;
-        _repeatIndexBinding = new BufferBinding((ulong)_indexBuffer, _indexOffset);
+        _repeatIndexed = indexed;
+        _repeatIndexBinding = indexed ? new BufferBinding((ulong)_indexBuffer, _indexOffset) : default;
         if (VerifiesTemplates)
         {
             _repeatState = DescribeEncodedState();
@@ -71,7 +75,7 @@ internal sealed partial class MetalRenderHost
 
     // The next draw may be compared with this one's state.
     private static bool VerifiesTemplates =>
-        DrawRepeat.Mode == DrawRepeat.RepeatMode.Verify || DrawDelta.Mode == DrawDelta.DeltaMode.Verify;
+        DrawRepeat.Mode == DrawRepeat.RepeatMode.Verify || DrawDelta.Mode == DrawDelta.DeltaMode.Verify || DrawDelta.VerifiesNonIndexed;
 
     void IRenderHost.SealDrawRepeat() => SealDrawRepeat();
 
@@ -173,7 +177,7 @@ internal sealed partial class MetalRenderHost
     private void EncodeSealedDraw(BufferBinding index, GpuIndexType type, uint indexCount, uint instanceCount,
         uint firstIndex, int vertexOffset, uint firstInstance, bool rebound)
     {
-        if (!_repeatArmed || !_repeatSealed || index.Handle == 0)
+        if (!_repeatArmed || !_repeatSealed || !_repeatIndexed || index.Handle == 0)
         {
             throw Fatal("A draw repeat has no sealed draw or no index buffer.");
         }
@@ -202,6 +206,71 @@ internal sealed partial class MetalRenderHost
         CountDraw(started);
         ProfileWork(entry, "draw-indexed", WorkShape.Indices(indexCount, instanceCount));
         _repeatIndexBinding = index;
+    }
+
+    // The plain and the mesh branch of Draw without ApplyGraphicsState.
+    void IRenderHost.DrawSealedNonIndexed(uint vertexCount, uint instanceCount, uint firstVertex, uint firstInstance, bool rebound)
+    {
+        if (!_repeatArmed || !_repeatSealed || _repeatIndexed)
+        {
+            throw Fatal("A draw repeat has no sealed draw without an index buffer.");
+        }
+
+        using (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Op(dispatch: false))
+        {
+            _overlapProbe?.NoteDraw();
+            _drawsInBuffer++;
+            var started = DrawTimingStart();
+            var entry = _repeatEntry!;
+            if (rebound)
+            {
+                ApplyDeltaBindings(entry);
+            }
+
+            OcclusionAuditPrepareDraw();
+            if (entry.Mesh is { } mesh)
+            {
+                DrawMesh(mesh, vertexCount, instanceCount, indexed: false, firstIndexOrVertex: firstVertex, baseVertex: 0,
+                    firstInstance: firstInstance);
+            }
+            else
+            {
+                _renderEncoder.DrawInstanced(entry.PrimitiveType, firstVertex, vertexCount, Math.Max(instanceCount, 1), firstInstance);
+            }
+
+            CountDraw(started);
+            ProfileWork(entry, entry.Mesh is null ? "draw" : "draw-mesh", WorkShape.Vertices(vertexCount, instanceCount));
+        }
+
+        if (!rebound)
+        {
+            SealDrawRepeat();
+        }
+        else if (VerifiesTemplates)
+        {
+            _repeatState = DescribeEncodedState();
+        }
+    }
+
+    // A launch is written in the pass, or the pass would have to end for it (BeginRendering).
+    bool IRenderHost.DrawsDeltasIndirect => LaunchesInPass;
+
+    // DrawIndirect whole: the guard and the launch may put a pipeline of their own on the encoder, after which ApplyGraphicsState
+    // sends the sealed draw's again; what else it compares is what the encoder has.
+    void IRenderHost.DrawDeltaIndirect(BufferBinding arguments)
+    {
+        if (!_repeatArmed || !_repeatSealed || _repeatIndexed)
+        {
+            throw Fatal("A draw delta has no sealed draw without an index buffer.");
+        }
+
+        _requestedGraphicsPipeline = _repeatRequested;
+        _pendingGraphicsPipeline = _repeatEntry;
+        ((IRenderHost)this).DrawIndirect(arguments);
+        if (VerifiesTemplates)
+        {
+            _repeatState = DescribeEncodedState();
+        }
     }
 
     BufferBinding IRenderHost.BoundIndexBuffer => _repeatIndexBinding;

@@ -58,6 +58,10 @@ public sealed class IndirectArgumentSceneTests(ITestOutputHelper output) : Scene
     internal static void WriteRecordOnTheGpu(SceneRig rig, ScenePm4 pm4, ulong record, uint x, uint y, uint z) =>
         Producer(rig, pm4, record, x, y, z).DispatchDirect(1, 1, 1);
 
+    /// <summary>The same through a buffer of that many bytes: every record in it is one GPU work may write, and the rest keep their words.</summary>
+    internal static void WriteRecordsOnTheGpu(SceneRig rig, ScenePm4 pm4, ulong records, uint bytes, uint x, uint y, uint z) =>
+        rig.ComputeSetup(pm4, ComputeScenePrograms.WriteDispatchArgs, [.. Vsharp(records, 4, bytes / 4), x, y, z], Threads).DispatchDirect(1, 1, 1);
+
     // ------------------------------------------------------------------ (a) CPU-written record
 
     [Theory]

@@ -535,8 +535,9 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
 
         // Pointers and MeshPointers: DeltaStream's passes as an open-world title draws them: no draw is indexed, the vertex
         // stage (PointerVertex, or PointerMeshVertex as a primitive shader) loads its positions through a pointer in the user
-        // data, and that pointer and the tables move with every draw. Of ten draws _CPU_COUNTED (3) take their counts from a
-        // record the CPU wrote, and _EMPTY (2) more have a record that says to draw nothing.
+        // data, and that pointer and the tables move with every draw. Of ten draws _CPU_COUNTED (1) take their counts from a
+        // record the CPU wrote, _EMPTY (2) more have one that says to draw nothing, and _GPU_COUNTED (5) one that GPU work of the
+        // same command buffer may still write; the others are direct.
         uint[] PointerStream(bool mesh)
         {
             var pm4 = new ScenePm4();
@@ -549,8 +550,12 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
 
             int Share(string name, int fallback) =>
                 int.TryParse(Environment.GetEnvironmentVariable($"SHARPEMU_DS_DRAW_BENCH_{name}"), out var value) && value >= 0 ? value : fallback;
-            var counted = Share("CPU_COUNTED", 3);
+            var counted = Share("CPU_COUNTED", 1);
             var empty = Share("EMPTY", 2);
+            var gpuCounted = Share("GPU_COUNTED", 5);
+            // The record of the GPU's own store comes first, and no draw names it.
+            var gpuRecords = rig.Memory.Upload<uint>([.. Enumerable.Range(0, drawCount + 1).SelectMany(_ => new uint[] { 6, 1, 0, 0 })], 256);
+            IndirectArgumentSceneTests.WriteRecordsOnTheGpu(rig, pm4, gpuRecords, ((uint)drawCount + 1) * 16, 6, 1, 0);
             var vertexProgram = rig.Program(mesh ? PointerMeshVertex : PointerVertex);
             var pixels = new[] { 5, 6 }.Select(attachments => rig.Program(TablePixel(attachments, textures: 4))).ToArray();
             var constants = Enumerable.Range(0, 64).Select(_ => rig.Memory.Upload<float>([0.0625f, 0, 0, 0, 0, 0, 0, 0], 256)).ToArray();
@@ -582,6 +587,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 pm4.Shader(Sh.UserDataPs0, pixelData);
                 var kind = draw * 7 % 10;
                 if (kind < counted + empty) pm4.DrawIndirect(rig.Memory.Upload<uint>([kind < counted ? 6u : 0u, 1, 0, 0], 16));
+                else if (kind < counted + empty + gpuCounted) pm4.DrawIndirect(gpuRecords + (((ulong)draw + 1) * 16));
                 else pm4.DrawAuto(6);
             }
 

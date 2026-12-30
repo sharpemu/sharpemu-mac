@@ -1,14 +1,18 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Rendering;
 
 // SHARPEMU_DRAW_REPEAT is on unless turned off: 0 takes the full path for every draw, verify and census keep their
 // meaning, and anything else is refused loudly.
+[Collection(SchedulingStateCollection.Name)]
 public sealed class DrawRepeatModeTests
 {
     [Theory]
@@ -58,8 +62,11 @@ public sealed class DrawRepeatModeTests
         Assert.NotEmpty(DrawRepeat.StateDifferences([("viewport", 1)], [("scissor", 1)], out _));
     }
 
-    private static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record) =>
-        RenderRecorder.RefuseArm(record, in record.State, new VertexInputInfo(), new PixelInputInfo(), in record.Draw, in record.Emission);
+    private static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record)
+    {
+        record.State.Programs = RenderExecutorFixtures.Programs();
+        return RenderRecorder.RefuseArm(record, in record.State, new VertexInputInfo(), new PixelInputInfo(), in record.Draw, in record.Emission);
+    }
 
     // A record's call-record callees may store where no binding says so (ResolvedDraw.WritesGuestMemory alone names them).
     [Fact]
@@ -82,6 +89,39 @@ public sealed class DrawRepeatModeTests
             Refuse(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesMemory = true, WritesGuestMemory = true }));
         Assert.Equal(DrawRepeat.ArmRefusal.Stores,
             Refuse(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesMemory = true, WriteStages = GpuPipelineStage.FragmentShaderBit }));
+    }
+
+    // A draw without an index buffer arms unless its switch is off, with counts of the GPU too; an indexed one with those does not.
+    [Fact]
+    public void ADrawWithoutAnIndexBufferArmsUnlessItsSwitchIsOff()
+    {
+        static ResolvedDraw Draw(ulong record = 0, uint count = 3, bool indexed = false) => new()
+        {
+            Kind = ResolvedDrawKind.Draw, PrimitiveType = GuestPrimitiveType.TriangleList,
+            Draw = new DrawCall("DrawAuto", RecordedOperation.DrawIndexAuto, count, 1, 0),
+            Emission = new DrawEmission(indexed, 0, 0, 0, IndirectArgumentsAddress: record),
+        };
+
+        var saved = LiveSwitches.DrawDeltaNonIndexed.Value;
+        try
+        {
+            foreach (var on in (int[])[1, 2])
+            {
+                LiveSwitches.DrawDeltaNonIndexed.SetNow(on);
+                // Past everything but the vertex program, which the record has none of.
+                Assert.Equal(DrawRepeat.ArmRefusal.DeviceAddresses, RefuseArm(Draw()));
+                Assert.Equal(DrawRepeat.ArmRefusal.DeviceAddresses, RefuseArm(Draw(record: 0x1000, count: 0)));
+                Assert.Equal(DrawRepeat.ArmRefusal.Emission, RefuseArm(Draw(record: 0x1000, indexed: true)));
+                Assert.Equal(DrawRepeat.ArmRefusal.ZeroCount, RefuseArm(Draw(count: 0)));
+            }
+
+            LiveSwitches.DrawDeltaNonIndexed.SetNow(0);
+            Assert.Equal(DrawRepeat.ArmRefusal.Emission, RefuseArm(Draw()));
+        }
+        finally
+        {
+            LiveSwitches.DrawDeltaNonIndexed.SetNow(saved);
+        }
     }
 
     // arm_stores_by: the fragment stage before any other written stage, a store no stage names before a mere use.

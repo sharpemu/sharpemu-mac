@@ -63,16 +63,15 @@ public static partial class AgcExports
             }
 
             var recorder = _recorder!;
-            ref readonly var arguments = ref draw.IndexedArguments;
-            if (!recorder.TryDescribeRepeat(in arguments, out var repeated))
+            if (!TryDescribePendingDraw(draw, out var resolved, out var repeated))
             {
                 return RefuseDelta(DrawDelta.Refusal.RecordPending);
             }
 
-            // Nothing would be encoded, so nothing bound: the full path leaves the next draw a sealed state.
+            // Nothing would be encoded, so nothing bound: the full path of an indexed draw leaves the next draw a sealed state.
             if (repeated.DrawsNothing)
             {
-                return RefuseDelta(DrawDelta.Refusal.Empty);
+                return TryPassEmptyDraw(draw, item) || RefuseDelta(DrawDelta.Refusal.Empty);
             }
 
             if (!recorder.RepeatIndexMapped(in repeated))
@@ -96,7 +95,7 @@ public static partial class AgcExports
             _executing = draw.State;
             try
             {
-                return TryDrawDelta(draw, item, in repeated, out verification);
+                return TryDrawDelta(draw, item, in resolved, in repeated, out verification);
             }
             finally
             {
@@ -108,7 +107,7 @@ public static partial class AgcExports
         // A repeat's conditions (TryRepeatPendingDraw), in its order.
         private DrawDelta.Refusal CheckDeltaDraw(PendingDraw draw, DrawKind kind)
         {
-            if (!draw.Indexed || !_repeatIndexed || kind != _repeatKind || kind == DrawKind.Run)
+            if (draw.Indexed != _repeatIndexed || !TakesKind(draw, kind) || (!draw.Indexed && !DrawDelta.TakesNonIndexed))
             {
                 return DrawDelta.Refusal.Kind;
             }
@@ -123,7 +122,7 @@ public static partial class AgcExports
                 return DrawDelta.Refusal.Queue;
             }
 
-            if (!RepeatsArguments(in draw.IndexedArguments))
+            if (!RepeatsArguments(draw))
             {
                 return DrawDelta.Refusal.Arguments;
             }
@@ -133,17 +132,17 @@ public static partial class AgcExports
                 return DrawDelta.Refusal.ArgumentWindow;
             }
 
-            if (draw.IndexedArguments.IndexCount == 0 || draw.IndexedArguments.InstanceCount == 0)
+            if (HasZeroCount(draw, kind))
             {
                 return DrawDelta.Refusal.ZeroCount;
             }
 
-            if (!_repeatTemplate || _recorder!.RepeatIndirect != (kind == DrawKind.Indirect))
+            if (!TemplateTakes(draw, kind))
             {
                 return DrawDelta.Refusal.NoTemplate;
             }
 
-            switch (_recorder.CheckRepeat())
+            switch (_recorder!.CheckRepeat())
             {
                 case DrawRepeat.Refusal.Count:
                     return DrawDelta.Refusal.Count;
@@ -159,11 +158,11 @@ public static partial class AgcExports
             }
         }
 
-        private bool TryDrawDelta(PendingDraw draw, long item, in RenderRecorder.RepeatedDraw repeated, out RepeatVerification? verification)
+        private bool TryDrawDelta(PendingDraw draw, long item, in DrawAutoArguments resolved, in RenderRecorder.RepeatedDraw repeated,
+            out RepeatVerification? verification)
         {
             verification = null;
             var recorder = _recorder!;
-            ref readonly var arguments = ref draw.IndexedArguments;
             // As before a full path's take.
             RecordKnownColorTargets(draw.State, draw.Banks);
             _parallel!.Current = draw.Job;
@@ -180,8 +179,11 @@ public static partial class AgcExports
                 return RefuseDelta(refusal);
             }
 
-            var described = RenderRecorder.DescribeDelta(in repeated, draw.Banks.UserConfig.IndexOffset, in arguments, stages.VertexInput);
-            if (DrawDelta.Mode == DrawDelta.DeltaMode.Verify)
+            var indexOffset = draw.Banks.UserConfig.IndexOffset;
+            var described = draw.Indexed
+                ? RenderRecorder.DescribeDelta(in repeated, indexOffset, in draw.IndexedArguments, stages.VertexInput)
+                : RenderRecorder.DescribeDelta(in repeated, indexOffset, in resolved, stages.VertexInput);
+            if (DrawDelta.Verifies(draw.Indexed))
             {
                 verification = new RepeatVerification(
                     _host.RenderHost!.DescribeDrawDeltaState(in stages.Vertex, in stages.Pixel, stages.PixelActive,
@@ -204,10 +206,11 @@ public static partial class AgcExports
                 IndirectArgumentWindow.ReleaseKeeper(keeper);
             }
 
-            DrawDelta.NoteDrawn(stages.Rebinds);
+            DrawDelta.NoteDrawn(stages.Rebinds, draw.Indexed, described.CountsOnGpu);
             _repeatBanks = new RegisterBanksMark(draw.Banks);
             _repeatSnapshot = new DrawDelta.SnapshotCopy(draw.Banks);
-            _repeatArguments = arguments;
+            _repeatArguments = draw.IndexedArguments;
+            _repeatAutoArguments = draw.AutoArguments;
             _repeatItem = item;
             return true;
         }

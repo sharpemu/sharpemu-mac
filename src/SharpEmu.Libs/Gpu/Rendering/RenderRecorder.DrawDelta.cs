@@ -173,6 +173,23 @@ internal sealed partial class RenderRecorder
     }
 
     /// <summary>
+    /// The same for a draw without an index buffer: its counts are those of <paramref name="resolved"/>, which TryDescribeRepeat read,
+    /// or left to the GPU at its record's address.
+    /// </summary>
+    internal static RepeatedDraw DescribeDelta(in RepeatedDraw repeated, uint indexOffset, in DrawAutoArguments resolved, VertexInputInfo vertexInput)
+    {
+        var (firstVertex, firstInstance) = RenderExecutor.ResolveAutoOffsets(indexOffset, in resolved, vertexInput);
+        return repeated with
+        {
+            Draw = repeated.Draw with { Count = resolved.VertexCount, InstanceCount = resolved.InstanceCount, FirstInstance = resolved.FirstInstance },
+            Emission = repeated.Emission with
+            {
+                FirstVertex = firstVertex, FirstInstance = firstInstance, IndirectArgumentsAddress = resolved.IndirectArgumentsAddress,
+            },
+        };
+    }
+
+    /// <summary>
     /// Binds the delta through the host's replay and encodes it (CheckRepeat, CheckDelta and CompareDelta passed just before).
     /// Afterwards the template, the sealed replay and the host's seals are those the full path's replay of the draw leaves.
     /// On a refusal nothing is drawn, the template is disarmed and the draw takes the full path.
@@ -231,6 +248,21 @@ internal sealed partial class RenderRecorder
             }
         }
 
+        var arguments = default(BufferBinding);
+        if (repeated.CountsOnGpu)
+        {
+            arguments = _host.ObtainBuffer(emission.IndirectArgumentsAddress, RenderExecutor.AutoIndirectArgumentsSize, isWritten: false);
+            if (_host.CheckDrawRepeat() != DrawRepeat.Refusal.Count)
+            {
+                return DrawDelta.Refusal.RecordMoved;
+            }
+
+            if (!TryGuardInScope(in emission, draw.Count, null, ref arguments))
+            {
+                return DrawDelta.Refusal.RecordGuard;
+            }
+        }
+
         var replayed = stages.Rebinds
             ? _host.TryReplayDrawTables(in _repeatPipeline, in vertex, in stages.Pixel, stages.PixelActive, stages.VertexTable, stages.PixelTable)
             : _host.TryReplayDraw(in _repeatPipeline, vertex.Resources.UserData,
@@ -250,7 +282,7 @@ internal sealed partial class RenderRecorder
             return DrawDelta.Refusal.HostReplayMoved;
         }
 
-        _host.SetDebugInformation(RecordedOperation.DrawIndex, submitId, draw.Count, 0, 1, draw.InstanceCount, index.Address);
+        SetSealedDrawDebugInformation(submitId, in repeated);
         // Whether the stages count any texture depends on the program and its mip statistics, which the comparison covers.
         if (_repeatNotesSampled)
         {
@@ -263,7 +295,20 @@ internal sealed partial class RenderRecorder
             SetDrawDebugPhase(submitId, in draw, 0x100);
         }
 
-        _host.DrawDeltaIndexed(binding, index.Type, draw.Count, draw.InstanceCount, emission.FirstIndex, emission.VertexOffset, emission.FirstInstance);
+        if (_repeatIndexed)
+        {
+            _host.DrawDeltaIndexed(binding, index.Type, draw.Count, draw.InstanceCount, emission.FirstIndex, emission.VertexOffset, emission.FirstInstance);
+        }
+        else if (repeated.CountsOnGpu)
+        {
+            _host.PrepareIndirectDraw(in _repeatPipeline, emission.IndirectArgumentsAddress, arguments, indexed: false, emission.IndirectIndexLimit);
+            _host.DrawDeltaIndirect(arguments);
+        }
+        else
+        {
+            _host.DrawSealedNonIndexed(draw.Count, draw.InstanceCount, emission.FirstVertex, emission.FirstInstance, rebound: true);
+        }
+
         if (_repeatSetAutoDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x600);
@@ -289,6 +334,7 @@ internal sealed partial class RenderRecorder
             _drawTableReplays.Increment();
         }
 
+        _repeatVertexInput = stages.VertexInput;
         _repeatVertexStage = vertex;
         _repeatPixelStage = stages.Pixel;
         _repeatIndex = index;

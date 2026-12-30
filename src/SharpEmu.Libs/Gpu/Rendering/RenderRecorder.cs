@@ -1867,13 +1867,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             return true;
         }
 
-        // A guard pass of its own would end the scope whose bindings the replay keeps.
         var guarded = emission.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments;
-        if (guarded && _host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, draw.Count, offsets, out var knownArguments))
-        {
-            indirectArguments = knownArguments;
-        }
-        else if (guarded && !_host.TryGuardIndirectDrawInScope(indirectArguments, emission.Indexed, draw.Count, offsets, out indirectArguments))
+        if (!TryGuardInScope(in emission, draw.Count, offsets, ref indirectArguments))
         {
             return recipe is null ? ReplayMiss(24) : RefuseRecipe(recipe, DrawRecipes.Refusal.Guard);
         }
@@ -1986,6 +1981,24 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         ArmRepeat(record, in state, vertexInput, pixelInput, in draw, in emission);
         return true;
+    }
+
+    // The guard of the records the GPU reads, for a draw that binds through the replay: a guard pass of its own would end the scope
+    // whose bindings the replay keeps.
+    private bool TryGuardInScope(in DrawEmission emission, uint count, uint[]? offsets, ref BufferBinding arguments)
+    {
+        if (emission.IndirectArgumentsAddress == 0 || !_host.GuardsIndirectArguments)
+        {
+            return true;
+        }
+
+        if (_host.TryGuardKnownIndirectDraw(emission.IndirectArgumentsAddress, emission.Indexed, count, offsets, out var known))
+        {
+            arguments = known;
+            return true;
+        }
+
+        return _host.TryGuardIndirectDrawInScope(arguments, emission.Indexed, count, offsets, out arguments);
     }
 
     private static readonly bool DirectMeshIndices = Environment.GetEnvironmentVariable("SHARPEMU_DIRECT_MESH_INDICES") != "0";

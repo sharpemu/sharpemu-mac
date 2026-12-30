@@ -727,7 +727,7 @@ internal sealed class RecordingRenderHost : IRenderHost
     // Whether a recorded draw may arm the repeat's template (the host cannot encode one: CheckDrawRepeat refuses).
     public bool AcceptDrawRepeat { get; set; }
 
-    public bool ArmDrawRepeat() => AcceptDrawRepeat;
+    public bool ArmDrawRepeat(bool indexed) => AcceptDrawRepeat;
 
     public bool ReplaysTableDraws { get; set; }
 

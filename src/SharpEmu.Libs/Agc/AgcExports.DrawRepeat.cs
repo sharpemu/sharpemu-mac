@@ -156,13 +156,13 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.OtherKind);
             }
 
-            if (kind != _repeatKind || kind == DrawKind.Run)
+            if (!TakesKind(draw, kind))
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.Indirect);
             }
 
             DrawRepeat.NoteCandidate();
-            if (!draw.Indexed)
+            if (!draw.Indexed && !DrawDelta.TakesNonIndexed)
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.Automatic);
             }
@@ -177,8 +177,7 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.Queue);
             }
 
-            ref readonly var arguments = ref draw.IndexedArguments;
-            if (!RepeatsArguments(in arguments))
+            if (!RepeatsArguments(draw))
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.Arguments);
             }
@@ -189,13 +188,12 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.ArgumentWindow);
             }
 
-            if (arguments.IndexCount == 0 || arguments.InstanceCount == 0)
+            if (HasZeroCount(draw, kind))
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.ZeroCount);
             }
 
-            // An indirect draw whose record the executor read on the CPU armed as a direct one.
-            if (!_repeatTemplate || _recorder.RepeatIndirect != (kind == DrawKind.Indirect))
+            if (!TemplateTakes(draw, kind))
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.NoTemplate);
             }
@@ -213,7 +211,13 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(refusal);
             }
 
-            if (!_recorder.TryDescribeRepeat(in arguments, out var repeated))
+            if (!TryDescribePendingDraw(draw, out _, out var repeated))
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.RecordPending);
+            }
+
+            // The full path replays the draw with the counts left to the GPU.
+            if (repeated.CountsOnGpu)
             {
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.RecordPending);
             }
@@ -228,20 +232,22 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.HeldFills);
             }
 
-            switch (DrawRepeat.Mode)
+            if (DrawRepeat.Mode == DrawRepeat.RepeatMode.Census)
             {
-                case DrawRepeat.RepeatMode.Census:
-                    DrawRepeat.NoteRepeated();
-                    return false;
-                case DrawRepeat.RepeatMode.Verify:
-                    // The full path of a draw that draws nothing encodes nothing to compare with.
-                    if (!repeated.DrawsNothing)
-                    {
-                        verification = new RepeatVerification(renderHost!.DescribeDrawRepeatState(), repeated,
-                            _recorder.RepeatTemplate.PrimitiveType);
-                    }
+                DrawRepeat.NoteRepeated();
+                return false;
+            }
 
-                    return false;
+            if (DrawRepeat.Verifies(draw.Indexed))
+            {
+                // The full path of a draw that draws nothing encodes nothing to compare with.
+                if (!repeated.DrawsNothing)
+                {
+                    verification = new RepeatVerification(renderHost!.DescribeDrawRepeatState(), repeated,
+                        _recorder.RepeatTemplate.PrimitiveType);
+                }
+
+                return false;
             }
 
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRepeat);
@@ -266,17 +272,22 @@ public static partial class AgcExports
                 DrawRepeat.NoteEmpty();
             }
 
-            // The draw took no resolution: its job is given up in stream order, and its argument window's keeper released.
+            DropPendingDraw(draw);
+            DrawRepeat.NoteRepeated();
+            _repeatArguments = draw.IndexedArguments;
+            _repeatAutoArguments = draw.AutoArguments;
+            _repeatItem = item;
+            return true;
+        }
+
+        // The draw took no resolution: its job is given up in stream order, and its argument window's keeper released.
+        private void DropPendingDraw(PendingDraw draw)
+        {
             _parallel?.Drop(draw.Job);
             if (draw.Arguments.Keeper is { } keeper)
             {
                 IndirectArgumentWindow.ReleaseKeeper(keeper);
             }
-
-            DrawRepeat.NoteRepeated();
-            _repeatArguments = arguments;
-            _repeatItem = item;
-            return true;
         }
 
         // Whether the draw's arguments are the previous draw's but for its index range and its indirect record.
@@ -293,16 +304,17 @@ public static partial class AgcExports
             }) == previous;
         }
 
-        // After the full path ran the draw: it is the previous draw for the next one, and a template when it recorded
-        // exactly one record that armed one.
+        // After the full path ran the draw: it is the previous draw for the next one, and a template when its records are those of
+        // one draw and it armed one.
         private void NoteRepeatedDrawRan(PendingDraw draw, long recordsBefore, long armsBefore, RepeatVerification? verification)
         {
             var recorder = _recorder!;
             var records = _sinkRecords - recordsBefore;
-            var armed = records == 1 && recorder.RepeatArms == armsBefore + 1 && recorder.RepeatArmed;
+            var oneDraw = IsOneDraw(draw, records);
+            var armed = oneDraw && recorder.RepeatArms == armsBefore + 1 && recorder.RepeatArmed;
             if (verification is not null)
             {
-                VerifyRepeat(draw, verification, records, armed);
+                VerifyRepeat(draw, verification, records, oneDraw, armed);
             }
 
             _repeatBanks = new RegisterBanksMark(draw.Banks);
@@ -312,11 +324,13 @@ public static partial class AgcExports
             _repeatIndexed = draw.Indexed;
             _repeatKind = KindOf(draw);
             _repeatArguments = draw.IndexedArguments;
+            _repeatAutoArguments = draw.AutoArguments;
             _repeatWindow = (draw.Arguments.Window, draw.Arguments.Generation);
             _repeatStoreless = !_sinkStores;
             _repeatItem = _host.RenderHost?.DrawRepeatItem ?? 0;
             _repeatRecords = _sinkRecords;
-            _repeatTemplate = armed && _repeatKind != DrawKind.Run && draw.Indexed;
+            _repeatTemplate = armed && _repeatKind != DrawKind.Run;
+            _repeatLeavesRecord = !draw.Indexed && _repeatKind == DrawKind.Indirect && (recorder.RepeatIndirect || _executor!.ReadCountsForLaunch);
             if (_repeatTemplate)
             {
                 _host.RenderHost!.SealDrawRepeat();
@@ -327,7 +341,7 @@ public static partial class AgcExports
             }
         }
 
-        private void VerifyRepeat(PendingDraw draw, RepeatVerification expected, long records, bool armed)
+        private void VerifyRepeat(PendingDraw draw, RepeatVerification expected, long records, bool oneDraw, bool armed)
         {
             var renderHost = _host.RenderHost!;
             var differences = new List<string>();
@@ -360,7 +374,7 @@ public static partial class AgcExports
                 }
             }
 
-            if (records != 1)
+            if (!oneDraw)
             {
                 differences.Add($"records={records}");
             }
@@ -377,9 +391,12 @@ public static partial class AgcExports
                 if (actual.Emission != emission) differences.Add($"emission: {actual.Emission} != {emission}");
                 if (actual.Index != index) differences.Add($"index: {actual.Index} != {index}");
                 if (actual.PrimitiveType != expected.PrimitiveType) differences.Add($"primitive: {actual.PrimitiveType} != {expected.PrimitiveType}");
-                var bound = renderHost.BoundIndexBuffer;
-                var obtained = renderHost.ObtainBuffer(index.Address, index.Size, isWritten: false);
-                if (!renderHost.SameBufferBytes(bound, obtained, index.Size)) differences.Add($"index buffer: {bound} != {obtained}");
+                if (draw.Indexed)
+                {
+                    var bound = renderHost.BoundIndexBuffer;
+                    var obtained = renderHost.ObtainBuffer(index.Address, index.Size, isWritten: false);
+                    if (!renderHost.SameBufferBytes(bound, obtained, index.Size)) differences.Add($"index buffer: {bound} != {obtained}");
+                }
             }
 
             differences.AddRange(DrawRepeat.StateDifferences(expected.Before, renderHost.DescribeDrawRepeatState(), out var apart));
@@ -390,7 +407,10 @@ public static partial class AgcExports
                         ? "SHARPEMU_DRAW_REPEAT=verify: the full path of a repeatable draw differs from its repeat: "
                         : "SHARPEMU_DRAW_DELTA=verify: the full path of a draw differs from its delta: ") +
                     $"submit={draw.SubmitId} " +
-                    $"index=0x{draw.IndexedArguments.IndexAddress:X16} count={draw.IndexedArguments.IndexCount}: {string.Join("; ", differences)}.");
+                    (draw.Indexed
+                        ? $"index=0x{draw.IndexedArguments.IndexAddress:X16} count={draw.IndexedArguments.IndexCount}"
+                        : $"record=0x{draw.AutoArguments.IndirectArgumentsAddress:X16} count={expected.Repeated.Draw.Count}") +
+                    $": {string.Join("; ", differences)}.");
             }
 
             if (expected.Delta is null)
