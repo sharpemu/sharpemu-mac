@@ -104,13 +104,13 @@ internal static class LookupBenches
         };
         Fill(lookup, 0, 3);
         Harness.Measure("5c", "MetalRenderHost.PipelineStateKeyOf (descriptor key build + XxHash3), 1 color target + blend", 1, 6331, i =>
-            sink += MetalRenderHost.PipelineStateKeyOf(description, new UInt128(0, (ulong)(i % 100)), new UInt128(0, (ulong)(i % 50)), false, false, 0).Length,
+            sink += MetalRenderHost.PipelineStateKeyOf(description, new UInt128(0, (ulong)(i % 100)), new UInt128(0, (ulong)(i % 50)), false, false, false).Length,
             note: "V2/MetalRenderHost.Pipelines.cs:1160; only paid on a pipeline-cache miss (not per draw)");
         var metalKeys = new Dictionary<MetalPipelineStateKey, int>();
         var probes = new MetalPipelineStateKey[200];
         for (var n = 0; n < 200; n++)
         {
-            probes[n] = MetalRenderHost.PipelineStateKeyOf(description, new UInt128(0, (ulong)(n % 100)), new UInt128(0, (ulong)(n / 4)), false, false, 0);
+            probes[n] = MetalRenderHost.PipelineStateKeyOf(description, new UInt128(0, (ulong)(n % 100)), new UInt128(0, (ulong)(n / 4)), false, false, false);
             metalKeys[probes[n]] = n;
         }
 

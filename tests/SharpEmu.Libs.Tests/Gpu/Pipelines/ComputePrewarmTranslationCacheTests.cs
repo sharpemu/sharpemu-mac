@@ -100,6 +100,59 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
         Assert.Single(CacheEntries());
     }
 
+    // The later start of a build: with the translation on disk, a plan-only prewarm comes to the same key, translates and
+    // reads nothing, and leaves the session a program to take.
+    [Fact]
+    public void APlanOnlyPrewarmComesToTheKeyOfTheStoredTranslation()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        var full = new PrewarmTranslation();
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, new FakeShaderCompiler(Translate), false, true, false,
+            out _, out _, out var error, translation: full), error);
+        Assert.True(TranslationCache.Holds(full.Key!));
+
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        var untouched = new FakeShaderCompiler(Translate);
+        var planned = new PrewarmTranslation { PlanOnly = true };
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, untouched, false, true, false,
+            out var compiled, out _, out error, prepared: list.Prepared, translation: planned), error);
+
+        Assert.Equal(full.Key, planned.Key);
+        Assert.Null(compiled);
+        Assert.Empty(untouched.Requests);
+        Assert.Equal(1, list.Prepared.Count);
+        Session(list);
+        Assert.Equal(0, list.Prepared.Count);
+        Assert.Single(CacheEntries());
+    }
+
+    // Without the entry (trimmed, or deleted) it is made, as by any prewarm.
+    [Fact]
+    public void APlanOnlyPrewarmTranslatesWhatTheFolderLost()
+    {
+        var (record, code) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        var compiler = new FakeShaderCompiler(Translate);
+        Assert.True(ShaderProgramCache.TryCompilePrewarm(record, code, compiler, false, true, false,
+            out var compiled, out _, out var error, translation: new PrewarmTranslation { PlanOnly = true }), error);
+        Assert.NotNull(compiled);
+        Assert.Single(compiler.Requests);
+        Assert.Single(CacheEntries());
+    }
+
+    // A program the session planned before it was prepared is known, so nobody prepares it for no use.
+    [Fact]
+    public void AProgramTheSessionPlannedItselfIsNotWorthPreparing()
+    {
+        var (record, _) = RecordedComputeProgram();
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        Assert.False(list.Prepared.WasMissed(record.Hash, record.CodeSize));
+        Session(list);
+        Assert.True(list.Prepared.WasMissed(record.Hash, record.CodeSize));
+    }
+
     [Fact]
     public void ProgramsPastTheByteLimitAreNotKept()
     {
@@ -112,6 +165,7 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
 
         Assert.Equal(0, prepared.Count);
         Assert.Equal(0, prepared.RetainedBytes);
+        Assert.True(prepared.Full);
     }
 
     [Fact]

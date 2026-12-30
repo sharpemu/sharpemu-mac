@@ -1278,10 +1278,17 @@ public static class LibcStdioExports
     }
 
     // A read-only open of a file that exists only in an archive-mounted app0 reads from the archive.
-    private static Stream OpenStdioStream(string hostPath, FileMode fileMode, FileAccess fileAccess) =>
-        fileAccess == FileAccess.Read && fileMode == FileMode.Open
-            ? App0Archive.OpenReadOrFile(hostPath, KernelMemoryCompatExports.GuestFileShare)
-            : new FileStream(hostPath, fileMode, fileAccess, KernelMemoryCompatExports.GuestFileShare);
+    private static Stream OpenStdioStream(string hostPath, FileMode fileMode, FileAccess fileAccess)
+    {
+        if (fileAccess == FileAccess.Read && fileMode == FileMode.Open)
+        {
+            return App0Archive.OpenReadOrFile(hostPath, KernelMemoryCompatExports.GuestFileShare);
+        }
+
+        var stream = new FileStream(hostPath, fileMode, fileAccess, KernelMemoryCompatExports.GuestFileShare);
+        KernelMemoryCompatExports.InvalidateAprFileSizeCache(hostPath);
+        return stream;
+    }
 
     private static void FlushForBufferingMode(
         ulong handle,

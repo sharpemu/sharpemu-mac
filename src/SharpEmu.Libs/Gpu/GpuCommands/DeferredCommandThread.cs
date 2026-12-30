@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Diagnostics;
+using SharpEmu.HLE.Host;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Agc;
@@ -516,10 +517,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
                 _wakeConsumer();
             }
 
-            var spinner = new SpinWait();
-            for (var spin = 0; spin < 100 && Volatile.Read(ref _ranPosition) < position; spin++)
+            var spin = new PauseSpin(rounds: 100);
+            while (Volatile.Read(ref _ranPosition) < position && spin.Next())
             {
-                spinner.SpinOnce(sleep1Threshold: -1);
             }
 
             if (Volatile.Read(ref _ranPosition) < position)
@@ -1232,10 +1232,9 @@ public sealed partial class DeferredCommandThread : AgcExports.IDeferredWorkSink
 
     private void WaitFor(Item item)
     {
-        var spinner = new SpinWait();
-        for (var spin = 0; spin < 100 && !item.Done; spin++)
+        var spin = new PauseSpin(rounds: 100);
+        while (!item.Done && spin.Next())
         {
-            spinner.SpinOnce(sleep1Threshold: -1);
         }
 
         if (!item.Done)

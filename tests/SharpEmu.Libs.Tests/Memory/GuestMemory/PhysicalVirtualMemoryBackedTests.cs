@@ -4,6 +4,7 @@
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using Xunit;
@@ -243,6 +244,65 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
         Assert.Equal(~Marker, *(ulong*)first);
         Assert.True(memory.IsBackedView(first));
         Assert.Contains(memory.SnapshotRegions(), r => r.VirtualAddress == first);
+    }
+
+    // A compare of backed memory reads the bytes where they lie: what any view of them stored last, the last byte of a range
+    // as well as the first, and pieces of the backing that do not follow each other.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void ComparesReadBackedMemoryAsItIsNow(int inPlace)
+    {
+        if (!Supported) return;
+        LiveSwitches.CompareInPlace.SetNow(inPlace);
+        try
+        {
+            CompareBackedMemory();
+        }
+        finally
+        {
+            LiveSwitches.CompareInPlace.SetNow(1);
+        }
+    }
+
+    private static void CompareBackedMemory()
+    {
+        var host = HostViewMemory.Create();
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
+        var view = Hold(memory, host);
+        var other = Hold(memory, host);
+        Assert.True(memory.TryMapBacked(view, Segment, Segment, GuestPageProtection.Read, out _));
+        Assert.True(memory.TryMapBacked(view + Segment, Segment, 0, GuestPageProtection.Read, out _));
+        Assert.True(memory.TryMapBacked(other, Segment, Segment, GuestPageProtection.Read | GuestPageProtection.Write, out _));
+        var bytes = new byte[0x3000];
+        new System.Random(7).NextBytes(bytes);
+        foreach (var length in new[] { 1, 63, 64, 65, 4095, 4096, 4097, 0x3000 })
+        {
+            // Inside the first view, and from its end into the second.
+            foreach (var address in new[] { view + 0x100, view + 0x103, view + Segment - (ulong)(length / 2) })
+            {
+                var expected = bytes.AsSpan(0, length).ToArray();
+                Assert.True(memory.TryWrite(address, expected));
+                Assert.True(memory.TryCompare(address, expected, out var equal), $"0x{address:X} {length}");
+                Assert.True(equal, $"0x{address:X} {length}");
+                foreach (var at in new[] { 0, length / 2, length - 1 })
+                {
+                    expected[at] ^= 1;
+                    Assert.True(memory.TryCompare(address, expected, out equal));
+                    Assert.False(equal, $"0x{address:X} {length} at {at}");
+                    expected[at] ^= 1;
+                }
+            }
+        }
+
+        Assert.True(memory.TryWrite(view, bytes));
+        Assert.True(memory.TryCompare(view, bytes));
+        *(byte*)(other + 0x2FFF) ^= 0x80;
+        Assert.True(memory.TryCompare(view, bytes, out var same));
+        Assert.False(same);
+        Assert.True(memory.TryUnmapBacked(view, Segment));
+        Assert.False(memory.TryCompare(view, bytes, out same));
+        Assert.False(same);
     }
 
     [Fact]

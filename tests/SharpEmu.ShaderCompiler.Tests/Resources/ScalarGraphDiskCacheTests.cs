@@ -251,4 +251,20 @@ public sealed class ScalarGraphDiskCacheTests
         Assert.NotEqual(key, Key(Program(instruction with { Control = new Gen5ScalarMemoryControl(1, 32, null) }, EndProgram(8))));
         Assert.Equal(key, Key(program with { Address = program.Address + 4096 }));
     }
+
+    // The key gathers what it hashes: every byte must reach the hash, whatever the program's size leaves in the last gathering.
+    [Fact]
+    public void KeysFollowTheFirstAndTheLastInstructionOfProgramsOfAnySize()
+    {
+        var keys = new HashSet<string>();
+        for (var count = 1; count <= 120; count++)
+        {
+            Gen5ShaderProgram Loads(uint first, uint last) => Program(
+                [.. Enumerable.Range(0, count).Select(index => ScalarLoad((uint)index * 8, index == 0 ? first : index == count - 1 ? last : 4, 4)), EndProgram((uint)count * 8)]);
+            Assert.True(keys.Add(ScalarGraphDiskCache.Key(Loads(0, 4), 0, 4, null, 64)));
+            Assert.True(keys.Add(ScalarGraphDiskCache.Key(Loads(2, 4), 0, 4, null, 64)));
+            if (count > 1) Assert.True(keys.Add(ScalarGraphDiskCache.Key(Loads(0, 6), 0, 4, null, 64)));
+            Assert.False(keys.Add(ScalarGraphDiskCache.Key(Loads(0, 4), 0, 4, null, 64)));
+        }
+    }
 }

@@ -413,6 +413,52 @@ public sealed class LibcStdioExportsTests
         return BinaryPrimitives.ReadInt32LittleEndian(value);
     }
 
+    // The length of a file comes from its directory's listing, so whoever changes the file has to have the listing forgotten.
+    [Theory]
+    [InlineData("w")]
+    [InlineData("truncate")]
+    public void AFileOpenedToWriteOrCutShortIsMeasuredAgain(string change)
+    {
+        var mountPoint = $"/stdio-{Guid.NewGuid():N}";
+        var hostRoot = Path.Combine(Path.GetTempPath(), $"sharpemu-stdio-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(hostRoot);
+        try
+        {
+            File.WriteAllBytes(Path.Combine(hostRoot, "data.bin"), new byte[100]);
+            KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, hostRoot);
+            var guestPath = $"{mountPoint}/data.bin";
+            var hostPath = KernelMemoryCompatExports.ResolveGuestPath(guestPath);
+            Assert.True(KernelMemoryCompatExports.TryGetAprFileSize(hostPath, out var size));
+            Assert.Equal(100UL, size);
+
+            var memory = new StdioCpuMemory(BaseAddress, 0x1000);
+            var context = new CpuContext(memory, Generation.Gen5) { FsBase = TlsAddress };
+            memory.WriteCString(PathAddress, guestPath);
+            context[CpuRegister.Rdi] = PathAddress;
+            if (change == "truncate")
+            {
+                context[CpuRegister.Rsi] = 7;
+                Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, KernelMemoryCompatExports.KernelTruncate(context));
+            }
+            else
+            {
+                memory.WriteCString(ModeAddress, change);
+                context[CpuRegister.Rsi] = ModeAddress;
+                Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, LibcStdioExports.Fopen(context));
+                context[CpuRegister.Rdi] = context[CpuRegister.Rax];
+                Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, LibcStdioExports.Fclose(context));
+            }
+
+            Assert.True(KernelMemoryCompatExports.TryGetAprFileSize(hostPath, out size));
+            Assert.Equal(change == "truncate" ? 7UL : 0UL, size);
+        }
+        finally
+        {
+            KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
+            Directory.Delete(hostRoot, recursive: true);
+        }
+    }
+
     private static TemporaryFileFixture OpenTemporaryFile(string mode, byte[] contents)
     {
         var mountPoint = $"/stdio-{Guid.NewGuid():N}";

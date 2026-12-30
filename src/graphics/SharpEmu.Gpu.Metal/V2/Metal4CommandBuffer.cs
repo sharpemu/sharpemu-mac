@@ -120,9 +120,12 @@ internal sealed unsafe class Metal4CommandBuffer
             var commands = _queue.TakeCommands();
             _open = commands.Handle;
             recording.Parts.Add(new Metal4Part(Metal4PartKind.Commands, _open, Commands: commands));
-            foreach (var set in Recording.ResidencySets)
+            lock (MetalResidencySets.Gate)
             {
-                MetalNative.SendVoid(_open, Sel.UseResidencySet, set);
+                foreach (var set in Recording.ResidencySets)
+                {
+                    MetalNative.SendVoid(_open, Sel.UseResidencySet, set);
+                }
             }
 
             if (_label != 0)
@@ -171,9 +174,12 @@ internal sealed unsafe class Metal4CommandBuffer
             }
 
             MetalNative.SendVoid(classic, Sel.Retain);
-            foreach (var set in Recording.ResidencySets)
+            lock (MetalResidencySets.Gate)
             {
-                MetalNative.SendVoid(classic, Sel.UseResidencySet, set);
+                foreach (var set in Recording.ResidencySets)
+                {
+                    MetalNative.SendVoid(classic, Sel.UseResidencySet, set);
+                }
             }
 
             var value = Recording.NextOrder();

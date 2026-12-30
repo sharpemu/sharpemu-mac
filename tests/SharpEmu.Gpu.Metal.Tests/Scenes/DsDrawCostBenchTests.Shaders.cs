@@ -7,6 +7,7 @@ using System.Text.RegularExpressions;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
+using static SharpEmu.Gpu.Metal.Tests.Scenes.DsShapedPrograms;
 
 namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 

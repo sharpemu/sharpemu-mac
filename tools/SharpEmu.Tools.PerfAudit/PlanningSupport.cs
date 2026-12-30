@@ -332,7 +332,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public Func<ShaderStageResources, Exception?>? PreparationFailure { get; set; }
 
-    public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+    public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         if (PreparationFailure?.Invoke(stage) is { } failure)
         {
@@ -479,7 +479,22 @@ internal sealed class RecordingRenderHost : IRenderHost
             (!MetadataSizes.TryGetValue(address, out var surface) || size >= surface);
     }
 
-    public bool ClearMetadata(ulong address)
+    public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref GpuExtent2D extent, bool exactFormat) =>
+        FindImage(ref request, exactFormat);
+
+    public uint LocalDataShareSpillCapacity => SharpEmu.ShaderCompiler.LocalDataShareSpill.MaxSlots;
+
+    public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount => (65535, 65535, 65535);
+
+    public uint ReserveLocalDataShareSpill(ulong groups) =>
+        SharpEmu.ShaderCompiler.LocalDataShareSpill.Slots(groups, LocalDataShareSpillCapacity);
+
+    public void DispatchLocalDataShareSpillChunk(in SharpEmu.ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious) =>
+        Calls.Add("dispatch_base");
+
+    public bool ClearRewrittenHtile(ulong address, ulong size) => ClearableMetadata.Contains(address);
+
+    public bool ClearMetadata(ulong address, uint? word = null, ulong size = 0)
     {
         Calls.Add($"clear_metadata {address:X}");
         return ClearableMetadata.Contains(address);

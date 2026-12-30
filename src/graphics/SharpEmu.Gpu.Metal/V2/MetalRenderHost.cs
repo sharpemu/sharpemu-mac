@@ -1688,7 +1688,11 @@ internal sealed partial class MetalRenderHost :
     /// bytes the GPU wrote is retried as soon as the write lands rather than at the
     /// blocked-retry interval. The worker calls it before it parks.
     /// </summary>
-    public void PollGpuCompletions() => DrainFinishedSubmissions();
+    public void PollGpuCompletions()
+    {
+        DrainFinishedSubmissions();
+        _encodeRing?.BeforePark();
+    }
 
     /// <summary>Commits an empty command buffer when the queue has gone quiet.</summary>
     public void KeepQueueWarmIfIdle()
@@ -3518,22 +3522,26 @@ internal sealed partial class MetalRenderHost :
     /// render-pass breakdown and the completion timings that found the residency-set
     /// stall follow it under SHARPEMU_METAL_V2_TRACE=1.
     /// </summary>
-    public void ReportCounters()
+    public void ReportCounters() => ReportCounters(now: false);
+
+    /// <summary><see cref="ReportCounters()"/>, without waiting for its two seconds to pass when <paramref name="now"/> is
+    /// set: a bench reads the counters of exactly the frames it measured. Worker thread only.</summary>
+    internal void ReportCounters(bool now)
     {
-        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var time = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_statsTimestamp == 0)
         {
-            _statsTimestamp = now;
+            _statsTimestamp = time;
             return;
         }
 
-        if (now - _statsTimestamp < 2 * System.Diagnostics.Stopwatch.Frequency)
+        if (!now && time - _statsTimestamp < 2 * System.Diagnostics.Stopwatch.Frequency)
         {
             return;
         }
 
-        var seconds = (now - _statsTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
-        _statsTimestamp = now;
+        var seconds = (time - _statsTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+        _statsTimestamp = time;
         // Read every submission that has finished since the last report, so the GPU
         // time below covers them all and not only the one that happened to be done.
         DrainFinishedSubmissions();
@@ -3679,6 +3687,8 @@ internal sealed partial class MetalRenderHost :
             $"{DescribeGpuMemoryWindow()} " +
             // The worker's waits for a free command buffer: cb_limit (MetalRenderHost.CommandBufferLimit.cs).
             $"{DescribeCommandBufferWindow()} " +
+            // The encoder calls recorded and played (SHARPEMU_METAL_V2_ENCODE_THREAD, MetalRenderHost.EncodeRing.cs).
+            DescribeEncodeWindow() +
             $"sampled_dcc_clears={_imageCache.TakeSampledDccClears()} " +
             $"dcc_repeats_skipped={_imageCache.TakeDccRepeatsSkipped()} dcc_run_marker_hits={_imageCache.TakeDccRunMarkerHits()} " +
             $"dcc_slices_coalesced={_imageCache.TakeDccSlicesCoalesced()} " +
@@ -4096,6 +4106,7 @@ internal sealed partial class MetalRenderHost :
         //   completion queues: the shared event (not retained by the queue) and everything released after them, since
         //     completion work is host work of any kind.
         //   pipeline compiler and buffer-word variant builders: the pipelines (DisposePipelines).
+        //   encoder ring: nothing (what was recorded has been played, by this thread if need be).
         //   schedule nudge: nothing (it retains the command buffers it waits on).
         bool streamEnded;
         try
@@ -4154,6 +4165,9 @@ internal sealed partial class MetalRenderHost :
         {
             Console.Error.WriteLine($"[METAL-V2][WARN] The render host could not drain on shutdown: {exception.Message}");
         }
+
+        // Everything recorded is in Metal before the objects it names go. A player that does not end has nothing left to play.
+        if (!StopEncodeRing()) left.Add(MetalEncodeRing.ThreadName);
 
         // The completion queues stop before anything their work may touch is released.
         var completionsEnded = _completions.Stop() & (_hoistCompletions?.Stop() ?? true);

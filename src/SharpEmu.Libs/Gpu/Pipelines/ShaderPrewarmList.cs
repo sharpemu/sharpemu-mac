@@ -643,7 +643,7 @@ public sealed partial class ShaderPrewarmList : IDisposable
         foreach (var file in others)
         {
             var stem = Path.GetFileNameWithoutExtension(file.Name);
-            foreach (var extension in new[] { ".bin", ".stamp", ".progress", ".first-frame", ExtensionSuffix, ExtensionProgressSuffix, GraphicsSuffix })
+            foreach (var extension in new[] { ".bin", ".stamp", ".progress", ".first-frame", ExtensionSuffix, ExtensionProgressSuffix, GraphicsSuffix, ComputePrewarmIndex.FileSuffix })
             {
                 File.Delete(Path.Combine(directory, stem + extension));
             }

@@ -67,6 +67,12 @@ internal sealed partial class MetalRenderHost
         return new GpuIdleTimes(_hostWaitEnded, _commandBufferOpened, _previousCommitTime, _commitCause);
     }
 
+    /// <summary>
+    /// Told of every submission the GPU has finished, on the worker: when its buffer was opened and committed and when the
+    /// GPU started and ended it (CACurrentMediaTime seconds, as Stopwatch counts them). For a bench; null otherwise.
+    /// </summary>
+    internal Action<double, double, double, double>? GpuTimesSampled { get; set; }
+
     // In serial order, with the times of a submission the GPU has finished.
     private void NoteGpuIdle(in GpuIdleTimes times, double gpuStart, double gpuEnd)
     {
@@ -75,6 +81,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        GpuTimesSampled?.Invoke(times.Opened, times.Committed, gpuStart, gpuEnd);
         var from = _gpuIdleSince;
         _gpuIdleSince = Math.Max(from, gpuEnd);
         if (from <= 0 || gpuStart <= from)

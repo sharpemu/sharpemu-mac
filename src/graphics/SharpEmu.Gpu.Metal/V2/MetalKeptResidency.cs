@@ -165,10 +165,10 @@ internal sealed class MetalKeptResidency : IDisposable
         var kept = new Kept { Set = _createSet(), Buffers = buffers.ToArray() };
         fixed (nint* allocations = buffers)
         {
-            MetalNative.SendVoid(kept.Set, SelAddAllocations, (nint)allocations, (nint)buffers.Length);
+            MetalResidencySets.Change(kept.Set, SelAddAllocations, (nint)allocations, (nint)buffers.Length);
         }
 
-        MetalNative.SendVoid(kept.Set, SelCommit);
+        MetalResidencySets.Change(kept.Set, SelCommit);
         kept.Bytes = MetalV2Native.SendValue64(kept.Set, SelAllocatedSize);
         _made++;
         _timer.Change(IdleMilliseconds, IdleMilliseconds);
@@ -195,7 +195,7 @@ internal sealed class MetalKeptResidency : IDisposable
         }
 
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        MetalNative.SendVoid(kept.Set, SelRequestResidency);
+        MetalResidencySets.Change(kept.Set, SelRequestResidency);
         var took = RequestTime(started);
         _requestMilliseconds += took;
         _requests++;
@@ -213,7 +213,7 @@ internal sealed class MetalKeptResidency : IDisposable
         if (kept.Held)
         {
             kept.Held = false;
-            MetalNative.SendVoid(kept.Set, SelEndResidency);
+            MetalResidencySets.Change(kept.Set, SelEndResidency);
         }
     }
 
