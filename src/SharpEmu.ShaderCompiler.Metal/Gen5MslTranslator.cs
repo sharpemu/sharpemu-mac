@@ -2776,7 +2776,7 @@ public static partial class Gen5MslTranslator
                     EmitInterpolationRewrites(instruction.Pc);
                     EmitInterpolationRewrites(second.Pc);
                 }
-                else if (!TryEmitInstruction(instruction, out error))
+                else if (!TryEmitWithMaskNumbers(instruction, out error))
                 {
                     error = $"pc=0x{instruction.Pc:X4} {instruction.Opcode}: {error}";
                     return false;

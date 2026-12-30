@@ -15,9 +15,13 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// it and stays a wave. Programs that do need another lane may still keep the fragment's own bit in their masks
 /// (Gen5MslCodegenOptions.PixelLaneBits); they are drawn against the ballots in the same way.
 /// </summary>
-public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
+public sealed partial class MslPixelSingleLaneTests(ITestOutputHelper output)
 {
     private const uint Size = 32;
+
+    // The proof before it followed parked scalars, let unread values be and balloted numbers (MslPixelSingleLaneTests.Spills.cs).
+    private static readonly Gen5MslCodegenOptions PlainProof =
+        new() { PixelLaneSpills = false, PixelUnreadMasks = false, PixelMaskNumbers = false };
 
     private static readonly Gen5MslCodegenOptions Ballots = new() { SinglePixelLanes = false, PixelLaneBits = false };
 
@@ -348,7 +352,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     public void AProgramThatNeedsItsWaveKeepsIt(string name)
     {
         var (words, reason) = Refused[name];
-        var shader = Compile(words, new Gen5MslCodegenOptions { PixelLaneBits = false });
+        var shader = Compile(words, PlainProof with { PixelLaneBits = false });
         Assert.False(shader.RunsSingleLanes, shader.Source);
         Assert.Contains(reason, shader.WaveLanesReason, StringComparison.Ordinal);
         Assert.Equal(Compile(words, Ballots).Source, shader.Source);
@@ -370,7 +374,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     [MemberData(nameof(BallotPrograms))]
     public void AMaskReadAsANumberStaysABallot(string name)
     {
-        var shader = Compile(Refused[name].Words);
+        var shader = Compile(Refused[name].Words, PlainProof);
         Assert.False(shader.MasksHoldLaneBits, shader.Source);
         Assert.Equal(Compile(Refused[name].Words, Ballots).Source, shader.Source);
     }
@@ -444,7 +448,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     [Fact]
     public void LaneBitsAndBallotsDrawTheSamePicture() => DrawBothForms(LaneBits, static shader => shader.MasksHoldLaneBits);
 
-    private void DrawBothForms(Dictionary<string, uint[]> programs, Func<Gen5MslShader, bool> isOtherForm)
+    private void DrawBothForms(Dictionary<string, uint[]> programs, Func<Gen5MslShader, bool> isOtherForm, bool isRandom = false)
     {
         if (!MetalNative.IsAvailable)
         {
@@ -469,8 +473,8 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
             var written = MemoryMarshal.Cast<byte, uint>(wave.Buffer).ToArray().Count(static word => word != 0xCDCDCDCDu);
             output.WriteLine($"{name}: {drawn} pixels drawn, {written} dwords written");
             // A picture with nothing in it would match whatever the program did.
-            Assert.InRange(drawn, 50, (int)(Size * Size) - 50);
-            Assert.True(written > 20 || !(words.AsSpan().IndexOf(Store) >= 0 || words.AsSpan().IndexOf(AtomicAdd) >= 0), name);
+            Assert.InRange(drawn, isRandom ? 0 : 50, (int)(Size * Size) - 50);
+            Assert.True(isRandom || written > 20 || !(words.AsSpan().IndexOf(Store) >= 0 || words.AsSpan().IndexOf(AtomicAdd) >= 0), name);
             if (!single.Texels.AsSpan().SequenceEqual(wave.Texels))
             {
                 failures.Add($"{name}: the pictures differ");

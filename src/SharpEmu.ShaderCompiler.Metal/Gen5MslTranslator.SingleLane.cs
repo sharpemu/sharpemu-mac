@@ -20,6 +20,7 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // lane's bit there. A branch with such an instruction, or a derivative, behind it is taken by the wave, by simd_any of the bit;
 // S_WQM asks quad_any. Bit 0 of a mask is the lane's; the bits above it are those of the lanes that never ran, which all have
 // the same: a ballot leaves them 0 and a NOT sets them. sharpemu_guest_exec takes them from there (AbsentLanes).
+// A scalar instruction that needs the wave's mask as a number gets it from a ballot around that one instruction (MaskNumbers).
 public static partial class Gen5MslTranslator
 {
     private static long _singleLanePrograms;
@@ -127,12 +128,53 @@ public static partial class Gen5MslTranslator
 
             var plan = Gen5SingleLaneAnalysis.Analyze(
                 _request.Program,
-                new Gen5SingleLaneAnalysis.MaskLayout(MaskIsOneRegister, VccIsLowHalfOnly, EntryExecIsFull: !PixelExecExcludesHelpers, crossLanes),
+                new Gen5SingleLaneAnalysis.MaskLayout(
+                    MaskIsOneRegister, VccIsLowHalfOnly, EntryExecIsFull: !PixelExecExcludesHelpers, crossLanes,
+                    FollowsSpills: _options.PixelLaneSpills, SkipsUnread: _options.PixelUnreadMasks, BallotsNumbers: _options.PixelMaskNumbers),
                 out reason,
-                waveBranches);
+                waveBranches,
+                // The copies LaneSpillPlan() keeps in this form.
+                _options.PixelLaneSpills && (!crossLanes || _options.LaneSpillCopies) ? Gen5LaneSpillAnalysis.Analyze(_request.Program) : null);
             reason = plan is null ? reason : null;
             return plan;
         }
+
+        /// <summary>Emits a scalar instruction that reads masks as numbers with the wave's masks in the registers it reads them
+        /// from; the lane's bits are put back after it.</summary>
+        private bool TryEmitWithMaskNumbers(Gen5ShaderInstruction instruction, out string error)
+        {
+            if (_laneBits is not { } plan || !plan.MaskNumbers.TryGetValue(instruction.Pc, out var numbers))
+            {
+                return TryEmitInstruction(instruction, out error);
+            }
+
+            List<string> restores = [];
+            foreach (var (register, isOverwritten) in numbers)
+            {
+                var name = register == SccNumber ? "scc" : $"s[{register}]";
+                if (!isOverwritten)
+                {
+                    restores.Add($"{name} = {Temp(register == SccNumber ? "bool" : "uint", name)};");
+                }
+
+                Line(register == SccNumber ? "scc = simd_any(scc);" : $"{name} = sharpemu_ballot(({name} & 1u) != 0u);");
+            }
+
+            if (!TryEmitInstruction(instruction, out error))
+            {
+                return false;
+            }
+
+            foreach (var restore in restores)
+            {
+                Line(restore);
+            }
+
+            return true;
+        }
+
+        // Gen5MaskNumber.Register of SCC.
+        private const int SccNumber = 128;
 
         /// <summary>SCC of the bitwise result <paramref name="value"/>: whether it is not 0, or in the single-lane form of a
         /// lane mask whether this lane's bit is set. The bits above it are no lanes, and a NOT sets them.</summary>
