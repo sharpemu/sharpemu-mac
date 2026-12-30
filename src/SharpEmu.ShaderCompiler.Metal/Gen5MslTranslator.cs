@@ -60,7 +60,7 @@ public static partial class Gen5MslTranslator
         source.AppendLine();
         CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
-            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses, options.NativeFloatEdges);
+            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses, options.NativeFloatEdges, options.RotatedRunTests);
         return source.ToString();
     }
 
@@ -1222,7 +1222,7 @@ public static partial class Gen5MslTranslator
             EmitShaderCallPrelude(source);
 
             AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
-                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses, _options.NativeFloatEdges);
+                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses, _options.NativeFloatEdges, _options.RotatedRunTests);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1989,7 +1989,7 @@ public static partial class Gen5MslTranslator
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
             bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false,
-            bool nativeFloatEdges = false)
+            bool nativeFloatEdges = false, bool rotatedRunTests = false)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -2008,6 +2008,11 @@ public static partial class Gen5MslTranslator
                     ? "    if (isnan(turns)) return turns;\n" +
                       "    return cosine ? fast::cos(turns * 6.2831853071795862f) : fast::sin(turns * 6.2831853071795862f);"
                     : "    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);"),
+                ("load_words_run", rotatedRunTests
+                    ? RotatedLoadWordsRun
+                    : "    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)\n" +
+                      "    {\n" +
+                      "        uint index = addr >> 2;"),
                 ("ballot_return", (preludes & Gen5MslPreludes.RealWaveLanes) != 0
                     ? "(uint)(uint64_t)simd_ballot(value)"
                     : "value ? 1u : 0u"),

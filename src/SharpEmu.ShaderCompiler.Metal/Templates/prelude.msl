@@ -98,9 +98,7 @@ template <int N>
 static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
 {
     uint4 result = uint4(0u);
-    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)
-    {
-        uint index = addr >> 2;
+{{load_words_run}}
         result.x = b[index];
         if (N > 1) result.y = b[index + 1u];
         if (N > 2) result.z = b[index + 2u];
