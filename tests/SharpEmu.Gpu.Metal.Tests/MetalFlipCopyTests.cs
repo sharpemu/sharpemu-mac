@@ -104,6 +104,31 @@ public sealed class MetalFlipCopyTests(ITestOutputHelper output)
         }
     }
 
+    // A guest that fills the display buffer and flips it, as for a black screen: the fill is a clear that waits for a pass.
+    [Fact]
+    public void AClearThatStillWaitsForItsPassIsInTheCapturedFrame()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new MetalPassRig(Device.Value, 1024 * 1024);
+        var host = rig.Host;
+        var red = rig.Pipeline([GpuFormat.R8G8B8A8Unorm], ["1.0f, 0.0f, 0.0f, 1.0f"]);
+        var target = rig.MakeTarget(Address, GpuFormat.R8G8B8A8Unorm, Side, Side);
+        using (host.BeginPreparation())
+        {
+            rig.Draw(red, [target]);
+            host.EndRendering();
+        }
+
+        const uint green = 0xFF00FF00;
+        Assert.True(host.ImageCache.TryClearImageFromBuffer(Address, Side * Side * 4, green));
+        var display = host.ImageCache.GetImage(target.State.Image).Texture;
+        Assert.True(host.TryCopyFlipFrame(display, out var captured));
+        Assert.Equal(0, host.PendingClearCount);
+
+        host.FlushAndWaitForGpu(MetalWaitReason.Synchronize);
+        Assert.All(MemoryMarshal.Cast<byte, uint>(ReadTexture(Device.Value, captured)).ToArray(), texel => Assert.Equal(green, texel));
+    }
+
     private static byte[] ReadTexture(nint device, nint texture)
     {
         const nuint bytes = Side * Side * 4;

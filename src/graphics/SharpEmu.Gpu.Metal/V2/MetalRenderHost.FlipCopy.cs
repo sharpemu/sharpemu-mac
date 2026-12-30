@@ -73,6 +73,9 @@ internal sealed partial class MetalRenderHost
         }
 
         EndEncoders(PassEndCause.Present);
+        // A clear of the display image that still waits for a pass to take it (a buffer filled, then flipped) is part of the frame: the
+        // flush behind the flip would encode it after this copy, and the screen kept the frame before.
+        MaterializePendingClearsOf([source]);
         var encoder = PassProfileEnabled
             ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, $"flip-copy {width}x{height}")
             : EnsureCommandBuffer().BlitEncoder();
