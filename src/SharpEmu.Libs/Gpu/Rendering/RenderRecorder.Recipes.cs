@@ -106,15 +106,15 @@ internal sealed partial class RenderRecorder
         if (!_host.KeepsDrawRecipes || DrawRecipes.Mode == DrawRecipes.RecipeMode.Off || !DrawReplayEnabled || !inPlace ||
             record.Kind != ResolvedDrawKind.Draw || record.WritesMemory || record.WriteStages != GpuPipelineStage.None ||
             record.IndirectOffsets is not null || record.IndexedTrace is not null || vertexInput.Tessellation is not null ||
-            MeshDrawTrace.Active || _host.CurrentItemSequence == 0 || !IsRecipeStage(vertexInput.Stage) ||
-            (state.PixelActive && !IsRecipeStage(pixelInput.Stage)))
+            MeshDrawTrace.Active || _host.CurrentItemSequence == 0 || !IsRecipeStage(vertexInput.StageRef) ||
+            (state.PixelActive && !IsRecipeStage(pixelInput.StageRef)))
         {
             return null;
         }
 
         DrawRecipes.NoteLookup();
         var key = new RecipeKey(state.Programs.Vertex, state.PixelActive ? state.Programs.Pixel : default,
-            vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default);
+            vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput));
         var recipe = RecipeOf(in key);
         if (recipe.Kept is null)
         {
@@ -218,8 +218,8 @@ internal sealed partial class RenderRecorder
     // The draw is what the next one is compared with, as after SealReplay.
     private void SealRecipe(in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
-        _replayVertex = vertexInput.Stage;
-        _replayPixel = state.PixelActive ? pixelInput.Stage : default;
+        _replayVertex = vertexInput.StageRef;
+        _replayPixel = PixelStageOf(state.PixelActive, pixelInput);
         _replayVertexBuffers = vertexInput.Buffers;
         _replayVertexAttributes = vertexInput.Attributes;
         _replayPixelActive = state.PixelActive;
@@ -232,7 +232,7 @@ internal sealed partial class RenderRecorder
     // SHARPEMU_DIRECT_DRAWS=verify, inside the open preparation: what the recipe would bind, for VerifyRecipe.
     private void ExpectRecipe(DrawRecipe recipe, in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput)
     {
-        var refusal = _host.ExpectDrawRecipe(recipe.Kept!, vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default, state.PixelActive);
+        var refusal = _host.ExpectDrawRecipe(recipe.Kept!, vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput), state.PixelActive);
         if (refusal != DrawRecipes.Refusal.Count)
         {
             RefuseRecipe(recipe, refusal);
@@ -255,8 +255,8 @@ internal sealed partial class RenderRecorder
         if (_host.CompareDrawRecipe(out var compared) is { } difference)
         {
             throw _host.Fatal(
-                $"SHARPEMU_DIRECT_DRAWS=verify: a draw differs from its recipe: vertex=0x{state.Programs.VertexInput.Stage.Program?.Hash ?? 0:X16} " +
-                $"pixel=0x{(state.PixelActive ? state.Programs.PixelInput.Stage.Program?.Hash ?? 0 : 0):X16}: {difference}.");
+                $"SHARPEMU_DIRECT_DRAWS=verify: a draw differs from its recipe: vertex=0x{state.Programs.VertexInput.StageRef.Program?.Hash ?? 0:X16} " +
+                $"pixel=0x{(state.PixelActive ? state.Programs.PixelInput.StageRef.Program?.Hash ?? 0 : 0):X16}: {difference}.");
         }
 
         DrawRecipes.NoteVerified(compared);

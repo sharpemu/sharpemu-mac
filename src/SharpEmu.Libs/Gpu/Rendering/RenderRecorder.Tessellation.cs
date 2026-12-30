@@ -29,10 +29,10 @@ internal sealed partial class RenderRecorder
         var layout = tessellation.HullConfiguration;
         var patches = count / layout.InputControlPoints;
         if (patches == 0) { _host.ResetBindings(); return; }
-        var factorIndex = input.Stage.Program!.TessellationFactorBuffer;
-        if (factorIndex < 0 || factorIndex >= input.Stage.Resources.Buffers.Length)
+        var factorIndex = input.StageRef.Program!.TessellationFactorBuffer;
+        if (factorIndex < 0 || factorIndex >= input.StageRef.Resources.Buffers.Length)
             throw _host.Fatal("The tessellation factor buffer is missing from the hull resources.");
-        var descriptor = BufferDescriptorWords.From(input.Stage.Resources.Buffers[factorIndex]);
+        var descriptor = BufferDescriptorWords.From(input.StageRef.Resources.Buffers[factorIndex]);
         var factorSize = descriptor.Footprint() ?? throw _host.Fatal("The tessellation factor-ring footprint overflows.");
         var patchFactorBytes = TessellationFactorCount(tessellation.Configuration.Domain) * 4;
         var groupFactorBytes = layout.PatchesPerGroup * patchFactorBytes;
@@ -44,9 +44,9 @@ internal sealed partial class RenderRecorder
         var (offchipBuffers, offchipSlotBytes) = Gpu.TessellationOffchip.Configuration;
         var (ringAddress, ringBytes) = (0ul, 0ul);
         var localDataSlotBytes = 0u;
-        if (input.Stage.Program!.UsesTessellationLocalDataRing)
+        if (input.StageRef.Program!.UsesTessellationLocalDataRing)
         {
-            (ringAddress, ringBytes) = input.Stage.Program.Frontend?.TessellationLocalDataRing ?? default;
+            (ringAddress, ringBytes) = input.StageRef.Program.Frontend?.TessellationLocalDataRing ?? default;
             localDataSlotBytes = System.Numerics.BitOperations.RoundUpToPowerOf2(Math.Max(input.LocalDataShareDwords, 1u)) * sizeof(uint);
             if (ringAddress == 0 || ringBytes < localDataSlotBytes)
                 throw _host.Fatal("The tessellation local data ring is unavailable or smaller than one hull group.");
@@ -57,8 +57,8 @@ internal sealed partial class RenderRecorder
         }
         var groupsPerBatch = offchipBuffers == 0 ? 1u : (uint)Math.Clamp(Math.Min(offchipBuffers, factorSize / groupFactorBytes), 1, uint.MaxValue);
         var batchCapacity = groupsPerBatch * layout.PatchesPerGroup;
-        var originalHullStage = input.Stage;
-        var originalDomainStage = state.Programs.VertexInput.Stage;
+        var originalHullStage = input.StageRef;
+        var originalDomainStage = state.Programs.VertexInput.StageRef;
         var pipeline = _pipelines.CreateComputePipeline(input, hull.Program);
         // Patches are numbered across all instances, so instances share batches; each shader
         // thread splits its patch number into an instance and a patch within it.
@@ -104,13 +104,13 @@ internal sealed partial class RenderRecorder
                 {
                     _host.EndRendering();
                     input.Stage = originalHullStage with { TessellationData = data, TessellationBuffers = buffers };
-                    var bindings = PrepareBindings(input.Stage);
+                    var bindings = PrepareBindings(input.StageRef);
                     ranges[0] = buffers.Factors;
                     var rangeCount = 1;
                     if (indices.Size != 0) ranges[rangeCount++] = indices;
                     if (buffers.LocalData.Size != 0) ranges[rangeCount++] = buffers.LocalData;
                     _host.PrepareBufferAllocations(ranges[..rangeCount]);
-                    if (input.Stage.Program!.UsesDeviceAddresses) _host.PrepareDeviceAddresses();
+                    if (input.StageRef.Program!.UsesDeviceAddresses) _host.PrepareDeviceAddresses();
                     _host.BindResources(bindings);
                     _host.CommitBindings(GpuBindPoint.Compute, pipeline, [bindings]);
                     _host.BindPipeline(GpuBindPoint.Compute, pipeline);

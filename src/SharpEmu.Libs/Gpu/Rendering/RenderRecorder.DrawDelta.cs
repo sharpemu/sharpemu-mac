@@ -20,16 +20,18 @@ internal sealed partial class RenderRecorder
 
     internal void ForgetReplayOutcome() => LastReplay = default;
 
-    // The stages of a delta as the replay binds them, and which of them it binds again.
-    internal readonly struct DeltaStages(VertexInputInfo vertexInput, ShaderStageResources pixel, bool pixelActive, bool vertexTable, bool pixelTable)
+    // The stages of a delta as the replay binds them, and which of them it binds again. Read in the inputs, which nothing sets
+    // between the comparison and the draw.
+    internal readonly struct DeltaStages(VertexInputInfo vertexInput, PixelInputInfo pixelInput, bool pixelActive, bool vertexTable, bool pixelTable)
     {
         public readonly VertexInputInfo VertexInput = vertexInput;
-        public readonly ShaderStageResources Vertex = vertexInput.Stage;
-        public readonly ShaderStageResources Pixel = pixel;
+        private readonly PixelInputInfo _pixelInput = pixelInput;
         public readonly bool PixelActive = pixelActive;
         public readonly bool VertexTable = vertexTable;
         public readonly bool PixelTable = pixelTable;
 
+        public ref readonly ShaderStageResources Vertex => ref VertexInput.StageRef;
+        public ref readonly ShaderStageResources Pixel => ref PixelStageOf(PixelActive, _pixelInput);
         public bool Rebinds => VertexTable || PixelTable;
     }
 
@@ -102,9 +104,9 @@ internal sealed partial class RenderRecorder
         var vertexInput = programs.VertexInput;
         var vertexTable = false;
         var pixelTable = false;
-        if (StageInputMismatch(vertexInput.Stage, _replayVertex) is var vertexMismatch and >= 0)
+        if (StageInputMismatch(vertexInput.StageRef, _replayVertex) is var vertexMismatch and >= 0)
         {
-            if (!OnlyTableInputsDiffer(vertexMismatch, vertexInput.Stage, _replayVertex))
+            if (!OnlyTableInputsDiffer(vertexMismatch, vertexInput.StageRef, _replayVertex))
             {
                 return DrawDelta.StageRefusal(vertexMismatch, pixel: false);
             }
@@ -112,10 +114,9 @@ internal sealed partial class RenderRecorder
             vertexTable = true;
         }
 
-        var pixel = default(ShaderStageResources);
         if (taken.PixelActive)
         {
-            pixel = programs.PixelInput.Stage;
+            ref readonly var pixel = ref programs.PixelInput.StageRef;
             if (StageInputMismatch(pixel, _replayPixel) is var pixelMismatch and >= 0)
             {
                 if (!OnlyTableInputsDiffer(pixelMismatch, pixel, _replayPixel))
@@ -138,7 +139,7 @@ internal sealed partial class RenderRecorder
             return DrawDelta.Refusal.VertexInput;
         }
 
-        stages = new DeltaStages(vertexInput, pixel, taken.PixelActive, vertexTable, pixelTable);
+        stages = new DeltaStages(vertexInput, programs.PixelInput, taken.PixelActive, vertexTable, pixelTable);
         return DrawDelta.Refusal.Count;
     }
 
@@ -267,8 +268,7 @@ internal sealed partial class RenderRecorder
             _drawTableReplays.Increment();
         }
 
-        _repeatVertexStage = vertex;
-        _repeatPixelStage = stages.Pixel;
+        KeepRepeatStages(in vertex, in stages.Pixel);
         _repeatIndex = index;
         _repeatDraw = draw;
         _repeatEmission = emission;

@@ -273,6 +273,10 @@ public static class LiveSwitches
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
 
+    // What the GPU worker resolved against the guest's mapping is not resolved again while that mapping stands: the alias of
+    // a read-only binding answered from an earlier one, and that a range is mapped whole (MetalRenderHost.MappingStamp.cs).
+    public static readonly LiveSwitch MappingStamp = Add(Verified("SHARPEMU_METAL_V2_MAPPING_STAMP"));
+
     // A draw that differs from the draw job before it in the user data alone takes that job's programs and resolves only what
     // the words reach (ResolveDelta). Read by the command thread when it submits the job and by the resolving threads.
     public static readonly LiveSwitch ResolveDelta = Add(Verified("SHARPEMU_RESOLVE_DELTA"));

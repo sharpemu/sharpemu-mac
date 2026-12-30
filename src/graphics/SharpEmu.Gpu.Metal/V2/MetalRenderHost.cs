@@ -3321,29 +3321,32 @@ internal sealed partial class MetalRenderHost :
     public ulong ClampMappedSize(ulong address, ulong size)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.MappedSizeClamp);
-        if (address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1))
+        if (address != 0 && size != 0 && size <= ulong.MaxValue - address)
         {
-            throw Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.");
+            if (IsMappedWhole(address, size))
+            {
+                return NoteReplayClamp(address, size, size);
+            }
+
+            if (_memory.CanRead(address, 1))
+            {
+                return NoteReplayClamp(address, size, MappedPrefix(address, size));
+            }
         }
 
-        if (_memory.CanRead(address, size))
-        {
-            return NoteReplayClamp(address, size, size);
-        }
-
-        return NoteReplayClamp(address, size, MappedPrefix(address, size));
+        throw Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.");
     }
 
     // An index range is asked about before the draw binds anything, so it takes no part in the replay capture, and one that
     // starts in unmapped memory fetches nothing instead of ending the session.
     public ulong ClampMappedIndexSize(ulong address, ulong size)
     {
-        if (address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1))
+        if (address == 0 || size == 0 || size > ulong.MaxValue - address)
         {
             return 0;
         }
 
-        return _memory.CanRead(address, size) ? size : MappedPrefix(address, size);
+        return IsMappedWhole(address, size) ? size : _memory.CanRead(address, 1) ? MappedPrefix(address, size) : 0;
     }
 
     // The mapped bytes from an address that is mapped, of a range that is not mapped whole.
