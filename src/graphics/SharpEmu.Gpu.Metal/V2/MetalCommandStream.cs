@@ -3240,14 +3240,14 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // ---- reusing label-barrier events (SHARPEMU_METAL_V2_LABEL_EVENT_POOL) ----
     //
     // Every command buffer with a label barrier made a new MTLSharedEvent and MTLEvent and released them once it had
-    // completed (Demon's Souls: ~20 buffers a frame, ~40 event objects). An event a completed buffer used is kept
-    // instead and given to the next buffer that needs one, with its value counter going on from the last value
-    // signalled on it: every signal and wait of the completed buffer has run, so the new buffer's waits, all for values
-    // above that, are satisfied only by its own signals, as with a new event. An event is never reused while the buffer
-    // that used it may still run (CompletedSerial), and its value never goes back. At most LabelEventPoolLimit of each
-    // kind are kept; the rest are released as before. SHARPEMU_METAL_V2_LABEL_EVENT_POOL=0 makes a new one every time.
+    // completed (Demon's Souls: ~20 buffers a frame, ~40 event objects), and that turned out right: an MTLSharedEvent or
+    // MTLEvent object a command buffer signals for the first time costs the GPU nothing extra, but one that was already
+    // signalled by an earlier, even long completed, command buffer costs an idle gap of 15-60 us per signal, measured with
+    // a synthetic bench by ring size 1 to 64 (subcost/ring.m) and confirmed by the ~57 us a label barrier and ~20 us a
+    // write fence cost in depth.m, both reusing one object for the run. SHARPEMU_METAL_V2_LABEL_EVENT_POOL=1 keeps the old
+    // pool, for comparison; off by default. At most LabelEventPoolLimit of each kind are kept when it is on.
     internal static readonly bool DefaultLabelEventPool =
-        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_EVENT_POOL") != "0";
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_EVENT_POOL") == "1";
 
     internal bool LabelEventPool { get; set; } = DefaultLabelEventPool;
 

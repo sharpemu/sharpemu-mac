@@ -55,10 +55,21 @@ internal sealed partial class MetalRenderHost
 
     private readonly HashSet<ulong> _observedReadBlocks = [];
     private bool _writeFenceWanted;
-    private nint _writeFenceEvent;
     private nint _writeFenceListener;
     private bool _writeFenceUnavailable;
     private ulong _writeFencePlanted;
+
+    // A fresh MTLSharedEvent per command buffer: one already signalled by an earlier, even long completed, command
+    // buffer costs the GPU an idle gap behind every later signal of it (measured by ring size 1 to 64 in
+    // subcost/ring.m, against none for an object used for the first time); one event for the app's whole run was the
+    // worst case of that. Fence values stay global and only increase, so a value names its generation (the last one
+    // with a smaller base) without comparing event identity anywhere else; a generation is let go once its own command
+    // buffer has completed, the same serial a write range recorded in it is let go at.
+    private readonly List<(nint Event, ulong Base, ulong Serial)> _writeFenceGenerations = [];
+
+    // Every value at or below this has certainly landed: the generations it was planted in were let go once their own
+    // command buffer completed, and a released generation's event must not be asked for again.
+    private ulong _writeFenceCompletedThrough;
     private long _writeFencesPlanted;
     private long _writeFenceWaits;
     private long _writeFenceReads;
@@ -75,6 +86,15 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Host waits for the GPU since the last PERF report (tests read it).</summary>
     internal long HostGpuWaits => Interlocked.Read(ref _gpuWaits);
+
+    /// <summary>Tests only: write-fence generations kept for a command buffer that has not completed yet.</summary>
+    internal int WriteFenceGenerationCount => _writeFenceGenerations.Count;
+
+    /// <summary>Tests only: whether a fence value planted so far has landed.</summary>
+    internal bool WriteFenceReachedForTest(ulong value) => WriteFenceReached(value);
+
+    /// <summary>Tests only: every fence planted so far.</summary>
+    internal ulong WriteFencesPlantedValue => _writeFencePlanted;
 
     internal (long Planted, long Waits, long Reads, long RenderSkips) WriteFenceCounters =>
         (Interlocked.Read(ref _writeFencesPlanted), Interlocked.Read(ref _writeFenceWaits),
@@ -177,7 +197,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (!EnsureWriteFenceEvent())
+        if (!EnsureWriteFenceListener())
         {
             _writeFenceWanted = false;
             return;
@@ -192,8 +212,15 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        var @event = CurrentWriteFenceEvent();
+        if (@event == 0)
+        {
+            _writeFenceWanted = false;
+            return;
+        }
+
         var value = ++_writeFencePlanted;
-        _commandBuffer.SignalEvent(_writeFenceEvent, value);
+        _commandBuffer.SignalEvent(@event, value);
         _gpuWrites.StampFence(_submissionSerial, value,
             _deferredLabelCopies.Count != 0 || _deferredFills.Count != 0 ? _heldWriteTouches ??= HeldWriteTouches : null);
         _writeFenceWanted = false;
@@ -206,9 +233,9 @@ internal sealed partial class MetalRenderHost
     private bool HeldWriteTouches(ulong address, ulong size) =>
         (_deferredLabelCopies.Count != 0 && DeferredLabelCopiesTouch(address, size)) || DeferredFillsOver(address, size);
 
-    private bool EnsureWriteFenceEvent()
+    private bool EnsureWriteFenceListener()
     {
-        if (_writeFenceEvent != 0)
+        if (_writeFenceListener != 0)
         {
             return true;
         }
@@ -230,30 +257,69 @@ internal sealed partial class MetalRenderHost
         }
 
         var listener = MetalNative.Send(MetalNative.Send(listenerClass, MetalNative.Selector("alloc")), MetalNative.Selector("init"));
-        var sharedEvent = MetalNative.Send(_device, SelNewSharedEvent);
-        if (listener == 0 || sharedEvent == 0)
+        if (listener == 0)
         {
-            if (listener != 0)
-            {
-                MetalNative.SendVoid(listener, SelRelease);
-            }
-
-            if (sharedEvent != 0)
-            {
-                MetalNative.SendVoid(sharedEvent, SelRelease);
-            }
-
             _writeFenceUnavailable = true;
             return false;
         }
 
         _writeFenceListener = listener;
-        _writeFenceEvent = sharedEvent;
         return true;
     }
 
-    private bool WriteFenceReached(ulong value) =>
-        MetalV2Native.SendValue64(_writeFenceEvent, SelSignaledValue) >= value;
+    // The generation of the command buffer being recorded, made on its first fence.
+    private nint CurrentWriteFenceEvent()
+    {
+        if (_writeFenceGenerations.Count != 0 && _writeFenceGenerations[^1].Serial == _submissionSerial)
+        {
+            return _writeFenceGenerations[^1].Event;
+        }
+
+        ReleaseCompletedWriteFences();
+        var made = MetalNative.Send(_device, SelNewSharedEvent);
+        if (made != 0)
+        {
+            _writeFenceGenerations.Add((made, _writeFencePlanted, _submissionSerial));
+        }
+
+        return made;
+    }
+
+    // A generation's own command buffer completed, so every fence of it has landed: let go, unless a read still waits.
+    // Generations are let go oldest first, so what is left always starts past the highest value one of them could have had.
+    private void ReleaseCompletedWriteFences()
+    {
+        var completed = CompletedSerial;
+        var released = false;
+        while (_writeFenceGenerations.Count != 0 && _writeFenceGenerations[0].Serial <= completed)
+        {
+            MetalNative.SendVoid(_writeFenceGenerations[0].Event, SelRelease);
+            _writeFenceGenerations.RemoveAt(0);
+            released = true;
+        }
+
+        if (released)
+        {
+            _writeFenceCompletedThrough = _writeFenceGenerations.Count != 0 ? _writeFenceGenerations[0].Base : _writeFencePlanted;
+        }
+    }
+
+    // The generation a planted fence value belongs to: the last one that started at or before it.
+    private nint EventOf(ulong value)
+    {
+        for (var index = _writeFenceGenerations.Count - 1; index >= 0; index--)
+        {
+            if (value > _writeFenceGenerations[index].Base)
+            {
+                return _writeFenceGenerations[index].Event;
+            }
+        }
+
+        return 0;
+    }
+
+    private bool WriteFenceReached(ulong value) => value <= _writeFenceCompletedThrough ||
+        (EventOf(value) is var @event && @event != 0 && MetalV2Native.SendValue64(@event, SelSignaledValue) >= value);
 
     /// <summary>
     /// Waits for the write fence that covers every pending write over the range in
@@ -262,7 +328,7 @@ internal sealed partial class MetalRenderHost
     /// </summary>
     private bool TryWaitForWriteFence(ulong address, ulong size, ulong pending)
     {
-        if (!WriteFences || _writeFencePlanted == 0 || _writeFenceEvent == 0)
+        if (!WriteFences || _writeFencePlanted == 0)
         {
             return false;
         }
@@ -293,14 +359,21 @@ internal sealed partial class MetalRenderHost
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         // One notification for this value; the block is the completion handler's, so it wakes
         // the same waiters a finished command buffer does.
-        SendNotifyListener(_writeFenceEvent, SelNotifyListener, _writeFenceListener, fence, MetalCompletionSignal.Block);
+        // Landed() above already covers a generation let go since then; the listener only wakes this wait sooner than the
+        // fence's own command buffer completing would, which it is guaranteed to do either way (the fence sits inside it).
+        var waitEvent = EventOf(fence);
+        if (waitEvent != 0)
+        {
+            SendNotifyListener(waitEvent, SelNotifyListener, _writeFenceListener, fence, MetalCompletionSignal.Block);
+        }
+
         while (!_completions.WaitUntil(Landed, WriteFenceStallMilliseconds))
         {
             MetalV2Diagnostics.WarnOnce(
                 "write-fence-stall",
                 $"A write-fence wait has not finished in {WriteFenceStallMilliseconds} ms and is still waiting: " +
-                $"fence={fence} reached={MetalV2Native.SendValue64(_writeFenceEvent, SelSignaledValue)} serial={pending} " +
-                $"completed={CompletedSerial}.");
+                $"fence={fence} generations={_writeFenceGenerations.Count} completedThrough={_writeFenceCompletedThrough} " +
+                $"serial={pending} completed={CompletedSerial}.");
         }
 
         if (!Landed())
@@ -329,12 +402,12 @@ internal sealed partial class MetalRenderHost
 
     private void DisposeWriteFences()
     {
-        if (_writeFenceEvent != 0)
+        foreach (var (@event, _, _) in _writeFenceGenerations)
         {
-            MetalNative.SendVoid(_writeFenceEvent, SelRelease);
-            _writeFenceEvent = 0;
+            MetalNative.SendVoid(@event, SelRelease);
         }
 
+        _writeFenceGenerations.Clear();
         if (_writeFenceListener != 0)
         {
             MetalNative.SendVoid(_writeFenceListener, SelRelease);
