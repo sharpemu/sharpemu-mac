@@ -147,8 +147,10 @@ internal static unsafe partial class VulkanVideoPresenter
             _replaySealed = true;
         }
 
-        bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+        bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive)
         {
+            ReadOnlySpan<uint> vertexUserData = vertex.Resources.UserData;
+            var pixelUserData = pixelActive ? pixel.Resources.UserData : ReadOnlySpan<uint>.Empty;
             if (!DrawReplayHostReady(in pipeline))
             {
                 return false;

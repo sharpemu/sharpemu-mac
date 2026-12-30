@@ -284,8 +284,7 @@ internal sealed partial class RenderRecorder
 
         var replayed = stages.Rebinds
             ? _host.TryReplayDrawTables(in _repeatPipeline, in vertex, in stages.Pixel, stages.PixelActive, stages.VertexTable, stages.PixelTable)
-            : _host.TryReplayDraw(in _repeatPipeline, vertex.Resources.UserData,
-                stages.PixelActive ? stages.Pixel.Resources.UserData : ReadOnlySpan<uint>.Empty);
+            : _host.TryReplayDraw(in _repeatPipeline, in vertex, in stages.Pixel, stages.PixelActive);
         if (!replayed)
         {
             // The host's seal is spent: the full path does not offer the draw to the replay again.

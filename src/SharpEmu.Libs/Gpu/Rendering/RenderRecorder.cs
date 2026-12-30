@@ -1894,8 +1894,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var replayed = vertexTable || pixelTable
             ? _host.TryReplayDrawTables(in pipeline, vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput),
                 state.PixelActive, vertexTable, pixelTable)
-            : _host.TryReplayDraw(in pipeline, vertexInput.StageRef.Resources.UserData,
-                state.PixelActive ? pixelInput.StageRef.Resources.UserData : ReadOnlySpan<uint>.Empty);
+            : _host.TryReplayDraw(in pipeline, vertexInput.StageRef, PixelStageOf(state.PixelActive, pixelInput), state.PixelActive);
         if (!replayed)
         {
             return recipe is null ? ReplayMiss(22) : RefuseRecipe(recipe, DrawRecipes.Refusal.Rebind);

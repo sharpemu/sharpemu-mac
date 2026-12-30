@@ -398,7 +398,7 @@ public interface IRenderHost
     {
     }
 
-    bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) => false;
+    bool TryReplayDraw(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive) => false;
 
     // Whether a draw whose vertex or pixel program reads a flattened resource table may seal a replay basis: the host
     // replays such a draw by binding the sealed draw's upload of the table, which is only sound while that upload stands

@@ -60,8 +60,10 @@ internal sealed partial class MetalRenderHost
         return false;
     }
 
-    // Every stage's ranges before any argument buffer is written: binding one can write the address table again.
-    private bool BindPointerStages(ReplayCapture capture, in ShaderStageResources vertex, in ShaderStageResources pixel, int rebound)
+    // Every stage's ranges before any argument buffer is written: binding one can write the address table again. All of them from
+    // the resources of the draw being replayed: a range can be narrowed by user data (DeviceAddressBands), which differs from the
+    // sealed draw's also where nothing else of the stage does.
+    private bool BindPointerStages(ReplayCapture capture, in ShaderStageResources vertex, in ShaderStageResources pixel)
     {
         if (!ReplaysPointerReads)
         {
@@ -83,8 +85,7 @@ internal sealed partial class MetalRenderHost
             }
 
             ref readonly var current = ref stage.StageIndex == StageFragment ? ref pixel : ref vertex;
-            BindDeviceAddressRanges(stage.Bindings, stage.Bindings.Program.Resources!.Info,
-                IsRebound(stage, rebound) ? current.Resources : stage.Bindings.StageResources.Resources);
+            BindDeviceAddressRanges(stage.Bindings, stage.Bindings.Program.Resources!.Info, current.Resources);
         }
 
         return true;
