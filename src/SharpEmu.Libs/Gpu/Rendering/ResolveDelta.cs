@@ -133,7 +133,7 @@ public sealed class ResolveDeltaBase
 /// <list type="bullet">
 /// <item>unset or 1: on.</item>
 /// <item>0: off, no job is marked and none is remembered.</item>
-/// <item>verify: each such draw is resolved the usual way as well. A difference is a verify failure (GpuFatal.VerifyFailed: fatal,
+/// <item>verify: each such draw is resolved in full from its registers as well. A difference is a verify failure (GpuFatal.VerifyFailed: fatal,
 /// or on a resolving thread reported, counted and the job abandoned) unless guest memory or the program cache state moved between the two.</item>
 /// </list>
 /// </summary>
@@ -178,17 +178,17 @@ public static class ResolveDelta
         ResolveDeltaRefusal.Layout or ResolveDeltaRefusal.Evaluate or ResolveDeltaRefusal.Failed or ResolveDeltaRefusal.Specialization or
         ResolveDeltaRefusal.NullSlot or ResolveDeltaRefusal.HeapRecords;
 
-    // delta against the draw's usual resolution, and the programs to hand out. A difference is a race, not a hole, when guest
+    // delta against the draw's reference resolution (resolve), and the programs to hand out. A difference is a race, not a hole, when guest
     // memory moved between the two, told as VerifyResolveMemo tells it: a recorded GPU write superseded a read; or the delta made
-    // again, by the same checks, is another one or is refused over what it reads (ReadsGuestMemory); or the usual resolution made
+    // again, by the same checks, is another one or is refused over what it reads (ReadsGuestMemory); or the reference made
     // again answers what the delta did.
     internal static GraphicsPrograms Settle(GraphicsPrograms delta, Func<GraphicsPrograms> resolve, Func<bool> superseded, AgainDelta again,
         out VerifyOutcome outcome, out string? difference)
     {
-        var usual = resolve();
+        var reference = resolve();
         difference = null;
         outcome = VerifyOutcome.Same;
-        if (GraphicsProgramsComparer.Difference(delta, usual) is not { } field)
+        if (GraphicsProgramsComparer.Difference(delta, reference) is not { } field)
         {
             return delta;
         }
@@ -196,7 +196,7 @@ public static class ResolveDelta
         outcome = VerifyOutcome.Raced;
         if (superseded())
         {
-            return usual;
+            return reference;
         }
 
         string? stands;
@@ -204,7 +204,7 @@ public static class ResolveDelta
         {
             if (GraphicsProgramsComparer.Difference(delta, made) is not null)
             {
-                return usual;
+                return reference;
             }
 
             stands = GraphicsProgramsComparer.Difference(delta, resolve());
@@ -216,11 +216,11 @@ public static class ResolveDelta
         else if (refusal == ResolveDeltaRefusal.ProgramState)
         {
             outcome = VerifyOutcome.Replanned;
-            return usual;
+            return reference;
         }
         else if (ReadsGuestMemory(refusal))
         {
-            return usual;
+            return reference;
         }
         else
         {
@@ -228,9 +228,9 @@ public static class ResolveDelta
         }
 
         outcome = VerifyOutcome.Differs;
-        difference = $"field={field} again={stands} delta_vs_usual=[{GraphicsProgramsComparer.DescribeStages(delta, usual)}] " +
-            $"differences=[{GraphicsProgramsComparer.Differences(delta, usual)}]";
-        return usual;
+        difference = $"field={field} again={stands} delta_vs_reference=[{GraphicsProgramsComparer.DescribeStages(delta, reference)}] " +
+            $"differences=[{GraphicsProgramsComparer.Differences(delta, reference)}]";
+        return reference;
     }
 
     private static readonly ThreadCounter _marked = new();

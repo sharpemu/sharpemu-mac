@@ -27,7 +27,7 @@ public enum DrawTakePath : byte
     Count,
 }
 
-// Take repair (SHARPEMU_TAKE_REPAIR). A draw whose take refuses its job was resolved on the worker from nothing: the memo's key
+// Take repair (SHARPEMU_TAKE_REPAIR). A draw whose take refuses its job was resolved on the worker as any other: the memo's key
 // and lookup, the shape, and the pipeline cache's gate, which the resolver holds for most of its own work. The refused job's
 // programs are those of this very draw, only made at another moment, so they are the base of a resolve delta
 // (ShaderPipelineCache.TryResolveGraphicsDelta) with nothing changed in the registers.
@@ -42,7 +42,8 @@ public enum DrawTakePath : byte
 // So neither of those two refusals is repaired, nor a job that has no programs. The delta refuses what it cannot make from the
 // base (another permutation, other vertex attributes, a read left to the worker), and the draw is resolved as before.
 //
-// verify: a repaired draw is resolved as before as well, and a difference is fatal unless guest memory moved in between.
+// verify: a repaired draw is also resolved in full from its registers (RenderExecutor.ResolveReferencePrograms), and a difference
+// is fatal unless guest memory moved in between. Not as before: the memo would revalidate the very stages the repair did.
 public sealed partial class ParallelProgramPrefetch
 {
     internal enum TakeRepairMode
@@ -137,7 +138,7 @@ public sealed partial class ParallelProgramPrefetch
         ResolveDeltaBase last, GraphicsPrograms repaired)
     {
         var held = inputs;
-        var settled = ResolveDelta.Settle(repaired, () => _executor.ResolveGraphicsPrograms(banks, in held), static () => false,
+        var settled = ResolveDelta.Settle(repaired, () => _executor.ResolveReferencePrograms(banks, in held), static () => false,
             (out ResolveDeltaRefusal why) => RepairFrom(banks, last, out why), out var outcome, out var difference);
         Interlocked.Increment(ref _repairsVerified);
         switch (outcome)

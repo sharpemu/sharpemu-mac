@@ -186,6 +186,25 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     // It answers peeks and posts kernel writes, so dispatches are evaluated; a test sets false for a host that cannot.
     public bool ConsumesKernelPredictions { get; set; } = true;
 
+    // Off by default: evaluations then record no read proofs. Read once, by the cache made over the host.
+    public bool ComparesGuestWords { get; set; }
+
+    public bool TryCompareGuestWords(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths, ReadOnlySpan<byte> recorded)
+    {
+        for (var index = 0; index < addresses.Length; index++)
+        {
+            var bytes = new byte[lengths[index]];
+            if (!memory.TryRead(addresses[index], bytes) || !recorded[..bytes.Length].SequenceEqual(bytes))
+            {
+                return false;
+            }
+
+            recorded = recorded[bytes.Length..];
+        }
+
+        return true;
+    }
+
     public bool TryPeekResidentGuestBytes(ulong address, Span<byte> destination)
     {
         var (shadowAddress, words) = Shadow;

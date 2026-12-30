@@ -188,8 +188,16 @@ public interface IShaderPipelineProvider
         return null;
     }
 
-    // SHARPEMU_RESOLVE_DELTA=verify: delta (TryResolveGraphicsDelta) against the draw's usual resolution. Returns the programs to
-    // hand out; a difference that stands is fatal.
+    // The draw's programs from its registers and guest memory alone: nothing kept from an earlier resolution answers for it. What
+    // a draw made from another's programs is verified against. A provider that keeps nothing answers as it always does.
+    GraphicsPrograms GetReferenceGraphicsPrograms(RegisterBanks banks, ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive,
+        bool depthBound, bool depthAspectBound, bool stencilAspectBound, bool triangleList, int startInstanceUserData, int baseVertexUserData,
+        DrawSampleShading sampleShading) =>
+        GetGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList,
+            startInstanceUserData, baseVertexUserData, sampleShading);
+
+    // SHARPEMU_RESOLVE_DELTA=verify: delta (TryResolveGraphicsDelta) against resolve, the draw's reference resolution
+    // (GetReferenceGraphicsPrograms). Returns the programs to hand out; a difference that stands is fatal.
     GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, Func<GraphicsPrograms> resolve) => delta;
 
     // Optional capture of rejected stage inputs; it never admits or executes the draw.

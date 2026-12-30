@@ -281,7 +281,7 @@ public static class LiveSwitches
     // the words reach (ResolveDelta). Read by the command thread when it submits the job and by the resolving threads.
     public static readonly LiveSwitch ResolveDelta = Add(Verified("SHARPEMU_RESOLVE_DELTA"));
 
-    // A draw whose take refused its job's programs is resolved on the worker from those programs instead of from nothing
+    // A draw whose take refused its job's programs is resolved on the worker from those programs instead of as any other
     // (ParallelProgramPrefetch.TakeRepair). Read by the worker alone, at the refusal.
     public static readonly LiveSwitch TakeRepair = Add(Verified("SHARPEMU_TAKE_REPAIR"));
 
