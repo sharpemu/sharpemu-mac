@@ -13,13 +13,23 @@ namespace SharpEmu.Gpu.Metal.Tests.Scenes;
 // Every scene is drawn with the switch at 0, on and verify.
 public sealed partial class DrawRepeatSceneTests
 {
+    // The scenes' programs read through pointers, so a delta of theirs needs that switch on.
     private sealed class NonIndexedMode : IDisposable
     {
         private readonly int _saved = LiveSwitches.DrawDeltaNonIndexed.Value;
+        private readonly int _savedPointers = LiveSwitches.DrawReplayPointerReads.Value;
 
-        public NonIndexedMode(int mode) => LiveSwitches.DrawDeltaNonIndexed.SetNow(mode);
+        public NonIndexedMode(int mode)
+        {
+            LiveSwitches.DrawDeltaNonIndexed.SetNow(mode);
+            LiveSwitches.DrawReplayPointerReads.SetNow(1);
+        }
 
-        public void Dispose() => LiveSwitches.DrawDeltaNonIndexed.SetNow(_saved);
+        public void Dispose()
+        {
+            LiveSwitches.DrawDeltaNonIndexed.SetNow(_saved);
+            LiveSwitches.DrawReplayPointerReads.SetNow(_savedPointers);
+        }
     }
 
     private static uint[] PointerMeshPosition => [.. DsDrawCostBenchTests.PrimitiveShaderHead, .. PointerPosition];

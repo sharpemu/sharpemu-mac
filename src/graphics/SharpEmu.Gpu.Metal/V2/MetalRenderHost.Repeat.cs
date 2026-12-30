@@ -74,8 +74,9 @@ internal sealed partial class MetalRenderHost
     }
 
     // The next draw may be compared with this one's state.
-    private static bool VerifiesTemplates =>
-        DrawRepeat.Mode == DrawRepeat.RepeatMode.Verify || DrawDelta.Mode == DrawDelta.DeltaMode.Verify || DrawDelta.VerifiesNonIndexed;
+    private bool VerifiesTemplates =>
+        DrawRepeat.Mode == DrawRepeat.RepeatMode.Verify || DrawDelta.Mode == DrawDelta.DeltaMode.Verify ||
+        (!_repeatIndexed && DrawDelta.VerifiesNonIndexed);
 
     void IRenderHost.SealDrawRepeat() => SealDrawRepeat();
 
