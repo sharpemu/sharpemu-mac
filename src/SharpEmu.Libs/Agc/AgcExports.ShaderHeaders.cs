@@ -40,6 +40,17 @@ public static partial class AgcExports
     internal static ShaderDescriptorSnapshot? GetShaderSnapshot(ulong codeAddress) =>
         _shaderHeadersByCode.TryGetValue(codeAddress, out var snapshot) ? snapshot : null;
 
+    // A frame replay has the snapshots the title's calls made, and no title (FrameReplayGuest).
+    internal static void RegisterShaderForReplay(ulong codeAddress, ShaderDescriptorSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        _shaderHeadersByCode[codeAddress] = snapshot;
+        ShaderHeaderRegistry.NoteRegistration();
+    }
+
+    // The table as it is, for a recording.
+    internal static KeyValuePair<ulong, ShaderDescriptorSnapshot>[] SnapshotShaderHeaders() => [.. _shaderHeadersByCode];
+
     internal static ShaderHeaderRegistry CreateShaderHeaderRegistry(CpuContext context) =>
         new(
             context,

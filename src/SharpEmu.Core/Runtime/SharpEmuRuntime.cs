@@ -145,6 +145,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
 
         var gpuMemory = new GuestGpuMemory(virtualMemory);
         GuestGpuMemoryHook.Attach(gpuMemory);
+        SharpEmu.Libs.Gpu.FrameState.FrameRecorder.Arm(gpuMemory);
 
         var fileSystem = new PhysicalFileSystem();
 
@@ -1703,6 +1704,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         }
 
         _disposed = true;
+        SharpEmu.Libs.Gpu.FrameState.FrameRecorder.EndRun();
         KernelModuleRegistry.ConfigureModuleLoader(null);
 
         if (_cpuDispatcher is IDisposable disposableDispatcher)

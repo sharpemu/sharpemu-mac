@@ -18,6 +18,8 @@
     <Compile Include="../SharpEmu.ShaderCompiler.Metal.Tests/MetalNative.cs" Link="Fixtures/MetalNative.cs" />
     <Compile Include="../SharpEmu.ShaderCompiler.Metal.Tests/MetalNative.DeviceMemory.cs" Link="Fixtures/MetalNative.DeviceMemory.cs" />
     <ProjectReference Include="../../src/graphics/SharpEmu.Gpu.Metal/SharpEmu.Gpu.Metal.csproj" />
+    <!-- Run as a process of its own by FrameReplayToolTests. -->
+    <ProjectReference Include="../../tools/SharpEmu.Tools.FrameReplay/SharpEmu.Tools.FrameReplay.csproj" />
     <!-- Fresh device workers need the same plain host-memory startup as the
          application before tracker Configure/Query; no guest CPU/UI is created. -->
     <ProjectReference Include="../../src/platforms/macos/SharpEmu.Host.MacOS/SharpEmu.Host.MacOS.csproj" />

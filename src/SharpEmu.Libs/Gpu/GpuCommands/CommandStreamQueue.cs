@@ -26,7 +26,7 @@ public enum SliceResult
 }
 
 // Submissions of every queue; one thread runs the slices, other threads enqueue and wait.
-public sealed class CommandStreamQueue
+public sealed partial class CommandStreamQueue
 {
     private sealed record ControlBarrier(ulong CutoffOrdinal, Action Work, Action Cancel);
 

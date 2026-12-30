@@ -593,6 +593,8 @@ internal sealed class MetalGpuWriteRanges
             SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.NoteGpuWrite(address, size, (SharpEmu.HLE.GpuMemory.OverlapWrite)origin);
         }
 
+        SharpEmu.HLE.GpuMemory.FrameRecordHooks.GpuWrite?.Invoke(address, size, (SharpEmu.HLE.GpuMemory.OverlapWrite)origin);
+
         BeginMutation();
         var recorded = false;
         try
@@ -1001,6 +1003,7 @@ internal sealed class MetalGpuWriteRanges
     /// </summary>
     public void NoteUnbounded(ulong serial, long regionVersion = 0)
     {
+        SharpEmu.HLE.GpuMemory.FrameRecordHooks.GpuWrite?.Invoke(0, 0, SharpEmu.HLE.GpuMemory.OverlapWrite.Unbounded);
         if (SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.Enabled)
         {
             SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.NoteGpuWrite(0, 0, SharpEmu.HLE.GpuMemory.OverlapWrite.Unbounded);
