@@ -78,7 +78,7 @@ internal static unsafe class MemoryBenches
 
         // MetalRenderHost reader layers over the real PVM.
         var device = MetalNative.MTLCreateSystemDefaultDevice();
-        var queue = MetalNative.Send(device, MetalNative.Selector("newCommandQueue"));
+        var queue = MetalQueue.Create(device);
         var relay = new MetalGpuWorkerRelay(static () => { });
         var host = new MetalRenderHost(device, queue, pvm, pvm, gpuMemory.Pages, relay);
         relay.BindCurrentThread();
@@ -178,7 +178,9 @@ internal static unsafe class MemoryBenches
     {
         public bool HasFlipSlot() => true;
 
-        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr)
+        public bool HasFlipSlot(int reserved) => true;
+
+        public void PublishGuestFrame(nint texture, uint width, uint height, ulong requestId, ulong serial, bool isHdr, nint generated = 0)
         {
         }
     }

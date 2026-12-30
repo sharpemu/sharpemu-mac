@@ -59,10 +59,11 @@ public sealed class ExtractedPackageContractTests
     public void SharedAssemblyFriendsAreLimitedToExistingCoreAndTests(string project)
     {
         // Libs also befriends upstream's GNM mode and the Vulkan backend, which reach
-        // into its GPU internals since the upstream merge.
+        // into its GPU internals since the upstream merge. PerfAudit, the offline
+        // benchmark, times its folder listing, which is no public API.
         string[] allowed = project.Contains("HLE", StringComparison.Ordinal)
             ? ["SharpEmu.Core", "SharpEmu.Libs.Tests"]
-            : ["SharpEmu.Core", "SharpEmu.Libs.Tests", "SharpEmu.GnmMode", "SharpEmu.Gpu.Vulkan"];
+            : ["SharpEmu.Core", "SharpEmu.Libs.Tests", "SharpEmu.GnmMode", "SharpEmu.Gpu.Vulkan", "SharpEmu.Tools.PerfAudit"];
         foreach (var friend in XDocument.Load(RepoPath(project)).Descendants("InternalsVisibleTo"))
             Assert.Contains(friend.Attribute("Include")!.Value, allowed);
 

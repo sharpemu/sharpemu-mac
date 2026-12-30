@@ -238,6 +238,10 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
     // Reads through a view that covers the whole range without any lock; false otherwise.
     public bool TryReadSingleView(ulong address, Span<byte> data) => _views.TryReadSingleView(address, data);
 
+    // Compares through such a view, in place; false (nothing compared) otherwise.
+    public bool TryCompareSingleView(ulong address, ReadOnlySpan<byte> expected, out bool equal) =>
+        _views.TryCompareSingleView(address, expected, out equal);
+
     public void RequireOrdinaryWriteWaitOutsideGates()
     {
         if (Monitor.IsEntered(_mappingLock) || Monitor.IsEntered(_disposeGate))

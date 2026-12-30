@@ -29,6 +29,13 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
     private static readonly System.Reflection.FieldInfo Versions = typeof(SharpEmu.Gpu.Metal.V2.MetalRenderHost)
         .GetField("_deviceAddressTableVersions", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 
+    private static readonly System.Reflection.FieldInfo FlatTable = typeof(SharpEmu.Gpu.Metal.V2.MetalRenderHost)
+        .GetField("_flatAddressTable", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    // The shaders and the host read SHARPEMU_MSL_FLAT_ADDRESSES once a process: with it (the default) the scenes below are
+    // about the flat table, which takes the place of the fine index, and with 0 about the latter.
+    private static bool Flat => SharpEmu.Gpu.Metal.V2.MetalFlatAddressTable.Enabled;
+
     // SHARPEMU_METAL_V2_DA_FINE_INDEX off, on and verify: a table every submission copies, and one that is kept, which the
     // first dispatch reads in the buffer it was recorded with while the second reads the new version.
     [Theory]
@@ -87,8 +94,10 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
 
             Assert.Equal(1, host.EncodedAfterCommit);
             Assert.NotEqual(0UL, given);
-            var versions = (SharpEmu.Gpu.Metal.V2.MetalDeviceAddressTableVersions)Versions.GetValue(host)!;
-            Assert.True(versions.LastUsed(given) > preparedIn, $"held until {versions.LastUsed(given)}, prepared in {preparedIn} and read in a later one");
+            var lastUsed = Flat
+                ? ((SharpEmu.Gpu.Metal.V2.MetalFlatAddressTable)FlatTable.GetValue(host)!).LastUsed(given)
+                : ((SharpEmu.Gpu.Metal.V2.MetalDeviceAddressTableVersions)Versions.GetValue(host)!).LastUsed(given);
+            Assert.True(lastUsed > preparedIn, $"held until {lastUsed}, prepared in {preparedIn} and read in a later one");
             Assert.Equal(Enumerable.Range(0, (int)Threads).Select(i => (uint)i + 5 + 1000), rig.Read<uint>(returned, (int)Threads));
             Assert.Empty(rig.Fatals);
         }
@@ -123,7 +132,7 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
                 writes = now;
             }
 
-            Assert.True(writes > 0);
+            Assert.Equal(Flat, writes == 0);
             Assert.Empty(rig.Fatals);
         }
         finally
@@ -199,7 +208,14 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
         // alone cannot show a stale table; a mapping outside every entry would read zero through it.)
         Assert.Equal(openAtSecond, tableAtSecond);
         Assert.Equal(SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current!.SpanVersion, (long)TableSpanVersion.GetValue(host)!);
-        if (fineIndex != 0)
+        if (Flat)
+        {
+            // The first dispatch's table stays as it was, and the second reads another.
+            var flat = (SharpEmu.Gpu.Metal.V2.MetalFlatAddressTable)FlatTable.GetValue(host)!;
+            Assert.InRange(flat.VersionCount, 2, 4);
+            Assert.Null(Versions.GetValue(host));
+        }
+        else if (fineIndex != 0)
         {
             // With verify each table is kept at once, the second in a buffer of its own; else the new one is copied first.
             Assert.InRange(((SharpEmu.Gpu.Metal.V2.MetalDeviceAddressTableVersions)Versions.GetValue(host)!).BufferCount, fineIndex == 2 ? 2 : 0, 4);

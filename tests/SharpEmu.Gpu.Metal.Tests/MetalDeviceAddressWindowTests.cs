@@ -41,8 +41,8 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
 
     private static readonly bool[] Mapped = [true, true, true, true, true, true, true, true, false, false];
 
-    private static string KernelSource() =>
-        "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude() + """
+    private static string KernelSource(bool flat) =>
+        "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude(flat) + """
 
         kernel void probe(device const Gen5AddressRange* ranges [[buffer(0)]],
                           constant uint& range_count [[buffer(1)]],
@@ -59,18 +59,20 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
     private static uint Pattern(ulong address) => (uint)((address - GuestBase) * 2654435761UL) ^ 0x5A5A0000u;
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void ATableOverManyWindowsResolvesEveryMappedAddress(bool movedEdge, bool fineIndex)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    public void ATableOverManyWindowsResolvesEveryMappedAddress(bool movedEdge, bool fineIndex, bool flat)
     {
         if (!RequireDevice())
         {
             return;
         }
 
-        using var fixture = new Fixture(movedEdge: movedEdge);
+        using var fixture = new Fixture(movedEdge: movedEdge, flat: flat);
         var table = fixture.Table;
         // A range across the edge at granule 1 moves it to 0x108000, which cuts granule 1's
         // run in two windows.
@@ -128,8 +130,10 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
     // 2 and 3. The probe names every window, so the shader reads the guest bytes there and
     // reports both granules, which the host adds to the reach set and the title's
     // profile: the next table flags nothing and the next run reports no miss.
-    [Fact]
-    public void AMissInAnUnnamedGranuleNamesItFromTheNextSubmission()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AMissInAnUnnamedGranuleNamesItFromTheNextSubmission(bool flat)
     {
         if (!RequireDevice())
         {
@@ -141,7 +145,7 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         {
             var profile = MetalDeviceAddressReachProfile.Open(directory, Granule);
             Assert.NotNull(profile);
-            using var fixture = new Fixture(profile);
+            using var fixture = new Fixture(profile, flat: flat);
             fixture.Reach.Reached.Add(0);
             fixture.Reach.Reached.Add(1);
             var named = new MetalWindowSet();
@@ -465,8 +469,10 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         private readonly MetalGuestWindowGranuleTests.Backing _backing = new();
         private readonly MetalTransferHarness _harness;
         private readonly nint _pipeline;
+        private readonly MetalFlatAddressTable? _flat;
+        private ulong _serial;
 
-        public Fixture(MetalDeviceAddressReachProfile? profile = null, bool movedEdge = false)
+        public Fixture(MetalDeviceAddressReachProfile? profile = null, bool movedEdge = false, bool flat = false)
         {
             for (var address = GuestBase; address < GuestBase + MetalGuestWindowGranuleTests.BackingSize; address += 4)
             {
@@ -493,7 +499,8 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
                 }
             }, (int)Gen5MslTranslator.MaxAddressRangeCount);
             Reach = new MetalDeviceAddressReach(Memory, profile);
-            _pipeline = MetalGuestWindowResidencyTests.ComputePipeline(KernelSource(), "probe");
+            _pipeline = MetalGuestWindowResidencyTests.ComputePipeline(KernelSource(flat), "probe");
+            _flat = flat ? new MetalFlatAddressTable(Memory, Reach.FlatFeedback) : null;
         }
 
         public MetalGuestMemory Memory { get; }
@@ -524,7 +531,17 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
             var encoder = _harness.CommandBuffer.ComputeEncoder();
             encoder.SetComputePipelineState(_pipeline);
             var setBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-            encoder.SetBuffer(MetalStage.Compute, tableBuffer, 0, 0);
+            if (_flat is { } flat)
+            {
+                _serial++;
+                flat.Take(Table, namedWindows, _serial, _serial - 1);
+                encoder.SetBuffer(MetalStage.Compute, flat.Buffer, (nuint)flat.Offset, 0);
+            }
+            else
+            {
+                encoder.SetBuffer(MetalStage.Compute, tableBuffer, 0, 0);
+            }
+
             encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 1);
             encoder.SetBuffer(MetalStage.Compute, Reach.Buffer, 0, 2);
             encoder.SetBuffer(MetalStage.Compute, addresses, 0, 3);
@@ -555,6 +572,7 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         {
             MetalNative.SendVoid(_pipeline, MetalNative.Selector("release"));
             _harness.Dispose();
+            _flat?.Dispose();
             Memory.Dispose();
             _backing.Dispose();
         }

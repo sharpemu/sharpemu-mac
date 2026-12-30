@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using SharpEmu.Core.Loader;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.DsTrace;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.GuestMemory;
@@ -2827,6 +2828,16 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     {
         equal = false;
         virtualAddress = GuestAddressWindow.ToGuest(virtualAddress);
+        // Backed memory inside one view is compared in place without the gate, as TryRead reads it. Every draw compares its
+        // shaders' code here: through the gate that was a cleared 4 KiB buffer and a copy of the code for each program.
+        if (!expected.IsEmpty && _backedSpace is { } backed && !_disposed &&
+            LiveSwitches.CompareInPlace.Value != 0 &&
+            backed.TryCompareSingleView(virtualAddress, expected, out equal))
+        {
+            return true;
+        }
+
+        equal = false;
         _gate.EnterReadLock();
         try
         {

@@ -1258,7 +1258,7 @@ internal sealed partial class MetalRenderHost
             NativeOcclusionAttach(descriptor);
             OcclusionAuditAttach(descriptor);
             _renderEncoder = RetainEncoder(
-                (classicPass ? new MetalCommandBuffer(commandBuffer.ClassicHandle) : commandBuffer).RenderEncoder(descriptor, times));
+                classicPass ? commandBuffer.ClassicRenderEncoder(descriptor) : commandBuffer.RenderEncoder(descriptor, times));
             MetalMemoryTelemetry.RenderEncoders.Add();
             if (EncoderStatusEnabled)
             {
@@ -1598,6 +1598,7 @@ internal sealed partial class MetalRenderHost
             : entry.State;
         if (_boundComputePipeline != state)
         {
+            encoder.NameProgram(entry.VertexHash);
             encoder.SetComputePipelineState(state);
             _boundComputePipeline = state;
             SignpostPipeline(encoder, entry);
@@ -1727,6 +1728,7 @@ internal sealed partial class MetalRenderHost
         var renderState = GraphicsStateOf(entry);
         if (entryChanged)
         {
+            _renderEncoder.NameProgram(entry.VertexHash);
             _renderEncoder.SetRenderPipelineState(renderState);
             _boundRenderState = renderState;
             SignpostPipeline(_renderEncoder, entry);

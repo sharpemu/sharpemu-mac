@@ -15,9 +15,13 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// it and stays a wave. Programs that do need another lane may still keep the fragment's own bit in their masks
 /// (Gen5MslCodegenOptions.PixelLaneBits); they are drawn against the ballots in the same way.
 /// </summary>
-public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
+public sealed partial class MslPixelSingleLaneTests(ITestOutputHelper output)
 {
     private const uint Size = 32;
+
+    // The proof before it followed parked scalars, let unread values be and balloted numbers (MslPixelSingleLaneTests.Spills.cs).
+    private static readonly Gen5MslCodegenOptions PlainProof =
+        new() { PixelLaneSpills = false, PixelUnreadMasks = false, PixelMaskNumbers = false };
 
     private static readonly Gen5MslCodegenOptions Ballots = new() { SinglePixelLanes = false, PixelLaneBits = false };
 
@@ -348,7 +352,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     public void AProgramThatNeedsItsWaveKeepsIt(string name)
     {
         var (words, reason) = Refused[name];
-        var shader = Compile(words, new Gen5MslCodegenOptions { PixelLaneBits = false });
+        var shader = Compile(words, PlainProof with { PixelLaneBits = false });
         Assert.False(shader.RunsSingleLanes, shader.Source);
         Assert.Contains(reason, shader.WaveLanesReason, StringComparison.Ordinal);
         Assert.Equal(Compile(words, Ballots).Source, shader.Source);
@@ -362,7 +366,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         Assert.False(shader.RunsSingleLanes);
         Assert.True(shader.MasksHoldLaneBits, shader.WaveLanesReason);
         Assert.Contains("[[thread_index_in_simdgroup]]", shader.Source, StringComparison.Ordinal);
-        Assert.DoesNotMatch(@"s\[\d+\] = sharpemu_ballot\(", shader.Source);
+        Assert.DoesNotMatch(@"\bs\[?\d+\]? = sharpemu_ballot\((?!\(s\[?\d+\]? & 1u\))", shader.Source);
         Assert.False(Compile(LaneBits[name], new Gen5MslCodegenOptions { PixelLaneBits = false }).MasksHoldLaneBits);
     }
 
@@ -370,7 +374,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     [MemberData(nameof(BallotPrograms))]
     public void AMaskReadAsANumberStaysABallot(string name)
     {
-        var shader = Compile(Refused[name].Words);
+        var shader = Compile(Refused[name].Words, PlainProof);
         Assert.False(shader.MasksHoldLaneBits, shader.Source);
         Assert.Equal(Compile(Refused[name].Words, Ballots).Source, shader.Source);
     }
@@ -444,7 +448,8 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     [Fact]
     public void LaneBitsAndBallotsDrawTheSamePicture() => DrawBothForms(LaneBits, static shader => shader.MasksHoldLaneBits);
 
-    private void DrawBothForms(Dictionary<string, uint[]> programs, Func<Gen5MslShader, bool> isOtherForm)
+    private void DrawBothForms(Dictionary<string, uint[]> programs, Func<Gen5MslShader, bool> isOtherForm,
+        Gen5MslCodegenOptions? reference = null, Gen5MslCodegenOptions? options = null, bool isRandom = false)
     {
         if (!MetalNative.IsAvailable)
         {
@@ -461,16 +466,16 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         var failures = new List<string>();
         foreach (var (name, words) in programs)
         {
-            var shader = Compile(words);
+            var shader = Compile(words, options);
             Assert.True(isOtherForm(shader), name);
             var single = Draw(shader, triangles, texture, sampler);
-            var wave = Draw(Compile(words, Ballots), triangles, texture, sampler);
+            var wave = Draw(Compile(words, reference ?? Ballots), triangles, texture, sampler);
             var drawn = Enumerable.Range(0, (int)(Size * Size)).Count(pixel => wave.Texels.AsSpan(pixel * 16, 16).ContainsAnyExcept((byte)0));
             var written = MemoryMarshal.Cast<byte, uint>(wave.Buffer).ToArray().Count(static word => word != 0xCDCDCDCDu);
             output.WriteLine($"{name}: {drawn} pixels drawn, {written} dwords written");
             // A picture with nothing in it would match whatever the program did.
-            Assert.InRange(drawn, 50, (int)(Size * Size) - 50);
-            Assert.True(written > 20 || !(words.AsSpan().IndexOf(Store) >= 0 || words.AsSpan().IndexOf(AtomicAdd) >= 0), name);
+            Assert.InRange(drawn, isRandom ? 0 : 50, (int)(Size * Size) - 50);
+            Assert.True(isRandom || written > 20 || !(words.AsSpan().IndexOf(Store) >= 0 || words.AsSpan().IndexOf(AtomicAdd) >= 0), name);
             if (!single.Texels.AsSpan().SequenceEqual(wave.Texels))
             {
                 failures.Add($"{name}: the pictures differ");
@@ -483,6 +488,59 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         }
 
         Assert.Empty(failures);
+    }
+
+    // quad_perm of v8 over EXEC = the checkerboard's odd pixels in a column pattern, whole quads and helpers included:
+    // broadcasts, mirrors, a control no mask and flip describe, and each of plain, BOUND_CTRL and FI.
+    private static Dictionary<string, uint[]> QuadReads()
+    {
+        var programs = new Dictionary<string, uint[]>(StringComparer.Ordinal);
+        foreach (var control in new uint[] { 0x00, 0x55, 0xFF, 0xB1, 0x4E, 0x1B, 0xF5, 0xA0, 0x39 })
+        {
+            foreach (var (mode, flags) in new[] { ("plain", 0u), ("bound", 0x80000u), ("fi", 0x40000u) })
+            {
+                programs[$"quad-{control:X2}-{mode}"] =
+                [
+                    MovB64(Live, Exec), WqmB64(Exec, Exec), Vop2(0x1B, 12, Zero + 3, 2), Vopc(CmpLtU32, V(6), 12), AndB64(Exec, Exec, Vcc),
+                    0x7E1202FA, 0xFF000000 | flags | (control << 8) | 8, .. Store, MovB64(Exec, Live), .. ExportAndEnd,
+                ];
+            }
+        }
+
+        return programs;
+    }
+
+    [Fact]
+    public void QuadReadsWithOneShuffleDrawTheSamePicture()
+    {
+        var asked = new Gen5MslCodegenOptions { RunningLaneSwizzles = false };
+        foreach (var (name, words) in QuadReads())
+        {
+            Assert.Contains("quad_", Compile(words).Source.Split("fragment ")[^1], StringComparison.Ordinal);
+            Assert.DoesNotContain("quad_shuffle(", Compile(words, asked).Source, StringComparison.Ordinal);
+            Assert.DoesNotContain("quad_broadcast(", Compile(words, asked).Source, StringComparison.Ordinal);
+            Assert.NotNull(name);
+        }
+
+        DrawBothForms(QuadReads(), static _ => true, asked);
+        DrawBothForms(QuadReads(), static _ => true, Ballots with { RunningLaneSwizzles = false }, Ballots);
+    }
+
+    // The position is the fragment's until something writes the register or a branch joins.
+    [Fact]
+    public void AConversionOfThePositionIsACast()
+    {
+        const string cast = "= (uint)as_type<float>(";
+        Assert.Equal(2, Compile(ExportAndEnd).Source.Split(cast).Length - 1);
+        Assert.DoesNotContain(cast, Compile(ExportAndEnd, new Gen5MslCodegenOptions { NativeFloatEdges = false }).Source, StringComparison.Ordinal);
+        // v_mul_f32 v0, 0.11, v0; v_cvt_u32_f32 v9, v0; v_cvt_u32_f32 v10, v1
+        Assert.Equal(3, Compile([Vop2(0x08, 0, Literal, 0), F(0.11f), Vop1(0x07, 9, V(0)), Vop1(0x07, 10, V(1)), .. ExportAndEnd])
+            .Source.Split(cast).Length - 1);
+        // Behind a join nothing is known.
+        Assert.Equal(2, Compile([Vopc(CmpEqU32, Zero, 6), .. If(Mov(9, 242)), Vop1(0x07, 10, V(1)), .. ExportAndEnd])
+            .Source.Split(cast).Length - 1);
+        DrawBothForms(new(StringComparer.Ordinal) { ["position"] = [Vop1(6, 8, V(2)), Vop1(6, 9, V(3)), .. ExportAndEnd] },
+            static _ => true, new Gen5MslCodegenOptions { NativeFloatEdges = false });
     }
 
     // A level's texels differ from every other level's, so that a level picked wrongly shows.

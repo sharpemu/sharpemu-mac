@@ -675,9 +675,9 @@ template <int N>
 static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
 {
     uint4 result = uint4(0u);
-    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)
+    uint index = rotate(addr, 30u);
+    if (index < (bytes >= (uint)(4 * N) ? ((bytes - (uint)(4 * N)) >> 2) + 1u : 0u))
     {
-        uint index = addr >> 2;
         result.x = b[index];
         if (N > 1) result.y = b[index + 1u];
         if (N > 2) result.z = b[index + 2u];
@@ -1031,9 +1031,6 @@ static inline bool sharpemu_step_capped(device atomic_uint* report)
     v0 = sharpemu_local_id.x;
     v1 = sharpemu_local_id.y;
     v2 = sharpemu_local_id.z;
-    active = (sharpemu_group_id.x * 32u + sharpemu_local_id.x) < 0xFFFFFFFFu
-        && (sharpemu_group_id.y * 1u + sharpemu_local_id.y) < 0xFFFFFFFFu
-        && (sharpemu_group_id.z * 1u + sharpemu_local_id.z) < 0xFFFFFFFFu;
     s106 = 0u;
     s107 = 0u;
     s126 = (active) ? 1u : 0u;

@@ -32,10 +32,10 @@ public static partial class Gen5MslTranslator
     public const uint MaxAddressRangeCount = 65536;
 
     /// <summary>The device-address helpers every program with a page table carries, for device tests.</summary>
-    internal static string DeviceAddressPrelude()
+    internal static string DeviceAddressPrelude(bool flat = false)
     {
         var source = new StringBuilder();
-        CompilationContext.EmitResourcePreludeForTests(source);
+        CompilationContext.EmitResourcePreludeForTests(source, flat);
         return source.ToString();
     }
 
@@ -203,6 +203,11 @@ public static partial class Gen5MslTranslator
         else if (shader.MasksHoldLaneBits)
         {
             Interlocked.Increment(ref _laneBitPrograms);
+        }
+        else if (shader.WaveLanesReason is { } reason)
+        {
+            Interlocked.Increment(ref _ballotPrograms);
+            Console.Error.WriteLine($"[MSL][BALLOTS] 0x{request.Hash:X16} keeps its ballots: {reason}");
         }
 
         NoteStandInClock(request);
@@ -564,7 +569,8 @@ public static partial class Gen5MslTranslator
             return imageClass.Resources.Any(resource => resource < _ownPixelImages.Length && _ownPixelImages[resource]);
         }
 
-        internal static void EmitResourcePreludeForTests(StringBuilder source) => EmitResourcePrelude(source);
+        internal static void EmitResourcePreludeForTests(StringBuilder source, bool flat) =>
+            EmitResourcePrelude(source, flatDeviceAddresses: flat);
 
         // The Metal form of #1138's compact device-address lowering. A single-dword device-address
         // access calls sharpemu_load_device_dword / sharpemu_store_device_dword: one call in the MSL,
@@ -576,9 +582,10 @@ public static partial class Gen5MslTranslator
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
         private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false,
-            bool deviceFallbackCalls = false) =>
+            bool deviceFallbackCalls = false, bool flatDeviceAddresses = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
+                ("resolve_device_address", ResolveDeviceAddress(flatDeviceAddresses)),
                 ("device_address_linkage", DeviceAddressLinkage(outOfLineDeviceAddresses)),
                 ("device_fallbacks", deviceFallbackCalls ? DeviceFallbackHelpers : string.Empty),
                 ("missing_device_word", MissingDeviceWord(walksBvh)),

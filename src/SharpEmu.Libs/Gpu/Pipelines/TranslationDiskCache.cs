@@ -19,6 +19,12 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 public static class TranslationCache
 {
     public static void UseGameFolder(string? folder, string? backend) => TranslationDiskCache.UseGameFolder(folder, backend);
+
+    // What every key of the running game starts with (TranslationDiskCache.KeyPrefix); null while no game named its folder.
+    public static string? KeyPrefix => TranslationDiskCache.Prefix;
+
+    // Whether the folder has an entry of this key. The entry is not read: a damaged one is found, and made again, by its taker.
+    public static bool Holds(string key) => TranslationDiskCache.Holds(key);
 }
 
 // SHARPEMU_TRANSLATION_CACHE=0 turns it off. Each game keeps the programs it translated on disk, so a later session
@@ -58,13 +64,12 @@ internal static class TranslationDiskCache
             property.Name != nameof(ShaderCompileRequest.Program))
         .OrderBy(static property => property.Name, StringComparer.Ordinal)
         .ToArray();
-    // The code that decides an entry: the module version id the compiler derives from the content of the assembly that
-    // plans (SharpEmu.ShaderCompiler builds without a commit or CI stamp, so an unchanged translator keeps it in every
-    // build), and the runtime it runs on. SharpEmu.Libs references no backend emitter, so the backend's own translator
+    // The code that decides an entry: the assembly that plans, by its code (AssemblyCodeIdentity: a module version id also
+    // follows comments, paths and build attributes), and the runtime it runs on. SharpEmu.Libs references no backend emitter, so the backend's own translator
     // (Gen5MslTranslator, Gen5SpirvTranslator) is named by the backend string each host passes to UseGameFolder.
     internal static readonly string[] Translator =
     [
-        typeof(ShaderCompileRequest).Module.ModuleVersionId.ToString("N"),
+        AssemblyCodeIdentity.Of(typeof(ShaderCompileRequest).Assembly),
         Environment.Version.ToString(),
     ];
     // Translator variables that affect cached output. Other runtime variables can affect a translation through its request.
@@ -172,6 +177,10 @@ internal static class TranslationDiskCache
     }
 
     internal static string? Folder => _folder;
+
+    internal static string? Prefix => _prefix;
+
+    internal static bool Holds(string key) => _folder is { } folder && File.Exists(Path.Combine(folder, key + Extension));
 
     // Entries that were on disk under their key and were not taken (damaged, another format, or refused by the backend);
     // each is translated again and its entry replaced.

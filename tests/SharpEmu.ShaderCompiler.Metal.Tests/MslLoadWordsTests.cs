@@ -61,6 +61,54 @@ kernel void load_words_test(device uint* b [[buffer(0)]], uint t [[thread_positi
     [MemberData(nameof(Cases))]
     public void TheRunMatchesPerDwordLoads(uint address, uint bytes) => CheckRun(address, bytes, raw: false);
 
+    // The one comparison of the rotated address (Gen5MslCodegenOptions.RotatedRunTests) takes the same runs as the three
+    // tests, also for the largest addresses and bindings.
+    [Theory]
+    [MemberData(nameof(Cases))]
+    [InlineData(0xFFFF_FFFCu, 64u)]
+    [InlineData(0xFFFF_FFFFu, 64u)]
+    [InlineData(1u, 3u)]
+    [InlineData(4u, 23u)]
+    [InlineData(8u, 23u)]
+    [InlineData(8u, 0xFFFF_FFFFu)]
+    [InlineData(9u, 0xFFFF_FFFFu)]
+    public void BothRunTestsReadTheSame(uint address, uint bytes)
+    {
+        CheckRun(address, bytes, raw: false, new Gen5MslCodegenOptions());
+        CheckRun(address, bytes, raw: false, new Gen5MslCodegenOptions { RotatedRunTests = false });
+    }
+
+    [Fact]
+    public void TheSwitchChoosesTheRunTest()
+    {
+        var on = Gen5MslTranslator.RenderModulePreludes(Gen5MslPreludes.None, new Gen5MslCodegenOptions());
+        var off = Gen5MslTranslator.RenderModulePreludes(Gen5MslPreludes.None, new Gen5MslCodegenOptions { RotatedRunTests = false });
+        Assert.Contains("uint index = rotate(addr, 30u);", on, StringComparison.Ordinal);
+        Assert.DoesNotContain("rotate(addr, 30u)", off, StringComparison.Ordinal);
+        Assert.Contains("if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)", off, StringComparison.Ordinal);
+    }
+
+    // Every address and size of a small space, against the three tests: the arithmetic of the proof.
+    [Fact]
+    public void ARotatedAddressIsBelowThePlacesExactlyWhereTheRunFits()
+    {
+        uint[] tops = [0u, 0x3FFF_FFF0u, 0x7FFF_FFF0u, 0xBFFF_FFF0u, 0xFFFF_FFE0u];
+        foreach (var size in from top in tops from low in Enumerable.Range(0, 32) select top + (uint)low)
+        {
+            foreach (var address in from top in tops from low in Enumerable.Range(0, 32) select top + (uint)low)
+            {
+                for (var n = 1u; n <= 4u; n++)
+                {
+                    var index = System.Numerics.BitOperations.RotateRight(address, 2);
+                    var places = size >= 4 * n ? ((size - (4 * n)) >> 2) + 1u : 0u;
+                    var fits = (address & 3) == 0 && address <= size && 4 * n <= size - address;
+                    Assert.Equal(fits, index < places);
+                    Assert.True(!fits || index == address >> 2);
+                }
+            }
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Cases))]
     [InlineData(0xFFFF_FFFCu, 64u)]
@@ -70,7 +118,7 @@ kernel void load_words_test(device uint* b [[buffer(0)]], uint t [[thread_positi
     public void RawDwordRunMatchesScalarLoadsIncludingAddressWrap(uint address, uint bytes) =>
         CheckRun(address, bytes, raw: true);
 
-    private static void CheckRun(uint address, uint bytes, bool raw)
+    private static void CheckRun(uint address, uint bytes, bool raw, Gen5MslCodegenOptions? options = null)
     {
         if (!MetalNative.IsAvailable)
         {
@@ -80,7 +128,8 @@ kernel void load_words_test(device uint* b [[buffer(0)]], uint t [[thread_positi
             return;
         }
 
-        var prelude = Gen5NggFixtures.CompileOrThrow(Gen5NggFixtures.CullingTriangle()).Source;
+        var prelude = options is null ? Gen5NggFixtures.CompileOrThrow(Gen5NggFixtures.CullingTriangle()).Source
+            : Gen5MslTranslator.RenderModulePreludes(Gen5MslPreludes.None, options);
         var kernel = raw
             ? Kernel.Replace("sharpemu_load_words", "sharpemu_load_dwords", StringComparison.Ordinal)
                 .Replace("sharpemu_load_word(", "sharpemu_load_dword(", StringComparison.Ordinal)
@@ -111,6 +160,13 @@ kernel void load_words_test(device uint* b [[buffer(0)]], uint t [[thread_positi
         Assert.Equal(output[10], output[8]);
         Assert.Equal(output[11], output[9]);
         Assert.Equal(output[13], output[12]);
+
+        // The cases both run tests share include dwords that are half inside and addresses that wrap: the reads above say
+        // what those give.
+        if (options is not null)
+        {
+            return;
+        }
 
         // A dword wholly inside both the binding and the data reads as the bytes that sit there.
         for (var i = 0; i < 4; i++)

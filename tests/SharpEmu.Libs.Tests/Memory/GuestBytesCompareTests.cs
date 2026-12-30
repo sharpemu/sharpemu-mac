@@ -4,7 +4,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
-using SharpEmu.Core.Memory;
+using SharpEmu.HLE.GuestMemory;
 using Xunit;
 using Xunit.Abstractions;
 

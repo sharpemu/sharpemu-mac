@@ -333,9 +333,9 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
     [Fact]
     public void TheTranslatedVertexProgramIsByteIdenticalForNonPointPipelines()
     {
-        // The prelude with the guest's float rules (NativeFloatEdges off) is the one the digest is of.
+        // The prelude with the guest's float rules (NativeFloatEdges off) and three run tests is the one the digest is of.
         var shader = CompileVertex(ClipDistance0, (Pos1, 0x1, [Vector(30), Vector(30), Vector(30), Vector(30)]),
-            options: new Gen5MslCodegenOptions { NativeFloatEdges = false });
+            options: new Gen5MslCodegenOptions { NativeFloatEdges = false, RotatedRunTests = false });
         var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(shader.Source)));
         output.WriteLine(digest);
         Assert.Equal(PinnedVertexDigest, digest);

@@ -34,7 +34,9 @@ internal enum Gen5MslPreludes
     DeviceFormatFetch = 1 << 14,
     // The report of a wait of the translation's own that gave up (wait_cap_prelude.msl); PairLocks always carries it.
     WaitCaps = 1 << 15,
-    All = (1 << 16) - 1,
+    // The test of a four-child BVH's node without calls and arrays (bvh_node_prelude.msl); always carries Bvh.
+    BvhNode = 1 << 16,
+    All = (1 << 17) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -58,9 +60,10 @@ public static partial class Gen5MslTranslator
         source.AppendLine();
         source.AppendLine("using namespace metal;");
         source.AppendLine();
-        CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls);
+        CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls,
+            flatDeviceAddresses: options.FlatDeviceAddresses);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
-            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses, options.NativeFloatEdges);
+            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses, options.NativeFloatEdges, options.RotatedRunTests);
         return source.ToString();
     }
 
@@ -1216,14 +1219,15 @@ public static partial class Gen5MslTranslator
             // no OpArrayLength equivalent, so buffer extents travel with the
             // dispatch instead of being queried in-shader.
             var preludes = ModulePreludes();
-            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls, UsesAddressRegions);
+            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls, UsesAddressRegions,
+                _options.FlatDeviceAddresses && _hasDeviceAddressTable);
 
             // A request binds one argument buffer per stage; its lengths replace the uniforms.
             EmitResourceStruct(source);
             EmitShaderCallPrelude(source);
 
             AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
-                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses, _options.NativeFloatEdges);
+                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses, _options.NativeFloatEdges, _options.RotatedRunTests);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1943,6 +1947,10 @@ public static partial class Gen5MslTranslator
             if (UsesBvhPrelude())
             {
                 preludes |= Gen5MslPreludes.Bvh;
+                if (UsesBvhNodeTest && _request.Program.Instructions.Any(static instruction => instruction.Control is Gen5RayIntersectControl { Bvh8: false }))
+                {
+                    preludes |= Gen5MslPreludes.BvhNode;
+                }
             }
 
             if (_request.Program.Instructions.Any(static instruction => instruction.Opcode == "DsBvhStackPush8Pop1RtnB32"))
@@ -1964,7 +1972,7 @@ public static partial class Gen5MslTranslator
         // The helpers ahead of the resource struct: the unified-format decoder and the
         // device-address page table.
         internal static void AppendLeadingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool outOfLineDeviceAddresses = false,
-            bool deviceFallbackCalls = false, bool addressRegions = false)
+            bool deviceFallbackCalls = false, bool addressRegions = false, bool flatDeviceAddresses = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
             if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch | Gen5MslPreludes.DeviceFormatFetch)) != 0)
@@ -1976,10 +1984,10 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0, deviceFallbackCalls);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0, deviceFallbackCalls, flatDeviceAddresses);
             if (addressRegions)
             {
-                source.Append(AddressRegionPrelude());
+                source.Append(AddressRegionPrelude(flatDeviceAddresses));
             }
         }
 
@@ -1990,7 +1998,7 @@ public static partial class Gen5MslTranslator
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
             bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false,
-            bool nativeFloatEdges = false)
+            bool nativeFloatEdges = false, bool rotatedRunTests = false)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -2009,6 +2017,11 @@ public static partial class Gen5MslTranslator
                     ? "    if (isnan(turns)) return turns;\n" +
                       "    return cosine ? fast::cos(turns * 6.2831853071795862f) : fast::sin(turns * 6.2831853071795862f);"
                     : "    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);"),
+                ("load_words_run", rotatedRunTests
+                    ? RotatedLoadWordsRun
+                    : "    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)\n" +
+                      "    {\n" +
+                      "        uint index = addr >> 2;"),
                 ("ballot_return", (preludes & Gen5MslPreludes.RealWaveLanes) != 0
                     ? "(uint)(uint64_t)simd_ballot(value)"
                     : "value ? 1u : 0u"),
@@ -2052,7 +2065,7 @@ public static partial class Gen5MslTranslator
             {
                 source.Append(MslTemplates.Render(
                     "coherent_load_prelude",
-                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0)),
+                    ("missing_device_word", MissingDeviceWord((preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0)),
                     ("device_fallbacks", deviceFallbackCalls ? CoherentDeviceFallbackHelpers : string.Empty)));
             }
 
@@ -2071,7 +2084,7 @@ public static partial class Gen5MslTranslator
                 source.Append(MslTemplates.Render("float64_prelude"));
             }
 
-            if ((preludes & Gen5MslPreludes.Bvh) != 0)
+            if ((preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0)
             {
                 if (!floatBvhBoxes)
                 {
@@ -2079,6 +2092,11 @@ public static partial class Gen5MslTranslator
                 }
 
                 source.Append(MslTemplates.Render("bvh_prelude"));
+            }
+
+            if ((preludes & Gen5MslPreludes.BvhNode) != 0)
+            {
+                source.Append(MslTemplates.Render("bvh_node_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.BvhStack) != 0)
@@ -2190,6 +2208,10 @@ public static partial class Gen5MslTranslator
                 {
                     EmitBridgedLaunchMask(source);
                 }
+                else if (EntryExecIsLaunchMask && _options.LeanComputeEntry)
+                {
+                    EmitLaunchBox(source);
+                }
                 else if (EntryExecIsLaunchMask)
                 {
                     // The launch EXEC of the one wave: the group's lanes inside the dispatch. Every thread works it
@@ -2223,6 +2245,12 @@ public static partial class Gen5MslTranslator
                     source.AppendLine(
                         "    exec = ((sharpemu_wave_lane < 32u ? (sharpemu_launch_lo >> sharpemu_wave_lane) : " +
                         "(sharpemu_launch_hi >> (sharpemu_wave_lane - 32u))) & 1u) != 0u;");
+                }
+                // Without the test all the work of a one-thread group is Metal's to do once for the dispatch, which takes a third
+                // longer than in the thread (measured on a kernel that writes the arguments of an indirect dispatch).
+                else if (_options.LeanComputeEntry && ComputeThreads > 1)
+                {
+                    EmitBoundedLaneTest(source);
                 }
                 else
                 {
@@ -2758,7 +2786,7 @@ public static partial class Gen5MslTranslator
                 }
 
                 var convertedFrom = _body.Length;
-                var converted = ConvertMasks(instruction);
+                var restores = ConvertMasks(instruction);
                 var emittedFrom = _body.Length;
                 if (IsWaveScanInstruction(instruction))
                 {
@@ -2787,7 +2815,11 @@ public static partial class Gen5MslTranslator
                 }
                 else
                 {
-                    RestoreConvertedMasks(converted);
+                    foreach (var restore in restores)
+                    {
+                        Line(restore);
+                    }
+
                     NoteLaneUse(blockIndex, instruction, convertedFrom);
                     NoteFirstLaneRead(blockIndex, instruction, convertedFrom);
                     EmitInterpolationRewrites(instruction.Pc);

@@ -9,14 +9,9 @@ public static partial class Gen5SingleLaneAnalysis
 {
     private sealed partial class Analysis
     {
-        private readonly Dictionary<uint, IReadOnlySet<int>> _maskNumbers = [];
-        private readonly Dictionary<uint, IReadOnlySet<int>> _numberMasks = [];
-        private readonly HashSet<uint> _sccNumbers = [];
+        private readonly Dictionary<uint, IReadOnlyList<Gen5MaskNumber>> _numberMasks = [];
         private readonly HashSet<uint> _copyOnlyWrites = [];
         private readonly HashSet<uint> _parkedMasks = [];
-
-        private static bool IsConverted(Dictionary<uint, IReadOnlySet<int>> conversions, Gen5ShaderInstruction instruction, int slot) =>
-            conversions.TryGetValue(instruction.Pc, out var slots) && slots.Contains(slot);
 
         /// <summary>What is known of a holding beside how it came about.</summary>
         private Holds Known(Holds holds) => !layout.AllLanesRun ? holds : holds switch
@@ -27,64 +22,11 @@ public static partial class Gen5SingleLaneAnalysis
             _ => holds,
         };
 
-        // Both forms of a register cannot stand in it for one instruction.
-        private void Convert(Dictionary<uint, IReadOnlySet<int>> conversions, Gen5ShaderInstruction instruction, int slot)
-        {
-            var other = ReferenceEquals(conversions, _maskNumbers) ? _numberMasks : _maskNumbers;
-            if (IsConverted(other, instruction, slot))
-            {
-                throw Refuse(instruction, "one register as a number and as a lane mask");
-            }
-
-            if (!conversions.TryGetValue(instruction.Pc, out var slots))
-            {
-                conversions[instruction.Pc] = slots = new HashSet<int>();
-            }
-
-            ((HashSet<int>)slots).Add(slot);
-        }
-
-        /// <summary>The masks among the registers an instruction reads as numbers: their ballot is the number the wave has,
-        /// unless one has a bit of a lane that does not run.</summary>
-        private void ReadNumbers(Gen5ShaderInstruction instruction, List<int> slots, Holds[] state, bool check)
-        {
-            foreach (var slot in slots)
-            {
-                if (!IsLaneMask(state[slot]) || !Shape.Of(state[slot]).IsClean)
-                {
-                    continue;
-                }
-
-                if (slot == Scc)
-                {
-                    // SCC is the number from here on.
-                    state[Scc] = Holds.Data;
-                    if (check)
-                    {
-                        _sccNumbers.Add(instruction.Pc);
-                    }
-                }
-                else if (check)
-                {
-                    Convert(_maskNumbers, instruction, slot);
-                }
-            }
-        }
-
         /// <summary>A mask operation with a number for one side, or that puts one into EXEC: a register gives the lane its bit
-        /// of the number, whatever the number is. With a constant the mask is read as a number instead.</summary>
+        /// of the number, whatever the number is. With a constant the mask is read as a number instead (MixesNumbers).</summary>
         private void Reconcile(
-            Gen5ShaderInstruction instruction, MaskOperation operation, ref Holds a, ref Holds b, Holds[] state, bool check)
+            Gen5ShaderInstruction instruction, MaskOperation operation, ref Holds a, ref Holds b, bool check)
         {
-            if (operation.Logic is Logic.Select or Logic.ConditionalMove && IsLaneMask(state[Scc]) && Shape.Of(state[Scc]).IsClean)
-            {
-                state[Scc] = Holds.Data;
-                if (check)
-                {
-                    _sccNumbers.Add(instruction.Pc);
-                }
-            }
-
             var single = operation.Logic is Logic.Move or Logic.Not or Logic.WholeQuad;
             var setsExec = operation.SavesExec || operation.WritesExecToo || instruction.Destinations[0].Value == ExecLo;
             if (operation.Logic is Logic.ConditionalMove or Logic.WholeQuad ||
@@ -103,16 +45,7 @@ public static partial class Gen5SingleLaneAnalysis
             {
                 ToMask(instruction, 0, aNeeds, ref a, check);
                 ToMask(instruction, 1, bNeeds, ref b, check);
-                return;
             }
-
-            if (setsExec || !bIsOperand)
-            {
-                return;
-            }
-
-            ToNumber(instruction, 0, ref a, check);
-            ToNumber(instruction, 1, ref b, check);
         }
 
         private void ToMask(Gen5ShaderInstruction instruction, int source, bool needed, ref Holds holds, bool check)
@@ -125,112 +58,48 @@ public static partial class Gen5SingleLaneAnalysis
             holds = Known(Holds.Mask);
             if (check)
             {
-                Convert(_numberMasks, instruction, (int)instruction.Sources[source].Value);
+                AddNumber(_numberMasks, instruction, (int)instruction.Sources[source].Value);
             }
         }
 
-        private void ToNumber(Gen5ShaderInstruction instruction, int source, ref Holds holds, bool check)
+        // SCC first, then the registers in order.
+        private Dictionary<uint, IReadOnlyList<Gen5MaskNumber>> OrderedMaskNumbers()
         {
-            if (!IsLaneMask(holds) || !Shape.Of(holds).IsClean)
+            if (layout.Compute)
             {
-                return;
+                foreach (var numbers in _maskNumbers.Values.Concat(_numberMasks.Values))
+                {
+                    ((List<Gen5MaskNumber>)numbers).Sort(static (left, right) =>
+                        (left.Register == Scc ? -1 : left.Register).CompareTo(right.Register == Scc ? -1 : right.Register));
+                }
             }
 
-            holds = Holds.Data;
-            if (check)
-            {
-                Convert(_maskNumbers, instruction, (int)instruction.Sources[source].Value);
-            }
+            return _maskNumbers;
         }
 
         // ---- scalars parked in VGPR lanes ----
 
-        private bool IsParked(Gen5ShaderInstruction instruction) =>
-            spills is not null && (spills.CopyReads.ContainsKey(instruction.Pc) || spills.CopyWrites.ContainsKey(instruction.Pc));
-
-        /// <summary>The slot of the copy a V_WRITELANE writes or a V_READLANE reads; -1 for a V_WRITELANE without one.</summary>
-        private int? ParkedCopy(Gen5ShaderInstruction instruction) =>
-            !layout.Compute ? null
-            : spills is not null && (spills.CopyReads.TryGetValue(instruction.Pc, out var copy) ||
-                spills.CopyWrites.TryGetValue(instruction.Pc, out copy)) ? FirstCopy + copy
-            : instruction.Opcode.StartsWith("VWritelane", StringComparison.Ordinal) ? -1
-            : null;
-
-        /// <summary>The slots such an instruction copies between, -1 for a constant or for a copy there is none of.</summary>
-        private (int From, int To) ParkedMove(Gen5ShaderInstruction instruction, int copy) =>
-            LaneRead(instruction) is { } read ? (copy, read)
-            : (instruction.Sources[0].Kind == Gen5OperandKind.ScalarRegister ? (int)instruction.Sources[0].Value : -1, copy);
-
-        private bool TransferParked(Gen5ShaderInstruction instruction, Holds[] state, bool check)
+        /// <summary>What a V_WRITELANE leaves in its VGPR is the wave's number, as any lane may read it: a parked mask takes its
+        /// ballot, unless only the copy is ever read.</summary>
+        private void CheckParkedNumber(Gen5ShaderInstruction instruction, Holds[] state)
         {
-            if (ParkedCopy(instruction) is not { } copy)
-            {
-                return false;
-            }
-
-            if (LaneRead(instruction) is { } read)
-            {
-                Write(instruction, read, state[copy], state, check);
-                return true;
-            }
-
             var parked = Operand(instruction.Sources[0], state).Low;
-            if (check)
+            if (instruction.Sources[1] is { Kind: Gen5OperandKind.ScalarRegister, Value: < Scc } lane && !IsData(state[lane.Value]))
             {
-                foreach (var slot in LaneSelect(instruction))
-                {
-                    if (!IsData(state[slot]))
-                    {
-                        throw Refuse(instruction, "a lane mask as a number");
-                    }
-                }
-
-                if (!_copyOnlyWrites.Contains(instruction.Pc) && !IsData(parked))
-                {
-                    if (!IsLaneMask(parked) || !Shape.Of(parked).IsClean)
-                    {
-                        throw Refuse(instruction, "a lane mask as a number");
-                    }
-
-                    _parkedMasks.Add(instruction.Pc);
-                }
+                throw Refuse(instruction, "a lane mask as a number");
             }
 
-            if (copy >= 0)
+            if (_copyOnlyWrites.Contains(instruction.Pc) || IsData(parked))
             {
-                state[copy] = parked;
+                return;
             }
 
-            return true;
-        }
-
-        private static List<int> LaneSelect(Gen5ShaderInstruction instruction)
-        {
-            var slots = new List<int>();
-            AddRange(slots, instruction.Sources[1], 1);
-            return slots;
-        }
-
-        private void AccessParked(Gen5ShaderInstruction instruction, int copy, ref SlotSet reads, ref SlotSet writes)
-        {
-            var (from, to) = ParkedMove(instruction, copy);
-            if (from >= 0)
+            if (!IsLaneMask(parked) || !Shape.Of(parked).IsClean)
             {
-                reads.Add(from);
+                throw Refuse(instruction, "a lane mask as a number");
             }
 
-            if (LaneRead(instruction) is null)
-            {
-                foreach (var slot in LaneSelect(instruction))
-                {
-                    reads.Add(slot);
-                }
-            }
-
-            if (to >= 0)
-            {
-                writes.Add(to);
-            }
+            _parkedMasks.Add(instruction.Pc);
         }
 
         // ---- uses of the other lanes behind a branch lanes take on their own ----
@@ -253,22 +122,19 @@ public static partial class Gen5SingleLaneAnalysis
             if (_maskNumbers.TryGetValue(instruction.Pc, out var masks))
             {
                 asks = true;
-                known &= masks.All(slot => bits[slot] == ClearBit);
-            }
-
-            if (_sccNumbers.Contains(instruction.Pc))
-            {
-                asks = true;
-                known &= bits[Scc] == ClearBit;
-                bits[Scc] = UnknownBit;
-                writes.Add(Scc);
+                known &= masks.All(mask => bits[mask.Register] == ClearBit);
+                if (masks.Any(static mask => mask.Register == Scc))
+                {
+                    bits[Scc] = UnknownBit;
+                    writes.Add(Scc);
+                }
             }
 
             // V_READFIRSTLANE needs EXEC clear here, as every vector instruction.
             var first = instruction.Opcode.StartsWith("VReadfirstlane", StringComparison.Ordinal);
             if (!known || (alone && (asks || first)) || (ReadsOtherLane(instruction) && !first) || _quadMasks.Contains(instruction.Pc) ||
                 instruction.Opcode == "SBarrier" ||
-                (instruction.Opcode.StartsWith("VWritelane", StringComparison.Ordinal) && !_copyOnlyWrites.Contains(instruction.Pc)))
+                (IsWritelane(instruction) && !_copyOnlyWrites.Contains(instruction.Pc)))
             {
                 throw Refuse(branch, $"a use of the other lanes behind a lane branch, {instruction.Opcode}");
             }
@@ -286,12 +152,7 @@ public static partial class Gen5SingleLaneAnalysis
             var every = new VectorRegisterSet(UInt128.MaxValue, UInt128.MaxValue);
             VectorRegisterSet Reads(Gen5ShaderInstruction instruction)
             {
-                if (ParkedCopy(instruction) is not null)
-                {
-                    return default;
-                }
-
-                if (IsScalar(instruction))
+                if (IsScalar(instruction) || IsWritelane(instruction) || SpillRead(instruction) is not null)
                 {
                     return default;
                 }
@@ -353,7 +214,7 @@ public static partial class Gen5SingleLaneAnalysis
                 for (var index = _blocks[number].End - 1; index >= _blocks[number].Start; index--)
                 {
                     var instruction = instructions[index];
-                    if (instruction.Opcode.StartsWith("VWritelane", StringComparison.Ordinal) &&
+                    if (IsWritelane(instruction) &&
                         instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } vector, ..] && !read.Contains(vector.Value))
                     {
                         _copyOnlyWrites.Add(instruction.Pc);

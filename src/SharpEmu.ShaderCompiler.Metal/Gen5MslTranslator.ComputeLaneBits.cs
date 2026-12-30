@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Globalization;
 using SharpEmu.ShaderCompiler.Ir;
 
 namespace SharpEmu.ShaderCompiler.Metal;
@@ -31,7 +30,8 @@ public static partial class Gen5MslTranslator
 
             var plan = Gen5SingleLaneAnalysis.Analyze(
                 _request.Program,
-                new Gen5SingleLaneAnalysis.MaskLayout(MaskIsOneRegister, VccIsLowHalfOnly, EntryExecIsFull: true, CrossLanes: true, Compute: true, AllLanesRun),
+                new Gen5SingleLaneAnalysis.MaskLayout(MaskIsOneRegister, VccIsLowHalfOnly, EntryExecIsFull: true, CrossLanes: true,
+                    BallotsNumbers: true, Compute: true, AllLanesRun: AllLanesRun),
                 out reason,
                 waveBranches,
                 LaneSpillPlan());
@@ -41,60 +41,6 @@ public static partial class Gen5MslTranslator
 
         // A host SIMD-group is full when the group is made of whole ones and the dispatch of whole groups.
         private bool AllLanesRun => ComputeThreads % 32 == 0 && !ComputeGroupCanBePartial;
-
-        /// <summary>Whether registers have to be converted around the instruction, which no EXEC run may hold.</summary>
-        private bool ConvertsMasks(Gen5ShaderInstruction instruction) =>
-            _laneBits is { } plan && (plan.MaskNumbers.ContainsKey(instruction.Pc) || plan.NumberMasks.ContainsKey(instruction.Pc) ||
-                plan.SccNumbers.Contains(instruction.Pc));
-
-        /// <summary>Puts the form the instruction reads into the registers it needs converted, and returns those to put back.</summary>
-        private List<(int Register, string Kept)>? ConvertMasks(Gen5ShaderInstruction instruction)
-        {
-            if (!ConvertsMasks(instruction))
-            {
-                return null;
-            }
-
-            var kept = new List<(int Register, string Kept)>();
-            if (_laneBits!.SccNumbers.Contains(instruction.Pc))
-            {
-                Line("scc = simd_any(scc);");
-            }
-
-            if (_laneBits.MaskNumbers.TryGetValue(instruction.Pc, out var masks))
-            {
-                foreach (var register in masks.Order())
-                {
-                    Keep(register);
-                    Line($"s[{register}] = sharpemu_ballot((s[{register}] & 1u) != 0u);");
-                }
-            }
-
-            if (_laneBits.NumberMasks.TryGetValue(instruction.Pc, out var numbers))
-            {
-                foreach (var register in numbers.Order())
-                {
-                    Keep(register);
-                    Line($"s[{register}] = (s[{register}] >> sharpemu_lane) & 1u;");
-                    if (register == VccLoRegister)
-                    {
-                        // Nothing reads the bool while VCC holds a number, so it stays.
-                        Line($"vcc = s[{register}] != 0u;");
-                    }
-                }
-            }
-
-            return kept;
-
-            void Keep(int register)
-            {
-                var value = Temp("uint", $"s[{register.ToString(CultureInfo.InvariantCulture)}]");
-                if (!Gen5SingleLaneAnalysis.WritesRegister(instruction, register, VccIsLowHalfOnly))
-                {
-                    kept.Add((register, value));
-                }
-            }
-        }
 
         // By block, its first PC and how often the text of its instructions that ask only the lanes that are on asks.
         private readonly Dictionary<int, (uint Pc, int Asks)> _laneUses = [];
@@ -171,14 +117,6 @@ public static partial class Gen5MslTranslator
             }
 
             return true;
-        }
-
-        private void RestoreConvertedMasks(List<(int Register, string Kept)>? converted)
-        {
-            foreach (var (register, value) in converted ?? [])
-            {
-                Line($"s[{register}] = {value};");
-            }
         }
     }
 }

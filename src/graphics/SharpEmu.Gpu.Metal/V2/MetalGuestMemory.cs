@@ -2244,7 +2244,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
     {
         if (_residencySet != 0 && allocation != 0)
         {
-            MetalNative.SendVoid(_residencySet, SelAddAllocation, allocation);
+            MetalResidencySets.Change(_residencySet, SelAddAllocation, allocation);
             return;
         }
 
@@ -2264,7 +2264,7 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
             var selector = MetalNative.Selector("removeAllocation:");
             if (MetalNative.SendBool(_residencySet, MetalNative.Selector("respondsToSelector:"), selector))
             {
-                MetalNative.SendVoid(_residencySet, selector, allocation);
+                MetalResidencySets.Change(_residencySet, selector, allocation);
                 CommitResidency();
             }
 
@@ -2295,8 +2295,8 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         // Commit publishes the allocation list; requesting residency once keeps the
         // windows mapped for the queue instead of letting Metal establish residency
         // around every command buffer. The pages stay lazily backed either way.
-        MetalNative.SendVoid(_residencySet, SelCommit);
-        MetalNative.SendVoid(_residencySet, MetalNative.Selector("requestResidency"));
+        MetalResidencySets.Change(_residencySet, SelCommit);
+        MetalResidencySets.Change(_residencySet, MetalNative.Selector("requestResidency"));
         Interlocked.Increment(ref _queueSetCommits);
     }
 

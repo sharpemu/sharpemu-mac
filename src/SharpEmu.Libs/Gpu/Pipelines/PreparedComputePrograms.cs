@@ -54,7 +54,10 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
     private const long MemoryShare = 64;
 
     private readonly ConcurrentDictionary<(ProgramKey Key, uint UserDataBase, bool PreferHeapRecords), PreparedComputeProgram> _programs = new();
+    // The programs a session asked for that were not here: preparing one of them now would only keep it for nobody.
+    private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize), byte> _missed = new();
     private long _retainedBytes;
+    private volatile bool _full;
 
     public PreparedComputePrograms() : this(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / MemoryShare)
     {
@@ -63,6 +66,12 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
     public int Count => _programs.Count;
 
     public long RetainedBytes => Interlocked.Read(ref _retainedBytes);
+
+    /// <summary>Whether a program was turned away because the limit was reached: preparing more keeps nothing.</summary>
+    public bool Full => _full;
+
+    /// <summary>Whether the session planned a program of this code itself before it was prepared.</summary>
+    public bool WasMissed(ulong hash, uint codeSize) => _missed.ContainsKey((hash, codeSize));
 
     internal void Add(ProgramKey key, uint userDataBase, bool preferHeapRecords, Gen5ShaderProgram program, ShaderResourcePlan plan,
         ResourceSpecialization specialization, uint pushDataCursor, Gen5ComputeSystemRegisters? systemRegisters, string translationKey)
@@ -74,6 +83,7 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
             if (Interlocked.Add(ref _retainedBytes, bytes) > retainedByteLimit)
             {
                 Interlocked.Add(ref _retainedBytes, -bytes);
+                _full = true;
                 return;
             }
 
@@ -93,6 +103,7 @@ public sealed class PreparedComputePrograms(long retainedByteLimit)
     {
         if (!_programs.TryRemove((key, userDataBase, preferHeapRecords), out var prepared))
         {
+            _missed.TryAdd((key.Hash, key.CodeSize), 0);
             return null;
         }
 

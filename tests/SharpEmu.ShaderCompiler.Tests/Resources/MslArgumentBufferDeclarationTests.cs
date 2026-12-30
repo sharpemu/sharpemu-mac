@@ -205,8 +205,12 @@ public sealed class MslArgumentBufferDeclarationTests
         var shader = Compile(request);
 
         Assert.Contains("(sharpemu_group_id.x * 64u + sharpemu_local_id.x) < 0x64u", shader.Source);
-        Assert.Contains("(sharpemu_group_id.y * 1u + sharpemu_local_id.y) < 0xFFFFFFFFu", shader.Source);
+        // An axis without a count is not compared with the unbounded one.
+        Assert.DoesNotContain("sharpemu_local_id.y) <", shader.Source);
         Assert.Equal(64u, shader.ThreadgroupSizeX);
+
+        var both = Compile(new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 100, ThreadCountY = 100 });
+        Assert.Contains("(sharpemu_group_id.y * 1u + sharpemu_local_id.y) < 0x64u", both.Source);
     }
 
     [Fact]

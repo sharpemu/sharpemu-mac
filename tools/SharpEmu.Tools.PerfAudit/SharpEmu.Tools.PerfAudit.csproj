@@ -14,6 +14,19 @@ SPDX-License-Identifier: GPL-2.0-or-later -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
   </PropertyGroup>
+  <!-- The scenes' rig is the test project's own source: a copy here stopped compiling whenever a host interface moved. -->
+  <ItemGroup>
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/SceneRig.cs" Link="Rig/SceneRig.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/SceneMemory.cs" Link="Rig/SceneMemory.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/SceneState.cs" Link="Rig/SceneState.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/SceneDraws.cs" Link="Rig/SceneDraws.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/ScenePm4.cs" Link="Rig/ScenePm4.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/ScenePrograms.cs" Link="Rig/ScenePrograms.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/ComputeScenePrograms.cs" Link="Rig/ComputeScenePrograms.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/DsShapedPrograms.cs" Link="Rig/DsShapedPrograms.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/OpenWorldPrograms.cs" Link="Rig/OpenWorldPrograms.cs" />
+    <Compile Include="../../tests/SharpEmu.Gpu.Metal.Tests/Scenes/RecordedVideoOut.cs" Link="Rig/RecordedVideoOut.cs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/graphics/SharpEmu.Gpu.Metal/SharpEmu.Gpu.Metal.csproj" />
     <ProjectReference Include="../../src/platforms/macos/SharpEmu.Host.MacOS/SharpEmu.Host.MacOS.csproj" />

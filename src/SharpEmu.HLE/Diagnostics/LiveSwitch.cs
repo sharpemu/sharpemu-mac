@@ -436,6 +436,10 @@ public static class LiveSwitches
     // surface as its memory was.
     public static readonly LiveSwitch DccIntegerClears = Add(Flag("SHARPEMU_METAL_V2_DCC_INTEGER_CLEARS"));
 
+    // Who makes the worker's encoder calls: 0 the worker as it goes, 1 the worker from a ring at each commit, 2 a thread of
+    // their own from the ring (MetalEncodeRing). Taken where the next command buffer opens.
+    public static readonly LiveSwitch EncodeThread = Add(Count("SHARPEMU_METAL_V2_ENCODE_THREAD", unset: 2, most: 2));
+
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
@@ -591,6 +595,16 @@ public static class LiveSwitches
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
         ParseOverlayHz, static value => value.ToString(CultureInfo.InvariantCulture)));
+
+    // A thread that waits for another's result spins with pauses instead of yields before it parks; 2: an idle one too (Host.PauseSpin).
+    public static readonly LiveSwitch PauseSpin = Add(new LiveSwitch("SHARPEMU_PAUSE_SPIN", LiveOwner.Immediate, "0..2",
+        ParseCountEnvironment("SHARPEMU_PAUSE_SPIN", Environment.GetEnvironmentVariable("SHARPEMU_PAUSE_SPIN"), unset: 1, most: 2),
+        static text => ParseCount(text, 2), static value => value.ToString(CultureInfo.InvariantCulture)));
+
+    // Guest code is compared with a kept copy where it lies, without the memory's gate (PhysicalVirtualMemory.TryCompare).
+    public static readonly LiveSwitch CompareInPlace = Add(new LiveSwitch("SHARPEMU_COMPARE_IN_PLACE", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_COMPARE_IN_PLACE", Environment.GetEnvironmentVariable("SHARPEMU_COMPARE_IN_PLACE")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
 
     // The ACM reverb runs beside the guest thread that starts its batch instead of in the job call (AcmReverbBatches).
     public static readonly LiveSwitch AcmReverbThread = Add(new LiveSwitch("SHARPEMU_ACM_REVERB_THREAD", LiveOwner.Immediate, "0|1",
