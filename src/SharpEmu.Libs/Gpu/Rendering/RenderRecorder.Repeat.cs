@@ -24,6 +24,7 @@ internal sealed partial class RenderRecorder
 
     private bool _repeatArmed;
     private bool _repeatIndirect;
+    private bool _repeatReadsPointers;
     private ShaderStageResources _repeatVertexStage;
     private ShaderStageResources _repeatPixelStage;
     private bool _repeatNotesSampled;
@@ -45,6 +46,9 @@ internal sealed partial class RenderRecorder
     // The armed template was an indirect draw: it repeats as indirect draws only, a direct one as direct draws.
     internal bool RepeatIndirect => _repeatIndirect;
 
+    // The armed template reads through device addresses, whose ranges a repeat does not bind again: only a delta draws it.
+    internal bool RepeatReadsPointers => _repeatReadsPointers;
+
     // The template the last arm captured, for SHARPEMU_DRAW_REPEAT=verify.
     internal (DrawCall Draw, DrawEmission Emission, IndexSource Index, GuestPrimitiveType PrimitiveType) RepeatTemplate =>
         (_repeatDraw, _repeatEmission, _repeatIndex, _repeatPrimitiveType);
@@ -63,7 +67,9 @@ internal sealed partial class RenderRecorder
             return;
         }
 
-        if (RefuseArm(record, in state, vertexInput, pixelInput, in draw, in emission) is { } refusal)
+        var readsPointers = ReadsPointers(vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default);
+        // A template that reads through device addresses is drawn as a delta alone, which binds through the sealed replay.
+        if (RefuseArm(record, in state, vertexInput, pixelInput, in draw, in emission, readsPointers && ReplaysPointerReads && _replayValid) is { } refusal)
         {
             DrawRepeat.RefuseArm(refusal);
             NoteArmRefusalDetail(refusal, record, in emission);
@@ -76,6 +82,7 @@ internal sealed partial class RenderRecorder
             return;
         }
 
+        _repeatReadsPointers = readsPointers;
         _repeatIndirect = record.Emission.IndirectArgumentsAddress != 0;
         _repeatVertexStage = vertexInput.Stage;
         _repeatPixelStage = state.PixelActive ? pixelInput.Stage : default;
@@ -118,7 +125,7 @@ internal sealed partial class RenderRecorder
         : DrawRepeat.ArmEmission.Patches;
 
     internal static DrawRepeat.ArmRefusal? RefuseArm(ResolvedDraw record, in DrawState state, VertexInputInfo vertexInput,
-        PixelInputInfo pixelInput, in DrawCall draw, in DrawEmission emission)
+        PixelInputInfo pixelInput, in DrawCall draw, in DrawEmission emission, bool pointersRebound = false)
     {
         ref readonly var index = ref record.Index;
         if (record.Kind != ResolvedDrawKind.Draw || record.TessellationHull is not null || vertexInput.Tessellation is not null)
@@ -126,7 +133,8 @@ internal sealed partial class RenderRecorder
             return DrawRepeat.ArmRefusal.Kind;
         }
 
-        if (record.WritesMemory || record.WritesGuestMemory || record.WriteStages != GpuPipelineStage.None)
+        // WritesMemory alone is a device-address read.
+        if ((record.WritesMemory && !pointersRebound) || record.WritesGuestMemory || record.WriteStages != GpuPipelineStage.None)
         {
             return DrawRepeat.ArmRefusal.Stores;
         }
@@ -176,9 +184,10 @@ internal sealed partial class RenderRecorder
             return DrawRepeat.ArmRefusal.Topology;
         }
 
-        // A program that reads device addresses names memory no binding does.
-        if (vertexInput.Stage.Program is not { UsesDeviceAddresses: false } ||
-            (state.PixelActive && pixelInput.Stage.Program is not { UsesDeviceAddresses: false }))
+        // A program that reads device addresses names memory no binding does. pointersRebound: whoever draws the template binds
+        // its ranges again.
+        if (!pointersRebound && (vertexInput.Stage.Program is not { UsesDeviceAddresses: false } ||
+            (state.PixelActive && pixelInput.Stage.Program is not { UsesDeviceAddresses: false })))
         {
             return DrawRepeat.ArmRefusal.DeviceAddresses;
         }

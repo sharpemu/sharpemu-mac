@@ -162,6 +162,11 @@ internal sealed partial class MetalRenderHost
         public bool ArgumentValid;
         public bool UsesDeviceAddresses;
 
+        // The stage reads through device addresses: every replay binds its ranges again (MetalRenderHost.PointerReplay.cs).
+        // PointerTable: the address table its argument buffer names.
+        public bool Pointers;
+        public ulong PointerTable;
+
         // The argument plan has a flattened-table field (FlattenedTableReplay for dispatches, DrawTableReplay for draws).
         public bool HasTable;
         public BindingLayout Layout = null!;
@@ -246,7 +251,7 @@ internal sealed partial class MetalRenderHost
 
     private enum ReplayMiss
     {
-        Off, Unsealed, Serial, Scope, Stages, Images, Buffers, Vertex, Patch, Table, Count,
+        Off, Unsealed, Serial, Scope, Stages, Images, Buffers, Vertex, Patch, Table, Pointers, Count,
     }
 
     private static readonly string[] ReplayRefusalNames =
@@ -256,7 +261,7 @@ internal sealed partial class MetalRenderHost
         "serial_moved",
     ];
 
-    private static readonly string[] ReplayMissNames = ["off", "unsealed", "serial", "scope", "stages", "images", "buffers", "vertex", "patch", "table"];
+    private static readonly string[] ReplayMissNames = ["off", "unsealed", "serial", "scope", "stages", "images", "buffers", "vertex", "patch", "table", "pointers"];
 
     private readonly long[] _drawCaptureRefusals = new long[(int)ReplayRefusal.Count];
     private readonly long[] _dispatchCaptureRefusals = new long[(int)ReplayRefusal.Count];
@@ -525,7 +530,8 @@ internal sealed partial class MetalRenderHost
             return ReplayRefusal.Bindless;
         }
 
-        if (program.UsesDeviceAddresses || info.WritesDeviceAddresses || snapshot.DeviceAddressRanges.Length != 0)
+        captured.Pointers = program.UsesDeviceAddresses || snapshot.DeviceAddressRanges.Length != 0;
+        if (info.WritesDeviceAddresses || (captured.Pointers && (compute || !CapturesPointerReads(stage, snapshot))))
         {
             return ReplayRefusal.DeviceAddresses;
         }
@@ -555,7 +561,11 @@ internal sealed partial class MetalRenderHost
             var table = (compute ? FlattenedTableReplay : DrawTableReplay) && field.Kind == DescriptorBindingKind.FlattenedResourceTable &&
                 field.FieldKind is MslArgumentFieldKind.Pointer or MslArgumentFieldKind.Word;
             captured.HasTable |= table;
-            var stands = table || field.FieldKind switch
+            // The replay writes the argument buffer again when the address table is another one. The reach feedback buffer is
+            // one for the host.
+            var pointerField = captured.Pointers && field.Kind is DescriptorBindingKind.DeviceAddressPageTable or DescriptorBindingKind.FaultBuffer &&
+                field.FieldKind is MslArgumentFieldKind.Pointer or MslArgumentFieldKind.Word;
+            var stands = table || pointerField || field.FieldKind switch
             {
                 MslArgumentFieldKind.Pointer => field.Kind is DescriptorBindingKind.GlobalDataShare or DescriptorBindingKind.MipStatistics,
                 MslArgumentFieldKind.Word => field.Kind is DescriptorBindingKind.GlobalDataShare or
@@ -638,6 +648,7 @@ internal sealed partial class MetalRenderHost
         captured.ArgumentOffset = _stageArgumentOffsets[stageIndex];
         captured.ArgumentValid = _stageArgumentValid[stageIndex];
         captured.UsesDeviceAddresses = _stageUsesDeviceAddresses[stageIndex];
+        captured.PointerTable = _stagePointerTables[stageIndex];
         captured.Layout = layout;
         captured.UserDataBase = program.UserDataBase;
         return null;
@@ -911,7 +922,12 @@ internal sealed partial class MetalRenderHost
         _writtenViewRanges.Clear();
         _readOnlyBufferBinds += stage.ReadCount;
         var info = bindings.Program.Resources!.Info;
-        BindDeviceAddressRanges(bindings, info, bindings.StageResources.Resources);
+        // BindPointerStages bound those of a stage that reads through device addresses, before the replay's last checks.
+        if (!stage.Pointers)
+        {
+            BindDeviceAddressRanges(bindings, info, bindings.StageResources.Resources);
+        }
+
         bindings.Committed = true;
     }
 
@@ -947,15 +963,21 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    public bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) =>
-        ReplayDraw(in pipeline, vertexUserData, pixelUserData, default, default, rebound: 0);
+    public bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+    {
+        _ = RequirePipelineEntry(in pipeline);
+        return ReplayDraw(vertexUserData, pixelUserData, default, default, rebound: 0);
+    }
 
     // vertexTable, pixelTable: the stage differs from the sealed one in its buffers or its flattened table, and in nothing
     // else but its user data.
     public bool TryReplayDrawTables(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive,
-        bool vertexTable, bool pixelTable) =>
-        ReplayDraw(in pipeline, vertex.Resources.UserData, pixelActive ? pixel.Resources.UserData : ReadOnlySpan<uint>.Empty, in vertex, in pixel,
+        bool vertexTable, bool pixelTable)
+    {
+        _ = RequirePipelineEntry(in pipeline);
+        return ReplayDraw(vertex.Resources.UserData, pixelActive ? pixel.Resources.UserData : ReadOnlySpan<uint>.Empty, in vertex, in pixel,
             (vertexTable ? ReboundVertex : 0) | (pixelTable ? ReboundPixel : 0));
+    }
 
     private const int ReboundVertex = 1;
     private const int ReboundPixel = 2;
@@ -964,7 +986,7 @@ internal sealed partial class MetalRenderHost
         (rebound & (stage.StageIndex == StageFragment ? ReboundPixel : ReboundVertex)) != 0;
 
     // rebound: the stages that take the buffers and the table of vertex or pixel.
-    private bool ReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData,
+    private bool ReplayDraw(ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData,
         in ShaderStageResources vertex, in ShaderStageResources pixel, int rebound)
     {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.DrawReplayHost);
@@ -987,7 +1009,8 @@ internal sealed partial class MetalRenderHost
             return MissDraw(miss);
         }
 
-        if (rebound != 0)
+        var pointers = HasPointerStage(capture);
+        if (rebound != 0 || pointers)
         {
             // Binding them can flush an image, end the pass or commit: what the sealed draw stood on is asked again.
             for (var position = 0; position < capture.StageCount; position++)
@@ -998,6 +1021,12 @@ internal sealed partial class MetalRenderHost
                 {
                     return MissDraw(ReplayMiss.Buffers);
                 }
+            }
+
+            // After the buffers, as BindResources binds them.
+            if (pointers && !BindPointerStages(capture, in vertex, in pixel, rebound))
+            {
+                return MissDraw(ReplayMiss.Pointers);
             }
 
             if (!DrawStands(capture, out miss))
@@ -1047,7 +1076,6 @@ internal sealed partial class MetalRenderHost
         }
 
         // Everything stands: bind what the sealed draw bound, with this draw's user data.
-        _ = RequirePipelineEntry(in pipeline);
         for (var position = 0; position < capture.StageCount; position++)
         {
             var stage = capture.Stages[position];
@@ -1066,18 +1094,18 @@ internal sealed partial class MetalRenderHost
         }
 
         RestoreUsedResources(capture);
-        if (rebound != 0)
+        if (rebound != 0 || pointers)
         {
             for (var position = 0; position < capture.StageCount; position++)
             {
                 var stage = capture.Stages[position];
-                if (IsRebound(stage, rebound))
+                if (IsRebound(stage, rebound) || PointerTableMoved(stage))
                 {
                     RecaptureReboundStage(stage);
                 }
             }
 
-            _drawReplaysRebound++;
+            _drawReplaysRebound += rebound != 0 ? 1 : 0;
         }
 
         Span<IPreparedBindings> stages = capture.StageCount == 1
@@ -1171,6 +1199,8 @@ internal sealed partial class MetalRenderHost
         captured.ArgumentBuffer = _stageArgumentBuffers[stageIndex];
         captured.ArgumentOffset = _stageArgumentOffsets[stageIndex];
         captured.ArgumentValid = _stageArgumentValid[stageIndex];
+        captured.UsesDeviceAddresses = _stageUsesDeviceAddresses[stageIndex];
+        captured.PointerTable = _stagePointerTables[stageIndex];
         captured.ReadCount = 0;
         for (var index = 0; index < bindings.BufferCount; index++)
         {

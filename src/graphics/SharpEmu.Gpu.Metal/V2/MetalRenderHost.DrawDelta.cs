@@ -28,7 +28,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// alone. So a delta is refused while the pass holds any fill.</item>
 /// <item>A new acquisition: no attachment is acquired, and the repeat's seal counts them.</item>
 /// </list>
-/// Stores a completion owes and a program with device addresses never get here (DrawRepeatStands, RefuseArm).
+/// Stores a completion owes never get here (DrawRepeatStands). The ranges of a stage that reads through device addresses are
+/// bound again by the replay (MetalRenderHost.PointerReplay.cs), and the windows they reach are named with the bindings.
 /// </summary>
 internal sealed partial class MetalRenderHost
 {
@@ -107,6 +108,12 @@ internal sealed partial class MetalRenderHost
         if (pixelTable)
         {
             DescribeReboundArguments(state, StageFragment, in pixel);
+        }
+
+        ForeseePointerTable(state, StageVertex, in vertex);
+        if (pixelActive)
+        {
+            ForeseePointerTable(state, StageFragment, in pixel);
         }
 
         return state;

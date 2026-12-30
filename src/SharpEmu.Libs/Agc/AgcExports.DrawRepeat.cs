@@ -200,6 +200,12 @@ public static partial class AgcExports
                 return DrawRepeat.Refuse(DrawRepeat.Refusal.NoTemplate);
             }
 
+            // The full path replays the draw, which binds the ranges again.
+            if (_recorder.RepeatReadsPointers)
+            {
+                return DrawRepeat.Refuse(DrawRepeat.Refusal.DeviceAddresses);
+            }
+
             var refusal = _recorder.CheckRepeat();
             if (refusal != DrawRepeat.Refusal.Count)
             {

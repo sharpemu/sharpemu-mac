@@ -26,8 +26,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// class is the same, which is worked out again from the entries' requests.</item>
 /// <item>The stage objects are the recipe's own: the host's, one per stage kind, are prepared again by the next full draw.</item>
 /// </list>
+/// The ranges of a stage that reads through device addresses are the draw's own, bound as at any replay (BindPointerStages).
 /// Never kept: what the replay's capture refuses (CaptureStage: storage images, written buffers, bindless tables and heaps,
-/// device addresses, movie planes). While the host movie has a frame, no recipe plays: which texture it stands in for
+/// device-address stores, movie planes). While the host movie has a frame, no recipe plays: which texture it stands in for
 /// follows the movie, and no stamp shows it.
 /// </summary>
 internal sealed partial class MetalRenderHost
@@ -37,6 +38,7 @@ internal sealed partial class MetalRenderHost
         public MetalStageBindings Bindings = null!;
         public int StageIndex;
         public bool HasTable;
+        public bool Pointers;
         public TextureMemoEntry[] Entries = [];
     }
 
@@ -107,6 +109,7 @@ internal sealed partial class MetalRenderHost
                 Bindings = CopyForRecipe(bindings, entries),
                 StageIndex = stage.StageIndex,
                 HasTable = stage.HasTable,
+                Pointers = stage.Pointers,
                 Entries = entries,
             };
         }
@@ -174,6 +177,8 @@ internal sealed partial class MetalRenderHost
             loaded.ArgumentValid = false;
             loaded.UsesDeviceAddresses = false;
             loaded.HasTable = stage.HasTable;
+            loaded.Pointers = stage.Pointers;
+            loaded.PointerTable = 0;
             loaded.Layout = stage.Bindings.Program.Bindings!;
             loaded.UserDataBase = stage.Bindings.Program.UserDataBase;
             loaded.ReadCount = 0;
@@ -295,6 +300,15 @@ internal sealed partial class MetalRenderHost
             WriteReboundShaderData(captured, in resources);
         }
 
+        // All of them before any argument buffer takes the address table, which binding a range may write again.
+        foreach (var stage in kept.Stages)
+        {
+            if (stage.Pointers)
+            {
+                BindDeviceAddressRanges(stage.Bindings, stage.Bindings.Program.Resources!.Info, stage.Bindings.StageResources.Resources);
+            }
+        }
+
         if (serial != _submissionSerial)
         {
             return DrawRecipes.Refusal.Rebind;
@@ -325,6 +339,11 @@ internal sealed partial class MetalRenderHost
         {
             state.Add(($"image[{stageIndex}][{index}]", (stage.Images[index], stage.Textures[index], stage.IsStorage[index])));
         }
+
+        if (stage.Program.UsesDeviceAddresses)
+        {
+            state.Add(($"device_ranges[{stageIndex}]", DescribeDeviceRanges(stage)));
+        }
     }
 
     string? IRenderHost.CompareDrawRecipe(out bool compared)
@@ -342,17 +361,22 @@ internal sealed partial class MetalRenderHost
             DescribeRecipeStage(actual, stage, StageIndexOf(stage.Program.Stage));
         }
 
+        return BindingDifferences(actual, _recipeExpected);
+    }
+
+    private static string? BindingDifferences(List<(string Name, object? Value)> actual, List<(string Name, object? Value)> expected)
+    {
         var differences = new List<string>();
-        if (actual.Count != _recipeExpected.Count)
+        if (actual.Count != expected.Count)
         {
-            differences.Add($"entries {actual.Count} != {_recipeExpected.Count}");
+            differences.Add($"entries {actual.Count} != {expected.Count}");
         }
 
-        for (var index = 0; index < Math.Min(actual.Count, _recipeExpected.Count); index++)
+        for (var index = 0; index < Math.Min(actual.Count, expected.Count); index++)
         {
-            if (actual[index].Name != _recipeExpected[index].Name || !Equals(actual[index].Value, _recipeExpected[index].Value))
+            if (actual[index].Name != expected[index].Name || !Equals(actual[index].Value, expected[index].Value))
             {
-                differences.Add($"{actual[index].Name}={actual[index].Value} != {_recipeExpected[index].Name}={_recipeExpected[index].Value}");
+                differences.Add($"{actual[index].Name}={actual[index].Value} != {expected[index].Name}={expected[index].Value}");
             }
         }
 

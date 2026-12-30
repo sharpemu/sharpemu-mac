@@ -70,6 +70,20 @@ public sealed class DrawRepeatModeTests
         Assert.NotEqual(DrawRepeat.ArmRefusal.Stores, RefuseArm(new ResolvedDraw { Kind = ResolvedDrawKind.Draw }));
     }
 
+    // A device-address read alone (WritesMemory) arms where whoever draws the template binds the ranges again; a store never does.
+    [Fact]
+    public void ADrawThatOnlyReadsThroughPointersArmsWhereItsRangesAreBoundAgain()
+    {
+        static DrawRepeat.ArmRefusal? Refuse(ResolvedDraw record) => RenderRecorder.RefuseArm(record, in record.State,
+            new VertexInputInfo(), new PixelInputInfo(), in record.Draw, in record.Emission, pointersRebound: true);
+
+        Assert.NotEqual(DrawRepeat.ArmRefusal.Stores, Refuse(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesMemory = true }));
+        Assert.Equal(DrawRepeat.ArmRefusal.Stores,
+            Refuse(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesMemory = true, WritesGuestMemory = true }));
+        Assert.Equal(DrawRepeat.ArmRefusal.Stores,
+            Refuse(new ResolvedDraw { Kind = ResolvedDrawKind.Draw, WritesMemory = true, WriteStages = GpuPipelineStage.FragmentShaderBit }));
+    }
+
     // arm_stores_by: the fragment stage before any other written stage, a store no stage names before a mere use.
     [Fact]
     public void ADrawRefusedForItsStoresIsCountedByWhatItStoresTo()

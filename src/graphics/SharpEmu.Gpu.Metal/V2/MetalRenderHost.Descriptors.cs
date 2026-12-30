@@ -187,6 +187,9 @@ internal sealed partial class MetalRenderHost
     // Which prepared stages run a device-address program, whose encoder names the windows
     // the address table spans (NameDeviceAddressWindows).
     private readonly bool[] _stageUsesDeviceAddresses = new bool[StageCount];
+
+    // The address table the stage's argument buffer names, where it names one.
+    private readonly ulong[] _stagePointerTables = new ulong[StageCount];
     private nint _pushBuffer;
     private ulong _pushOffset;
     private bool _hasPushData;
@@ -2483,7 +2486,12 @@ internal sealed partial class MetalRenderHost
                     break;
                 case MslArgumentFieldKind.Pointer:
                     BinaryPrimitives.WriteUInt64LittleEndian(span, PointerFieldValue(stage, field.Kind));
-                    _stageUsesDeviceAddresses[stageIndex] |= field.Kind == DescriptorBindingKind.DeviceAddressPageTable;
+                    if (field.Kind == DescriptorBindingKind.DeviceAddressPageTable)
+                    {
+                        _stageUsesDeviceAddresses[stageIndex] = true;
+                        _stagePointerTables[stageIndex] = BinaryPrimitives.ReadUInt64LittleEndian(span);
+                    }
+
                     break;
                 case MslArgumentFieldKind.StepReport:
                     BinaryPrimitives.WriteUInt64LittleEndian(

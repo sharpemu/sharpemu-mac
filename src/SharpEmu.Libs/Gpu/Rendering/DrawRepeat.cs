@@ -66,6 +66,8 @@ public static class DrawRepeat
         ArgumentWindow,
         ZeroCount,
         NoTemplate,
+        // The template reads through device addresses, whose ranges only a replay binds again.
+        DeviceAddresses,
         Trace,
         PendingStores,
         HostOff,
@@ -108,7 +110,7 @@ public static class DrawRepeat
     private static readonly string[] RefusalNames =
     [
         "not_adjacent", "other_banks", "other_kind", "indirect",
-        "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores",
+        "automatic", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "device_addresses", "trace", "pending_stores",
         "host_off", "host_sequence", "host_relay", "host_serial", "host_pass", "host_images", "host_pipeline",
         "host_bindings", "host_owed_stores", "record_pending", "index_unmapped", "index_moved", "held_fills",
     ];

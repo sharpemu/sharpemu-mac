@@ -456,6 +456,22 @@ public interface IRenderHost
     IReadOnlyList<(string Name, object? Value)> DescribeDrawDeltaState(in ShaderStageResources vertex, in ShaderStageResources pixel,
         bool pixelActive, bool vertexTable, bool pixelTable) => [];
 
+    // Whether TryReplayDraw, TryReplayDrawTables, the recipes and a delta take a stage that reads guest memory through device
+    // addresses and stores nothing through them: its ranges are bound again at every replay, as BindResources binds them.
+    bool ReplaysPointerReads => false;
+
+    // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, inside the open preparation: replays the sealed draw for these stages, keeps
+    // what that left bound and named, and puts the preparation back as it was opened. False: the replay refused the draw.
+    // CompareDrawReplay, after the full path of the same draw committed its bindings, says what differs (null: nothing).
+    // compared: false when a commit between the two left nothing to compare.
+    bool ExpectDrawReplay(in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive, bool vertexTable, bool pixelTable) => false;
+
+    string? CompareDrawReplay(out bool compared)
+    {
+        compared = false;
+        return null;
+    }
+
     void SealDispatchReplay()
     {
     }

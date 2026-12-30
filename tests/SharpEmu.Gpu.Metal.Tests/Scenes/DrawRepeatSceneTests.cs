@@ -195,7 +195,9 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
     {
         var report = DrawRepeat.TakeReport();
         Output.WriteLine($"{what}: {report}");
-        return CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+        // A name can be a refusal and, further on, what a refused draw is made of ("automatic"): the refusal comes first.
+        return CounterPattern.Matches(report).DistinctBy(match => match.Groups["name"].Value)
+            .ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
     }
 
     private sealed class RepeatMode : IDisposable

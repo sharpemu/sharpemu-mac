@@ -64,6 +64,8 @@ public static class DrawDelta
         CommitDue,
         // The open pass holds a guest fill, which the full path lands first when the draw may read its bytes.
         HeldFills,
+        // The template reads through device addresses, and SHARPEMU_DRAW_REPLAY_POINTER_READS went off or compares its replay.
+        PointerReads,
         // What the sealed replay stands on besides the programs.
         NoReplay,
         Targets,
@@ -107,7 +109,7 @@ public static class DrawDelta
     private static readonly string[] RefusalNames =
     [
         "kind", "snapshots", "queue", "arguments", "argument_window", "zero_count", "no_template", "trace", "pending_stores", "host_moved",
-        "record_pending", "index_unmapped", "empty", "commit_due", "held_fills", "no_replay", "targets", "no_job", "inputs", "take", "programs",
+        "record_pending", "index_unmapped", "empty", "commit_due", "held_fills", "pointer_reads", "no_replay", "targets", "no_job", "inputs", "take", "programs",
         "pixel_active", "handles", "stores",
         "vertex_program", "vertex_images", "vertex_samplers", "vertex_buffers", "vertex_table", "vertex_extras", "vertex_ranges",
         "vertex_heaps", "vertex_mips",

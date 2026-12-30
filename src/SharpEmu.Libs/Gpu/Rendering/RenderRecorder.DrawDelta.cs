@@ -44,6 +44,12 @@ internal sealed partial class RenderRecorder
             return DrawDelta.Refusal.Trace;
         }
 
+        // The switch may have moved since the template armed; under verify the replay itself is what is compared.
+        if (_repeatReadsPointers && (!ReplaysPointerReads || VerifiesPointerReads))
+        {
+            return DrawDelta.Refusal.PointerReads;
+        }
+
         var sequence = _host.CurrentItemSequence;
         if (!DrawReplayEnabled || !_replayValid || sequence == 0 || sequence != _replaySequence + 1)
         {
@@ -67,9 +73,9 @@ internal sealed partial class RenderRecorder
     /// <list type="bullet">
     /// <item>Its kind, topology, restart, dynamic state, targets, object id and quad coverage come from the registers and from
     /// program properties: both are the sealed draw's, once the handles and the stages' programs are.</item>
-    /// <item>No trace, run, mesh or tessellation program, metadata clear quad or device address: the template armed without
+    /// <item>No trace, run, mesh or tessellation program, or metadata clear quad: the template armed without
     /// (RefuseArm), and each follows from the registers and the programs. CheckRepeat asks for the traces again.</item>
-    /// <item>No store: a program without written buffers, storage images or device addresses has none in any draw; the
+    /// <item>No store: a program without written buffers, storage images or device-address stores has none in any draw; the
     /// descriptors of written buffers are the draw's own, so those are asked again (StoresMemory).</item>
     /// <item>The pipeline: its key is the registers' stamps, the targets, the handles, the vertex input, the interpolator words
     /// and the blending flag. The last three come from the resolution and are compared.</item>
@@ -173,6 +179,17 @@ internal sealed partial class RenderRecorder
     /// </summary>
     internal DrawDelta.Refusal TryDrawDelta(ulong submitId, in RepeatedDraw repeated, in DeltaStages stages)
     {
+        // As before a full path's preparation: single-copy chunks under the ranges are given back, which can end the submission.
+        if (_repeatReadsPointers)
+        {
+            _host.BeforeDeviceAddressPreparation(stages.PixelActive ? [stages.Vertex, stages.Pixel] : [stages.Vertex]);
+            if (_host.CheckDrawRepeat() != DrawRepeat.Refusal.Count)
+            {
+                _repeatArmed = false;
+                return DrawDelta.Refusal.HostMoved;
+            }
+        }
+
         var refusal = DrawDelta.Refusal.Count;
         using (_host.BeginDrawDelta())
         {
@@ -262,6 +279,11 @@ internal sealed partial class RenderRecorder
         _replaySequence = _host.CurrentItemSequence;
         _host.SealDrawReplay();
         _drawReplays.Increment();
+        if (_repeatReadsPointers)
+        {
+            _pointerReplays.Increment();
+        }
+
         if (ReadsFlattenedTable(vertex.Program) || (stages.PixelActive && ReadsFlattenedTable(stages.Pixel.Program)))
         {
             _drawTableReplays.Increment();

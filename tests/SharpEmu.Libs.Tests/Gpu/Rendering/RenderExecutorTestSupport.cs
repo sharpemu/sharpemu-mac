@@ -731,6 +731,24 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool ReplaysTableDraws { get; set; }
 
+    public bool ReplaysPointerReads { get; set; }
+
+    // What CompareDrawReplay answers after ExpectDrawReplay took the draw (AcceptDrawReplay).
+    public string? ReplayDifference { get; set; }
+
+    bool IRenderHost.ExpectDrawReplay(in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive, bool vertexTable, bool pixelTable)
+    {
+        Calls.Add($"expect_replay vertex={vertexTable} pixel={pixelTable}");
+        return AcceptDrawReplay;
+    }
+
+    string? IRenderHost.CompareDrawReplay(out bool compared)
+    {
+        Calls.Add("compare_replay");
+        compared = true;
+        return ReplayDifference;
+    }
+
     void IRenderHost.SealDrawReplay() => Calls.Add("seal_draw");
 
     bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
