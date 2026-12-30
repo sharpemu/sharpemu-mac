@@ -226,7 +226,8 @@ public static class DrawDelta
     internal static void NoteVerified() => _verified.Increment();
 
     // Nothing to compare: the host's replay refused the draw as it would have refused the delta, or what the delta was checked
-    // against moved before the full path had bound the draw (another thread's command ran first, or a commit).
+    // against moved before the full path had bound the draw (another thread's command ran first, or a commit),
+    // or one path left the draw's record to the GPU and it cannot be read to compare its counts.
     internal static void NoteVerifyMissed() => _verifyMissed.Increment();
 
     internal static void Refuse(Refusal refusal) => _refusals[(int)refusal].Increment();

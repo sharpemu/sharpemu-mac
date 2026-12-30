@@ -58,8 +58,29 @@ internal sealed partial class RenderRecorder
     internal bool RepeatReadsPointers => _repeatReadsPointers;
 
     // The template the last arm captured, for SHARPEMU_DRAW_REPEAT=verify.
-    internal (DrawCall Draw, DrawEmission Emission, IndexSource Index, GuestPrimitiveType PrimitiveType) RepeatTemplate =>
-        (_repeatDraw, _repeatEmission, _repeatIndex, _repeatPrimitiveType);
+    internal (RepeatedDraw Repeated, GuestPrimitiveType PrimitiveType) RepeatTemplate =>
+        (new RepeatedDraw(_repeatDraw, _repeatEmission, _repeatIndex), _repeatPrimitiveType);
+
+    /// <summary>
+    /// A draw without an index buffer whose record the GPU reads, with the words of that record in place of its address: what the
+    /// GPU draws (verify). False when they cannot be read, as while GPU work may still write them.
+    /// </summary>
+    internal bool TryReadCounts(in RepeatedDraw onGpu, out RepeatedDraw counted)
+    {
+        counted = onGpu;
+        Span<uint> words = stackalloc uint[(int)(RenderExecutor.AutoIndirectArgumentsSize / sizeof(uint))];
+        if (!_host.TryReadFinalDrawCounts(onGpu.Emission.IndirectArgumentsAddress, MemoryMarshal.AsBytes(words)))
+        {
+            return false;
+        }
+
+        counted = onGpu with
+        {
+            Draw = onGpu.Draw with { Count = words[0], InstanceCount = words[1], FirstInstance = words[3] },
+            Emission = onGpu.Emission with { FirstVertex = words[2], FirstInstance = words[3], IndirectArgumentsAddress = 0 },
+        };
+        return true;
+    }
 
     internal void DisarmRepeat() => _repeatArmed = false;
 

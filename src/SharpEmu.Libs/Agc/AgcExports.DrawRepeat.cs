@@ -386,6 +386,8 @@ public static partial class AgcExports
                 differences.Add($"bindings: {bindings}");
             }
 
+            // The draw's counts are in a record that cannot be read.
+            var uncounted = false;
             if (!oneDraw)
             {
                 differences.Add($"records={records}");
@@ -398,10 +400,11 @@ public static partial class AgcExports
             else
             {
                 var actual = _recorder.RepeatTemplate;
-                var (repeatedDraw, emission, index) = expected.Repeated;
-                if (actual.Draw != repeatedDraw) differences.Add($"draw: {actual.Draw} != {repeatedDraw}");
-                if (actual.Emission != emission) differences.Add($"emission: {actual.Emission} != {emission}");
-                if (actual.Index != index) differences.Add($"index: {actual.Index} != {index}");
+                uncounted = !TryCountAlike(draw, expected.Repeated, actual.Repeated, out var repeated, out var recorded);
+                var (repeatedDraw, emission, index) = repeated;
+                if (!uncounted && recorded.Draw != repeatedDraw) differences.Add($"draw: {recorded.Draw} != {repeatedDraw}");
+                if (!uncounted && recorded.Emission != emission) differences.Add($"emission: {recorded.Emission} != {emission}");
+                if (recorded.Index != index) differences.Add($"index: {recorded.Index} != {index}");
                 if (actual.PrimitiveType != expected.PrimitiveType) differences.Add($"primitive: {actual.PrimitiveType} != {expected.PrimitiveType}");
                 if (draw.Indexed)
                 {
@@ -425,7 +428,11 @@ public static partial class AgcExports
                     $": {string.Join("; ", differences)}.");
             }
 
-            if (expected.Delta is null)
+            if (uncounted)
+            {
+                DrawDelta.NoteVerifyMissed();
+            }
+            else if (expected.Delta is null)
             {
                 DrawRepeat.NoteVerified(apart);
             }
