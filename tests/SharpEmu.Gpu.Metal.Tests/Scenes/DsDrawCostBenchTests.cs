@@ -231,7 +231,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
     // CLOCK_THREAD_CPUTIME_ID: the recording thread's own CPU time.
     private static ulong ThreadCpuNanoseconds() => clock_gettime_nsec_np(16);
 
-    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas }
+    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas, ResolveClasses }
 
     // GameShaped: the draw stream split into this many submissions a round, a command buffer committed about every
     // SubmissionsPerCommit of them (Demon's Souls: ~39 submissions and ~17.5 command buffers a frame).
@@ -533,6 +533,52 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             return pm4.ToArray();
         }
 
+        // ResolveClasses: one pass of draws with a vertex table and a material table of their own each, in runs of drawCount /
+        // _CLASS_PROGRAMS (16) draws that keep their programs and differ in the user data alone. The pixel program loads its
+        // constants' V# from the material table too, so the resolver finds other words in either table when one is written.
+        ResolveClassDraws ResolveClassStream()
+        {
+            var pm4 = new ScenePm4();
+            var programs = Setting("CLASS_PROGRAMS", 16);
+            var run = (drawCount + programs - 1) / programs;
+            // s_load_dwordx4 s[4:7], s[0:1], 0x210; s_waitcnt lgkmcnt(0)
+            var pixels = Enumerable.Range(0, programs)
+                .Select(index => rig.Program([0xF4080100u, 0xFA000210u, 0xBF8CC07Fu, .. WithNops(TablePixel(5), index)])).ToArray();
+            var vertices = Enumerable.Range(0, programs).Select(index => rig.Program(WithNops(TableVertex, index))).ToArray();
+            var vertexTables = new ulong[drawCount];
+            var pixelTables = new ulong[drawCount];
+            const int TableWords = 0x210 / sizeof(uint);
+            for (var draw = 0; draw < drawCount; draw++)
+            {
+                var mesh = meshes[draw % Meshes];
+                vertexTables[draw] = rig.Memory.Upload<uint>(rig.Read<uint>(mesh.table, 20), 256);
+                pixelTables[draw] = rig.Memory.Upload<uint>(
+                    [.. rig.Read<uint>(materials[draw % Materials], TableWords), .. Descriptors.Buffer(pixelConstants, 16, 2)], 256);
+                uint[] vertexData = [Descriptors.Lo(vertexTables[draw]), Descriptors.Hi(vertexTables[draw]), 0, 0, .. Descriptors.Buffer(objectConstants, 16, 4)];
+                uint[] pixelData = [Descriptors.Lo(pixelTables[draw]), Descriptors.Hi(pixelTables[draw]), 0, 0, 0, 0, 0, 0];
+                if (draw == 0) EmitDraw(pm4, 0, 0, fullState: true, mesh, materials[0]);
+                if (draw % run == 0)
+                {
+                    var state = new SceneState(TargetSize, TargetSize);
+                    state.Context.Clear();
+                    state.Uconfig.Clear();
+                    state.Shader.Clear();
+                    state.VertexShader(vertices[draw / run], vertexData).PixelShader(pixels[draw / run], pixelData).Emit(pm4);
+                }
+                else
+                {
+                    pm4.Shader(Sh.UserDataGs0, vertexData);
+                    pm4.Shader(Sh.UserDataPs0, pixelData);
+                }
+
+                pm4.DrawIndexed(mesh.indices, 6, 6);
+            }
+
+            // Other buffers for the constants V#s the tables hold, one for each pass over the draws in turn.
+            var copies = Enumerable.Range(0, 64).Select(_ => rig.Memory.Upload<float>([0.0625f, 0, 0, 0, 0, 0, 0, 0], 256)).ToArray();
+            return new ResolveClassDraws(pm4.ToArray(), run, [.. vertexTables.Select(table => table + 0x40)], [.. pixelTables.Select(table => table + 0x210)], copies);
+        }
+
         // RGBA32F 16x16 storage images: the first sixteen dispatches sample sources, the others what dispatch n - 16
         // stored; every dispatch stores two images and a buffer no other writes, so the results do not depend on order.
         var sources = Enumerable.Range(0, StorageImages).Select(index =>
@@ -793,6 +839,14 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
         ulong submissionId = 1000;
         foreach (var variation in Enum.GetValues<Variation>().Where(variation => only is null || variation.ToString() == only))
         {
+            if (variation == Variation.ResolveClasses)
+            {
+                // Asked for by name alone.
+                if (only is null) continue;
+                results.Add(MeasureResolveClasses(rig, ResolveClassStream(), drawCount, warm: Setting("WARM", 3), rounds));
+                continue;
+            }
+
             if (variation == Variation.Deltas)
             {
                 var deltas = DeltaStream();
