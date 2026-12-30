@@ -580,6 +580,20 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_PIXEL_LANE_BITS=0 keeps the ballots in these programs.</summary>
     public bool PixelLaneBits { get; init; } = true;
 
+    /// <summary>For both of these, scalars a pixel program parks in the lanes of a VGPR, saved masks among them, are followed
+    /// there and back as the copies they are (Gen5SingleLaneAnalysis.Spills.cs) instead of counting as a use of another lane.
+    /// SHARPEMU_MSL_PIXEL_LANE_SPILLS=0 keeps the ballots in every program that parks one.</summary>
+    public bool PixelLaneSpills { get; init; } = true;
+
+    /// <summary>For both of these, a mask read as a number is no reason to keep the ballots when nothing asks for what is made
+    /// of it. SHARPEMU_MSL_PIXEL_UNREAD_MASKS=0 judges every read.</summary>
+    public bool PixelUnreadMasks { get; init; } = true;
+
+    /// <summary>With <see cref="PixelLaneBits"/>, a scalar instruction that reads a mask as a number gets a ballot of its own, and
+    /// the rest of the program keeps the lane's bits. SHARPEMU_MSL_PIXEL_MASK_NUMBERS=0 keeps the ballots in these
+    /// programs.</summary>
+    public bool PixelMaskNumbers { get; init; } = true;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -679,6 +693,9 @@ public sealed record Gen5MslCodegenOptions(
             _ => Gen5MslLabelledFlow.AsLastResort,
         },
         PixelLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_LANE_BITS") != "0",
+        PixelLaneSpills = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_LANE_SPILLS") != "0",
+        PixelMaskNumbers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_MASK_NUMBERS") != "0",
+        PixelUnreadMasks = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_UNREAD_MASKS") != "0",
         SinglePixelLanes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_SINGLE_LANE") != "0",
         ShaderClockWideStep = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHADER_CLOCK_STEP") != "0",
         PerLoopStepCounters = Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS_PER_LOOP") != "0",
