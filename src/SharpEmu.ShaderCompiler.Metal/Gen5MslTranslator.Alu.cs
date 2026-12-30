@@ -355,6 +355,8 @@ public static partial class Gen5MslTranslator
                 "VExpF32" => FloatResult(instruction, FlushToSignedZeroF32($"fast::exp2(sharpemu_flush_f32_denorm({F(instruction, 0)}))")),
                 // GCN sin/cos take revolutions; reduce to turns first (sharpemu_trig_turns_f32), then
                 // mirror the SPIR-V Tau prescale. Only sine keeps the sign of a zero input.
+                "VSinF32" when TakesHalfTurnTrig => HalfTurnTrig(instruction, "sinpi"),
+                "VCosF32" when TakesHalfTurnTrig => HalfTurnTrig(instruction, "cospi"),
                 "VSinF32" => InvalidNanF32Result(instruction, "sin", cycle: "false"),
                 "VCosF32" => InvalidNanF32Result(instruction, "cos", cycle: "true"),
                 "VLdexpF32" =>
@@ -3256,6 +3258,17 @@ public static partial class Gen5MslTranslator
         /// infinity) is 0xFFC00000, which RDNA2 ISA 12.8 gives in its functional examples
         /// (V_SQRT_F32(0xff800000) => 0xffc00000, likewise V_RSQ, V_LOG, V_SIN, V_COS); Metal's NaN
         /// is positive. A NaN operand passes through. Sin and cos reduce the operand to one cycle first.</summary>
+        private bool TakesHalfTurnTrig => _options.HalfTurnTrig && _options.NativeFloatEdges && TradesExactFloats;
+
+        // The Metal functions take half turns and reduce them. The whole turns go first all the same: twice a number of 2^127 or
+        // more is an infinity, whose sine is a NaN. The difference is exact, 0 for a number without a fraction, NaN for an
+        // infinity.
+        private string HalfTurnTrig(Gen5ShaderInstruction instruction, string function)
+        {
+            var turns = Temp("float", F(instruction, 0));
+            return FloatResult(instruction, $"{function}(2.0f * ({turns} - rint({turns})))");
+        }
+
         private string InvalidNanF32Result(Gen5ShaderInstruction instruction, string function, string? cycle = null)
         {
             if (cycle is null && _options.NativeFloatEdges)

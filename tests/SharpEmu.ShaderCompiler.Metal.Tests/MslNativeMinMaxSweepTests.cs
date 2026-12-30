@@ -234,7 +234,7 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
     public void PlainFunctionsGiveTheGuardedResults(string assembly, uint[] operation, int ulps)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, new Gen5MslCodegenOptions { HalfTurnTrig = false }), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error, new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
         var body = plain.Source.Split("kernel void")[1];
         Assert.DoesNotContain("sharpemu_flush_f32_denorm(", body, StringComparison.Ordinal);
@@ -278,6 +278,66 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
             }
         }
     }
+
+    // V_SIN_F32 and V_COS_F32 as sinpi and cospi of the fraction of a turn: at least as close to the sine as the guarded form is, for turns
+    // of every size, exact at the quarter turns, and a NaN of an infinity.
+    [Theory]
+    [InlineData("v_sin_f32 v4, v1", 0x7E086B01u, "sinpi(2.0f * (", false)]
+    [InlineData("v_cos_f32 v4, v1", 0x7E086D01u, "cospi(2.0f * (", true)]
+    public void HalfTurnTrigIsAsExactAsTheReducedForm(string assembly, uint word, string call, bool cosine)
+    {
+        var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture([word]), localSizeX: Lanes);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var half, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var reduced, out error, new Gen5MslCodegenOptions { HalfTurnTrig = false }), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guest, out error, new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
+        Assert.Contains(call, half.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain(call, reduced.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain(call, guest.Source, StringComparison.Ordinal);
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            output.WriteLine("Numerical execution requires the exclusive Metal device gate.");
+            return;
+        }
+
+        var state = 0x12345678u;
+        var worst = 0.0;
+        for (var run = 0; run < 16; run++)
+        {
+            var buffer = new byte[4 * Lanes * sizeof(uint)];
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                state = state * 1664525u + 1013904223u;
+                // Special values, every quarter turn around zero, then numbers of every exponent and turns of growing size.
+                var input = run == 0 && lane < Values.Length ? Values[lane]
+                    : run == 0 ? BitConverter.SingleToUInt32Bits((lane - 512) * 0.25f)
+                    : run % 2 == 0 ? state : BitConverter.SingleToUInt32Bits((int)state / 2147483648f * (1 << run));
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(lane * 4), input);
+            }
+
+            var actual = Execute(half, buffer);
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                var input = BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(lane * 4));
+                var got = BinaryPrimitives.ReadSingleLittleEndian(actual.AsSpan((3 * Lanes + lane) * 4));
+                if (!float.IsFinite(input))
+                {
+                    Assert.True(float.IsNaN(got), $"{assembly} input={input}: {got}");
+                    continue;
+                }
+
+                var turns = input - Math.Round((double)input);
+                var want = cosine ? Math.Cos(turns * 2 * Math.PI) : Math.Sin(turns * 2 * Math.PI);
+                worst = Math.Max(worst, Math.Abs(want - got));
+                Assert.True(Math.Abs(want - got) <= TrigError, $"{assembly} input={input}: {got}, not {want}");
+                Assert.True(turns * 4 != Math.Round(turns * 4) || got == (float)Math.Round(want), $"{assembly} input={input}: {got}");
+            }
+        }
+
+        output.WriteLine($"{assembly}: worst error {worst:G3}");
+    }
+
+    // 1.3e-7 over four million turns; the reduced form is up to 2.2e-7 off.
+    private const double TrigError = 1.5e-7;
 
     // Two halves packed toward zero: a normal one is the guarded form's, a smaller one within its last step.
     [Fact]

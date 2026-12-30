@@ -250,6 +250,13 @@ public sealed record Gen5MslCodegenOptions(
     /// (Gen5MslTranslator.LeanEntry.cs). SHARPEMU_MSL_LEAN_ENTRY=0 emits both as before.</summary>
     public bool LeanComputeEntry { get; init; } = true;
 
+    /// <summary>V_SIN_F32 and V_COS_F32 as sinpi and cospi of the operand's fraction of a turn, without tests around them, in
+    /// the programs <see cref="NativeFloatEdges"/> takes the native log2 in. Over all 2^32 inputs on an M4 the results are NaN for
+    /// the same ones and at most 2.2e-7 from the other form's; a sample against double precision is at most 1.3e-7 off, the
+    /// other form 2.2e-7.
+    /// SHARPEMU_MSL_HALF_TURN_TRIG=0 reduces the operand to one turn first.</summary>
+    public bool HalfTurnTrig { get; init; } = true;
+
     /// <summary>The fast path of a formatted load tests with one comparison that its run of dwords is aligned and inside the
     /// binding (Gen5MslTranslator.RunTests.cs). SHARPEMU_MSL_ROTATED_RUN_TESTS=0 makes the three tests.</summary>
     public bool RotatedRunTests { get; init; } = true;
@@ -607,6 +614,7 @@ public sealed record Gen5MslCodegenOptions(
                 ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         RunningLaneSwizzles = Environment.GetEnvironmentVariable("SHARPEMU_MSL_RUNNING_LANE_SWIZZLES") != "0",
+        HalfTurnTrig = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_TURN_TRIG") != "0",
         RotatedRunTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ROTATED_RUN_TESTS") != "0",
         LeanComputeEntry = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LEAN_ENTRY") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
