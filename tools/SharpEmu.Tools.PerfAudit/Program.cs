@@ -17,6 +17,7 @@ if (args.Contains("--quick")) { Harness.Runs = 3; Harness.TargetRunMs = 60; Harn
 
 if (filter == "prewarm") { LoadBenches.Run(args); return; }
 if (filter == "frame") { FrameBenches.Run(args); return; }
+if (filter == "front") { FrontBenches.Run(); return; }
 if (filter == "files") { FileBenches.Run(args); return; }
 if (filter == "smoke") RigBenches.Smoke();
 if (On("pm4")) Pm4Benches.Run();

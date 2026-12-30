@@ -87,13 +87,13 @@ internal sealed class AcmArrayMemory : ICpuMemory
         Compares++;
         ComparedBytes += expected.Length;
         equal = XorCompare
-            ? SharpEmu.Core.Memory.GuestBytesCompare.Equal(Storage.AsSpan(offset, expected.Length), expected)
+            ? SharpEmu.HLE.GuestMemory.GuestBytesCompare.Equal(Storage.AsSpan(offset, expected.Length), expected)
             : Storage.AsSpan(offset, expected.Length).SequenceEqual(expected);
         return true;
     }
 
     /// <summary>
-    /// Benches only: compare with the guest memory's kernel (<see cref="SharpEmu.Core.Memory.GuestBytesCompare"/>)
+    /// Benches only: compare with the guest memory's kernel (<see cref="SharpEmu.HLE.GuestMemory.GuestBytesCompare"/>)
     /// instead of SequenceEqual, to measure what it saves the reverb.
     /// </summary>
     public bool XorCompare { get; set; }

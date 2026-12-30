@@ -635,6 +635,28 @@ public sealed unsafe partial class SharedBackingViews : IDisposable, ICpuMappedC
         }
     }
 
+    // TryReadSingleView with the bytes compared where they lie instead of copied out: false, with nothing compared, for
+    // whatever that read leaves to the locked path.
+    public bool TryCompareSingleView(ulong address, ReadOnlySpan<byte> expected, out bool equal)
+    {
+        equal = false;
+        if (!TryAccessSingleView(address, (ulong)expected.Length, out var source))
+        {
+            return false;
+        }
+
+        try
+        {
+            _singleCopy?.BeforeRead(source - AliasBase, (ulong)expected.Length);
+            equal = GuestBytesCompare.Equal(new ReadOnlySpan<byte>((void*)source, expected.Length), expected);
+            return true;
+        }
+        finally
+        {
+            ExitAliasAccess();
+        }
+    }
+
     // SHARPEMU_SINGLE_VIEW_WRITE_FASTPATH=0 restores the old bail on managed-write-enrolled
     // backings (every macOS backing), sending every such write through the PVM-locked
     // TryWriteBacking path. Read once; for bisecting a regression without a rebuild.
