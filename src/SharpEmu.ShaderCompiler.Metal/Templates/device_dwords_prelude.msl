@@ -39,9 +39,10 @@ __attribute__((noinline)) static uint4 sharpemu_load_device_dwords_apart(
     return result;
 }
 
+// on: the lane performs the load.
 template <int N>
 {{device_address_linkage}} uint4 sharpemu_load_device_dwords(
-    device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, ulong base, ulong size, uint offset)
+    device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, bool on, ulong base, ulong size, uint offset)
 {
     // Bytes of the V# from the first dword on, less three: a dword at distance d is in range where d is below it. An offset
     // less than 16 bytes from 2^32 has dwords that wrap to the V#'s start.
@@ -49,9 +50,9 @@ template <int N>
     uint left = subsat(subsat(bytes.y != 0u ? 0xFFFFFFFFu : bytes.x, 3u), offset);
     bool wraps = offset >= 0xFFFFFFF0u;
     bool good = false;
-    device const uint* span = sharpemu_device_dword_span(ranges, (base + (ulong)offset) & {{word_mask}}, N * 4u, (left != 0u) & !wraps, good);
+    device const uint* span = sharpemu_device_dword_span(ranges, (base + (ulong)offset) & {{word_mask}}, N * 4u, on & (left != 0u) & !wraps, good);
     uint4 result = select(uint4(0u), sharpemu_read_dword_span<N>(span), uint4(0u, 4u, 8u, 12u) < (good ? left : 0u));
-    if ((wraps | (left != 0u)) & !good)
+    if (on & (wraps | (left != 0u)) & !good)
     {
         result = sharpemu_load_device_dwords_apart(ranges, range_count, faults, fault_words, base, size, offset, N);
     }

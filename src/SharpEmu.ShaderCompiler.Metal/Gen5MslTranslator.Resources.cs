@@ -1872,7 +1872,7 @@ public static partial class Gen5MslTranslator
                         deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
                         if (sharesRun)
                         {
-                            scalarRun = DeviceDescriptorDwords(deviceDescriptor.Value, descriptorOffset, deviceRun.Count);
+                            scalarRun = DeviceDescriptorDwords(deviceDescriptor.Value, descriptorOffset, deviceRun.Count, perLane: false);
                             value = Temp("uint", $"{scalarRun}[0]");
                         }
                         else

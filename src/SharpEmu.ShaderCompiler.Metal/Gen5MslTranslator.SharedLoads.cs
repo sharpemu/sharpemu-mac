@@ -30,14 +30,19 @@ public static partial class Gen5MslTranslator
 
         private const string DeviceTableArguments = "sharpemu_ranges, sharpemu_range_count, sharpemu_faults, sharpemu_fault_words";
 
+        private string LaneIsOn => _execKnownFull ? "true" : "exec";
+
         private bool SharesDeviceLoadTests(bool glc) =>
             _options.SharedLoadTests && _options.FlatDeviceAddresses && !glc && !IsPersistentThreadsKernel();
 
-        /// <summary>The dwords of a scalar load from <paramref name="byteOffset"/> on, at most four, as a uint4.</summary>
-        private string DeviceDescriptorDwords((string Base, string Size, string Stride) descriptor, string byteOffset, int count)
+        /// <summary>The dwords of a scalar load from <paramref name="byteOffset"/> on, at most four, as a uint4.
+        /// <paramref name="perLane"/>: as for DeviceDescriptorWord, only the lanes EXEC has on perform it.</summary>
+        private string DeviceDescriptorDwords((string Base, string Size, string Stride) descriptor, string byteOffset, int count, bool perLane)
         {
             _usesDeviceDwords = true;
-            return Temp("uint4", $"sharpemu_load_device_dwords<{count}>({DeviceTableArguments}, {descriptor.Base}, {descriptor.Size}, {byteOffset})");
+            return Temp(
+                "uint4",
+                $"sharpemu_load_device_dwords<{count}>({DeviceTableArguments}, {(perLane ? LaneIsOn : "true")}, {descriptor.Base}, {descriptor.Size}, {byteOffset})");
         }
 
         /// <summary>The dwords of a vector load, as a uint4; <paramref name="offset"/> is the first one's unswizzled offset.</summary>
@@ -54,7 +59,7 @@ public static partial class Gen5MslTranslator
             _usesDeviceDwords = _usesDeviceElementDwords = true;
             return Temp(
                 "uint4",
-                $"sharpemu_load_device_element<{count}>({DeviceTableArguments}, {(_execKnownFull ? "true" : "exec")}, {descriptor.Base}, {descriptorWord3}, " +
+                $"sharpemu_load_device_element<{count}>({DeviceTableArguments}, {LaneIsOn}, {descriptor.Base}, {descriptorWord3}, " +
                 $"{index}, {records}, {soffset}, {descriptor.Stride}, {indexStride}, {offset})");
         }
 

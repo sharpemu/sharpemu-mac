@@ -29,7 +29,6 @@ static inline uint sharpemu_element_limit(uint word3, uint index, uint records, 
     return ((word3 >> 12u) & 0x7Fu) != 0u ? limit : 0u;
 }
 
-// on: EXEC has the lane on.
 template <int N>
 {{device_address_linkage}} uint4 sharpemu_load_device_element(
     device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words,
