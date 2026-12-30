@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using System.Reflection;
 using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.Libs.Gpu.Images;
@@ -38,7 +39,7 @@ public sealed class LodCounterIdSceneTests(ITestOutputHelper output) : SceneTest
     [InlineData(false, true)]
     public void EveryDrawCountsIntoTheIdItsTextureHoldsNow(bool current, bool packets)
     {
-        var (recorded, ids) = (ResourceMaterializer.RecordMipStatistics, MetalRenderHost.CurrentLodCounterIds);
+        var (recorded, ids) = (ResourceMaterializer.RecordMipStatistics, LiveSwitches.LodCurrentIds.Value);
         var latch = typeof(MipStatistics).GetField("s_titleUsesCounters", BindingFlags.Static | BindingFlags.NonPublic)!;
         var latched = latch.GetValue(null);
         try
@@ -49,7 +50,7 @@ public sealed class LodCounterIdSceneTests(ITestOutputHelper output) : SceneTest
             using var rig = CreateRig();
             if (rig is null) return;
             ResourceMaterializer.RecordMipStatistics = true;
-            MetalRenderHost.CurrentLodCounterIds = current;
+            LiveSwitches.LodCurrentIds.SetNow(current ? 1 : 0);
             rig.Host.DrawPacketsEnabled = packets;
             var image = rig.ColorTarget(Edge, Edge, 4);
             rig.Memory.Write<uint>(image, Enumerable.Repeat(0xFF336699u, (int)(Edge * Edge)).ToArray());
@@ -95,7 +96,8 @@ public sealed class LodCounterIdSceneTests(ITestOutputHelper output) : SceneTest
         }
         finally
         {
-            (ResourceMaterializer.RecordMipStatistics, MetalRenderHost.CurrentLodCounterIds) = (recorded, ids);
+            ResourceMaterializer.RecordMipStatistics = recorded;
+            LiveSwitches.LodCurrentIds.SetNow(ids);
             latch.SetValue(null, latched);
         }
     }

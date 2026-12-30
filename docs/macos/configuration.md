@@ -635,6 +635,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_METAL_V2_COMMIT_WHEN_GPU_DRY` | `0`, `1` | None needed: decided at each draw or dispatch. |
 | `SHARPEMU_METAL_V2_COMMIT_WANTED_WHEN_GPU_DRY` | `0`, `1`, `2` | None needed: decided at each look at a flushed buffer. |
 | `SHARPEMU_METAL_V2_SUBMISSION_BUFFERS_AFTER_PRESENT` | `0`, `1` | None needed: decided at each submission that begins. |
+| `SHARPEMU_METAL_V2_LOD_CURRENT_IDS` | `0`, `1` | None needed: decided at each bind. |
 | `SHARPEMU_METAL_V2_EAGER_WRITE_FENCES` | `0`, `1` | None needed: decided at each recorded write. |
 | `SHARPEMU_METAL_V2_OCCLUSION_SUMS_ON_USE` | `0`, `1` | None needed: decided as each pass ends. After `1` the counts of a guest that has used a counter go on. |
 | `SHARPEMU_METAL_V2_GPU_DRY_MIN_COMMANDS`, `SHARPEMU_METAL_V2_GPU_DRY_MIN_US` | `1` to `100000` | None needed: read at each draw or dispatch. |

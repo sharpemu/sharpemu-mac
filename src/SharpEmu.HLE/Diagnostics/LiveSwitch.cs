@@ -405,6 +405,10 @@ public static class LiveSwitches
     // (MetalRenderHost.WriteFences.cs).
     public static readonly LiveSwitch EagerWriteFences = Add(Flag("SHARPEMU_METAL_V2_EAGER_WRITE_FENCES"));
 
+    // A draw counts into the LOD counter its texture names now, not when its cached descriptors were built
+    // (MetalRenderHost.LodStatistics.cs).
+    public static readonly LiveSwitch LodCurrentIds = Add(Flag("SHARPEMU_METAL_V2_LOD_CURRENT_IDS"));
+
     // Occlusion counts are added up from the guest's first use of a counter on (MetalRenderHost.Occlusion.cs).
     public static readonly LiveSwitch OcclusionSumsOnUse = Add(Flag("SHARPEMU_METAL_V2_OCCLUSION_SUMS_ON_USE"));
 
