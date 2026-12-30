@@ -405,7 +405,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public Func<ShaderStageResources, Exception?>? PreparationFailure { get; set; }
 
-    public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+    public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         Assert.NotEqual(0, PreparationDepth);
         if (PreparationFailure?.Invoke(stage) is { } failure)

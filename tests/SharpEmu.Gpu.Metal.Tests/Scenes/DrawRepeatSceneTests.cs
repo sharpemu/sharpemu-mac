@@ -190,12 +190,15 @@ public sealed partial class DrawRepeatSceneTests(ITestOutputHelper output) : Sce
 
     private static readonly Regex CounterPattern = new(@"(?<name>[a-z_]+)=(?<value>\d+)", RegexOptions.Compiled);
 
+    // What an arm refusal is made of (arm_stores_by, arm_emission_by): its names are those of refusals too.
+    private static readonly Regex SplitPattern = new(@"arm_[a-z]+_by=\([^)]*\)", RegexOptions.Compiled);
+
     // The DrawRepeat counters since the last take: repeated, candidates and each refusal by name.
     private Dictionary<string, long> TakeCounters(string what)
     {
         var report = DrawRepeat.TakeReport();
         Output.WriteLine($"{what}: {report}");
-        return CounterPattern.Matches(report).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
+        return CounterPattern.Matches(SplitPattern.Replace(report, string.Empty)).ToDictionary(match => match.Groups["name"].Value, match => long.Parse(match.Groups["value"].Value));
     }
 
     private sealed class RepeatMode : IDisposable

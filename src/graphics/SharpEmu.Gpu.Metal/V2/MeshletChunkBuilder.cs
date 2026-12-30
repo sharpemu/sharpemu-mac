@@ -9,9 +9,11 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <summary>
 /// Builds the meshlets of an index range that is large and changes every frame on several threads: the triangle list is
 /// split into chunks at triangle boundaries, each chunk is built like a range of its own (<see cref="MeshletBuilder"/>),
-/// and <see cref="CopyTo"/> joins them in index order. The triangles and their order are those of one build; only the
-/// last meshlet of each chunk may be emptier than it would have been. Where the chunks lie depends on the length of the
-/// range alone, never on which thread was there first, so the same bytes give the same words every time.
+/// and <see cref="CopyTo"/> joins them in index order. The triangles and their order, and so the pixels, are those of a
+/// build by one thread; the words are not: each chunk closes its last meshlet, so there are up to (chunks - 1) more
+/// meshlets, and those behind the first chunk may begin at other triangles. Where the chunks lie depends on the
+/// length of the range alone, never on which thread was there first or how many there are, so every build in chunks gives
+/// the same bytes the same words.
 /// </summary>
 /// <remarks>One thread builds and copies at a time (the GPU worker). A chunk's scratch is touched by the thread that took the
 /// chunk, until the crew has said that all are done.</remarks>
@@ -50,7 +52,7 @@ internal sealed class MeshletChunkBuilder
     /// <summary>How many of the last build's chunks other threads built.</summary>
     public int HelpedChunks => _helpedChunks;
 
-    /// <summary>The CPU time other threads spent on the last build's chunks.</summary>
+    /// <summary>The CPU time other threads spent building the last build's chunks.</summary>
     public long HelperNanoseconds => _helperNanoseconds;
 
     public uint MeshletCount { get; private set; }

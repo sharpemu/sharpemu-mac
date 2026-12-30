@@ -278,7 +278,7 @@ internal sealed partial class ShaderPipelineCache
                 break;
             case ResolveDelta.VerifyOutcome.Differs:
                 var message = $"[GPU][RESOLVE_DELTA] verify mismatch {difference} vs=0x{banks.Shader.Vertex.ExportAddress:X16} " +
-                    $"ps=0x{banks.Shader.Pixel.Address:X16} base={last.Index}.";
+                    $"ps=0x{banks.Shader.Pixel.Address:X16} base={last.Name}.";
                 Console.Error.WriteLine(message);
                 throw GpuFatal.VerifyFailed(message);
         }

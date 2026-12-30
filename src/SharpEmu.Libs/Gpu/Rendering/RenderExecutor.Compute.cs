@@ -44,7 +44,7 @@ public sealed partial class RenderExecutor
 
         var computeProgram = _pipelines.PrepareComputeProgramAhead(compute, dispatchInitiator, groupsX, groupsY, groupsZ);
         if (!computeProgram.Available || computeProgram.Consumed || !computeProgram.Program.IsValid ||
-            computeProgram.Input.Stage.Program is null)
+            computeProgram.Input.StageRef.Program is null)
         {
             return;
         }
@@ -272,7 +272,7 @@ public sealed partial class RenderExecutor
         }
 
         var input = computeProgram.Input;
-        var program = input.Stage.Program ?? throw _host.Fatal($"The compute program is missing: shader=0x{compute.Address:X16}.");
+        var program = input.StageRef.Program ?? throw _host.Fatal($"The compute program is missing: shader=0x{compute.Address:X16}.");
         if (indirectArgumentsAddress != 0 && program.SpillsLocalDataShare)
         {
             // A program whose LDS is in device memory binds a slot for each group it runs at once, so its host needs the
@@ -390,7 +390,7 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        var hasStorageWrites = HasBufferWrites(input.Stage);
+        var hasStorageWrites = HasBufferWrites(input.StageRef);
         foreach (var image in program.Images)
         {
             hasStorageWrites |= image.Written && image.Class == ImageResourceClass.Storage;
@@ -407,7 +407,7 @@ public sealed partial class RenderExecutor
         record.HasStorageWrites = hasStorageWrites;
         if (RenderPhaseProfile.Enabled)
         {
-            var resources = input.Stage.Resources;
+            var resources = input.StageRef.Resources;
             Diagnostics.DispatchRunTally.NoteResolved(computeProgram.Program.Id, resources.Images, resources.Samplers, program.Bindings?.UsesTableBlock == true,
                 program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null,
                 record.MetadataClearCount != 0 || record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
@@ -558,7 +558,7 @@ public sealed partial class RenderExecutor
     {
         if (!computeProgram.Available || computeProgram.Consumed || computeProgram.ImageCopy is not null ||
             computeProgram.KnownWrite is not null || !computeProgram.Program.IsValid ||
-            computeProgram.Input.Stage.Program is not { } program || program.Bindings is { CallTargetCount: not 0 } ||
+            computeProgram.Input.StageRef.Program is not { } program || program.Bindings is { CallTargetCount: not 0 } ||
             (!indirect && (groupsX == 0 || groupsY == 0 || groupsZ == 0)))
         {
             return false;
@@ -616,7 +616,7 @@ public sealed partial class RenderExecutor
         }
 
         var input = computeProgram.Input;
-        var program = input.Stage.Program ?? throw _host.Fatal($"The compute program is missing: shader=0x{compute.Address:X16}.");
+        var program = input.StageRef.Program ?? throw _host.Fatal($"The compute program is missing: shader=0x{compute.Address:X16}.");
         if (program.Bindings is { CallTargetCount: not 0 })
         {
             if (!serialOnly)
@@ -663,7 +663,7 @@ public sealed partial class RenderExecutor
             groupsZ = GroupsFromThreads(groupsZ, compute.ThreadsZ);
         }
 
-        var hasStorageWrites = HasBufferWrites(input.Stage);
+        var hasStorageWrites = HasBufferWrites(input.StageRef);
         foreach (var image in program.Images)
         {
             hasStorageWrites |= image.Written && image.Class == ImageResourceClass.Storage;
@@ -911,8 +911,8 @@ public sealed partial class RenderExecutor
     // characters and army failed every depth-equal base pass draw).
     private void DecodeMetadataClear(ComputeInputInfo input, ResolvedDispatch record)
     {
-        var program = input.Stage.Program!;
-        var resources = input.Stage.Resources;
+        var program = input.StageRef.Program!;
+        var resources = input.StageRef.Resources;
         if (resources.Buffers.Length != program.Buffers.Length)
         {
             throw _host.Fatal($"The compute buffer count does not match the program: descriptors={resources.Buffers.Length} program={program.Buffers.Length}.");
@@ -954,8 +954,8 @@ public sealed partial class RenderExecutor
     {
         const uint ZMask = 0xF;
         const uint IdentitySelects = 4 | (5 << 3) | (6 << 6) | (7 << 9);
-        var program = input.Stage.Program!;
-        var userData = input.Stage.Resources.UserData;
+        var program = input.StageRef.Program!;
+        var userData = input.StageRef.Resources.UserData;
         if (program.HtileMaskedFill is not { } fill || program.UserDataBase != 0 ||
             fill.GroupScalarRegister != (uint)input.WorkgroupRegister || !input.GroupIdX || input.GroupIdY || input.GroupIdZ ||
             input.ThreadsX != ImageClearWaveSize || input.ThreadsY != 1 || input.ThreadsZ != 1 || groupsY != 1 || groupsZ != 1 ||
@@ -994,8 +994,8 @@ public sealed partial class RenderExecutor
     // value the program moves from a constant (a DCC or CMask clear code).
     private ComputeImageClear? TryDecodeConstantFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ)
     {
-        var program = input.Stage.Program ?? throw _host.Fatal("The compute stage has no program.");
-        var resources = input.Stage.Resources;
+        var program = input.StageRef.Program ?? throw _host.Fatal("The compute stage has no program.");
+        var resources = input.StageRef.Resources;
         if (program.ConstantStoreValue is not { } value ||
             program.Buffers.Length != 1 || resources.Buffers.Length != 1 || resources.Buffers[0].Length != 4 ||
             program.Images.Length != 0 || program.SamplerCount != 0 || program.UsesDeviceAddresses)
@@ -1046,8 +1046,8 @@ public sealed partial class RenderExecutor
     // with s_buffer_load_dword from a one-record constant buffer, at its global thread index.
     private ComputeImageClear? TryDecodeLoadedValueFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ)
     {
-        var program = input.Stage.Program ?? throw _host.Fatal("The compute stage has no program.");
-        var resources = input.Stage.Resources;
+        var program = input.StageRef.Program ?? throw _host.Fatal("The compute stage has no program.");
+        var resources = input.StageRef.Resources;
         if (program.Buffers.Length != 2 || resources.Buffers.Length != 2 || program.Images.Length != 0 || program.SamplerCount != 0 ||
             program.UsesDeviceAddresses || resources.Images.Length != 0 || resources.Samplers.Length != 0 ||
             resources.Buffers[0].Length != 4 || resources.Buffers[1].Length != 4)
@@ -1093,8 +1093,8 @@ public sealed partial class RenderExecutor
 
     private ComputeImageClear? TryDecodeUserDataFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
-        var program = input.Stage.Program ?? throw _host.Fatal("The compute stage has no program.");
-        var resources = input.Stage.Resources;
+        var program = input.StageRef.Program ?? throw _host.Fatal("The compute stage has no program.");
+        var resources = input.StageRef.Resources;
         if (program.Buffers.Length != 1 || resources.Buffers.Length != 1 || program.Images.Length != 0 || program.SamplerCount != 0 ||
             program.UsesDeviceAddresses || resources.Images.Length != 0 || resources.Samplers.Length != 0)
         {
@@ -1152,13 +1152,13 @@ public sealed partial class RenderExecutor
     // Anything else, including a fill of plain buffer memory, runs as the guest wrote it.
     private ConstantFillCandidate? DecodeConstantFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ)
     {
-        var program = input.Stage.Program!;
+        var program = input.StageRef.Program!;
         if (program.ConstantFill is not { } fill || program.UserDataBase != 0)
         {
             return null;
         }
 
-        var userData = input.Stage.Resources.UserData;
+        var userData = input.StageRef.Resources.UserData;
         if (fill.GroupScalarRegister != (uint)input.WorkgroupRegister || !input.GroupIdX || input.GroupIdY || input.GroupIdZ ||
             input.ThreadsX != ImageClearWaveSize || input.ThreadsY != 1 || input.ThreadsZ != 1 || groupsY != 1 || groupsZ != 1 ||
             fill.DestinationScalarResource + 4 > userData.Length || fill.SourceScalarResource + 4 > userData.Length)
@@ -1186,14 +1186,14 @@ public sealed partial class RenderExecutor
 
     internal static HtileDepthClear? DecodeMaskedHtileClear(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
     {
-        if (input.Stage.Program is not { UserDataBase: 0, HtileMaskShader: { } shader } program ||
+        if (input.StageRef.Program is not { UserDataBase: 0, HtileMaskShader: { } shader } program ||
             shader.GroupRegister != input.WorkgroupRegister || !input.GroupIdX || input.GroupIdY || input.GroupIdZ || input.ThreadIdCount < 1 ||
             input.ThreadsX != 64 || input.ThreadsY != 1 || input.ThreadsZ != 1 || groupsY != 1 || groupsZ != 1)
         {
             return null;
         }
 
-        var userData = input.Stage.Resources.UserData;
+        var userData = input.StageRef.Resources.UserData;
         var userCount = Math.Min(program.UserDataCount, (uint)userData.Length);
         if (shader.AddressRegister + 1 >= userCount || shader.KeepRegister >= userCount || shader.ValueRegister >= userCount)
         {
@@ -1226,7 +1226,7 @@ public sealed partial class RenderExecutor
 
     private KernelFillCandidate? DecodeBoundedFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
-        var program = input.Stage.Program!;
+        var program = input.StageRef.Program!;
         if (program.BoundedFill is not { } fill)
         {
             return null;
@@ -1241,7 +1241,7 @@ public sealed partial class RenderExecutor
                 $"local={input.ThreadsX}x{input.ThreadsY}x{input.ThreadsZ} dispatch={groupsX}x{groupsY}x{groupsZ} base={program.UserDataBase}");
         }
 
-        var userData = input.Stage.Resources.UserData;
+        var userData = input.StageRef.Resources.UserData;
         Span<uint> destinationWords = stackalloc uint[4];
         for (var word = 0; word < destinationWords.Length; word++)
         {
@@ -1332,7 +1332,7 @@ public sealed partial class RenderExecutor
 
     private BoundedCopyCandidate? DecodeBoundedCopy(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
-        var program = input.Stage.Program!;
+        var program = input.StageRef.Program!;
         if (program.BoundedCopy is not { } copy || !BoundedCopyEnabled)
         {
             return null;
@@ -1346,7 +1346,7 @@ public sealed partial class RenderExecutor
             return Refuse<BoundedCopyCandidate>(program, $"copy shape dispatch={groupsX}x{groupsY}x{groupsZ} local={input.ThreadsX}x{input.ThreadsY}x{input.ThreadsZ}");
         }
 
-        var userData = input.Stage.Resources.UserData;
+        var userData = input.StageRef.Resources.UserData;
         Span<uint> sourceWords = stackalloc uint[4];
         Span<uint> destinationWords = stackalloc uint[4];
         for (var word = 0; word < 4; word++)

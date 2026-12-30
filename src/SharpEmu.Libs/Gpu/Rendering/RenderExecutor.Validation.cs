@@ -141,13 +141,13 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        if (!pixel.EarlyDepth && !ShaderCompilerWarnings.WasReported(QuadMaskLateDepthWarning) && DrawWritesMemory(pixel.Stage) &&
+        if (!pixel.EarlyDepth && !ShaderCompilerWarnings.WasReported(QuadMaskLateDepthWarning) && DrawWritesMemory(pixel.StageRef) &&
             Pipelines.PixelStageInputResolver.TestsDepthBeforeShader(context.ShaderInterface.DepthShaderControl,
                 context.ShaderInterface.AlphaToMask, pixel.StencilRefExportEnable))
         {
             ShaderCompilerWarnings.WarnOnce(QuadMaskLateDepthWarning,
                 "A draw with a quad mask (PA_SC_AA_MASK) that stores to memory is tested behind its shader, as it writes depth or " +
-                $"leaves out single samples: pixels the depth test hides store too. shader=0x{pixel.Stage.Program?.Hash ?? 0:X16} (reported once).");
+                $"leaves out single samples: pixels the depth test hides store too. shader=0x{pixel.StageRef.Program?.Hash ?? 0:X16} (reported once).");
         }
 
         if ((context.DepthTarget.DepthClearEnabled || context.DepthTarget.StencilClearEnabled) && state.Depth.HasTarget &&

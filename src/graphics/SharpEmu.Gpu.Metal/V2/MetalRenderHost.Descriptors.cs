@@ -311,7 +311,7 @@ internal sealed partial class MetalRenderHost
         _ => throw GpuFatal.Fatal($"The shader stage kind is unknown: stage={kind}."),
     };
 
-    private static ShaderProgramInfo RequireProgram(ShaderStageResources stage)
+    private static ShaderProgramInfo RequireProgram(in ShaderStageResources stage)
     {
         var program = stage.Program ?? throw GpuFatal.Fatal("The stage has no program.");
         if (program.Resources is null || program.Bindings is null)
@@ -514,7 +514,7 @@ internal sealed partial class MetalRenderHost
         _textureMemoStores++;
     }
 
-    public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+    public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         var program = RequireProgram(stage);
         var resources = program.Resources!;
@@ -1097,7 +1097,7 @@ internal sealed partial class MetalRenderHost
 
     // The mapped bytes of a device-address range from its base, 0 when its first byte is not.
     private ulong MappedDeviceAddressBytes(ulong address, ulong size) =>
-        address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1)
+        address == 0 || size == 0 || size > ulong.MaxValue - address || !(IsMappedWhole(address, size) || _memory.CanRead(address, 1))
             ? 0
             : ClampMappedSize(address, size);
 
@@ -1632,7 +1632,7 @@ internal sealed partial class MetalRenderHost
         using (var checkScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.BindingBufferCheck))
         {
             var inRange = requested <= ulong.MaxValue - descriptor.Address;
-            mappedWhole = inRange && _memory.CanRead(descriptor.Address, requested);
+            mappedWhole = inRange && IsMappedWhole(descriptor.Address, requested);
             readable = mappedWhole || (inRange && _memory.CanRead(descriptor.Address, 1));
         }
 
@@ -1788,7 +1788,7 @@ internal sealed partial class MetalRenderHost
     private Func<ulong, bool>? _deviceRangeIsMapped;
 
     // A pointer to an unmapped page resolves to null in the shader, which drops the access.
-    private bool DeviceRangeIsMapped(ulong address) => address != 0 && _memory.CanRead(address, 1);
+    private bool DeviceRangeIsMapped(ulong address) => address != 0 && IsMappedWhole(address, 1);
 
     private void BindDeviceAddressRanges(
         MetalStageBindings stage, ShaderResourceInfo info, ResourceSnapshot snapshot)
