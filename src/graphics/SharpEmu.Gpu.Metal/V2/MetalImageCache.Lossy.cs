@@ -140,7 +140,7 @@ internal sealed partial class MetalImageCache
 
     // A view of the texture's own format (or its sRGB twin) in the order it stores the
     // components needs no usage beyond ShaderRead; any other would end a lossy texture on
-    // its first bind (the same rule as MetalCachedImage.UsageNeededFor).
+    // its first bind (MetalCachedImage.UsageNeededFor keeps the same rule for a lossy texture).
     private bool ViewKeepsLossy(in ImageRequest request)
     {
         if (!_lossyTextures)
