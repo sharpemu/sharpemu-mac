@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Concurrent;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -90,10 +91,9 @@ public static partial class AgcExports
 
         private static void WaitDone(DeferredDispatch deferred)
         {
-            var spinner = new SpinWait();
-            while (!deferred.Done.IsSet && spinner.Count < 200)
+            var spin = new PauseSpin(rounds: 200);
+            while (!deferred.Done.IsSet && spin.Next())
             {
-                spinner.SpinOnce(sleep1Threshold: -1);
             }
 
             deferred.Done.Wait();
@@ -393,10 +393,9 @@ public static partial class AgcExports
                         Process(helper, queued);
                     }
 
-                    var spinner = new SpinWait();
-                    while (Volatile.Read(ref _cursor) != issued && spinner.Count < 100)
+                    var spin = new PauseSpin(rounds: 100);
+                    while (Volatile.Read(ref _cursor) != issued && spin.Next())
                     {
-                        spinner.SpinOnce(sleep1Threshold: -1);
                     }
 
                     while (Volatile.Read(ref _cursor) != issued)
@@ -449,10 +448,9 @@ public static partial class AgcExports
                 {
                     if (!_queue.TryDequeue(out var item))
                     {
-                        var spinner = new SpinWait();
-                        while (spinner.Count < 50 && _queue.IsEmpty)
+                        var spin = new PauseSpin(rounds: 50, idle: true);
+                        while (_queue.IsEmpty && spin.Next())
                         {
-                            spinner.SpinOnce(sleep1Threshold: -1);
                         }
 
                         if (!_queue.TryDequeue(out item))

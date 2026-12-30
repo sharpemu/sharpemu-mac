@@ -46,10 +46,16 @@ internal sealed class MetalCompareCrew : IDisposable
 
         public void WaitForOthers()
         {
-            var spin = new SpinWait();
+            var spin = new PauseSpin(rounds: 100);
+            while (Volatile.Read(ref _left) > 0 && spin.Next())
+            {
+            }
+
+            // A helper that lost its core has to get one back: only now is a yield worth its price.
+            var yielding = new SpinWait();
             while (Volatile.Read(ref _left) > 0)
             {
-                spin.SpinOnce(sleep1Threshold: -1);
+                yielding.SpinOnce(sleep1Threshold: -1);
             }
         }
     }
