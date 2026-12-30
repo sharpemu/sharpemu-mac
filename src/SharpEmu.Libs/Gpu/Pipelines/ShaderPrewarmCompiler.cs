@@ -6,6 +6,19 @@ using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
+/// <summary>Where a recorded compute program's translation is, for a caller that keeps it or already has it.</summary>
+public sealed class PrewarmTranslation
+{
+    /// <summary>The translation's key in the translations folder; null when it has none (the cache is off, a linked record).</summary>
+    public string? Key { get; internal set; }
+
+    /// <summary>
+    /// Ends at the key when the folder has the translation: the program is only decoded and planned (for
+    /// <see cref="ShaderPrewarmList.Prepared"/>), and the compiled shader comes back null.
+    /// </summary>
+    public bool PlanOnly { get; init; }
+}
+
 /// <summary>Compiles a recorded shader through the same shared resource plan as live submissions.</summary>
 public static class ShaderPrewarmCompiler
 {
@@ -20,12 +33,13 @@ public static class ShaderPrewarmCompiler
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
         bool roundingModeRteFloat32 = false,
         // Where the session takes the decoded program and its plan from at first use (ShaderPrewarmList.Prepared).
-        PreparedComputePrograms? prepared = null) =>
+        PreparedComputePrograms? prepared = null, PrewarmTranslation? translation = null) =>
         ShaderProgramCache.TryCompilePrewarm(record, code, compiler, sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, out compiled, out layout, out error,
             hostWave64Supported, hostComputeSubgroup32, imageInt64Atomics, bindlessHeap: bindlessHeap, stableImageLimits: stableImageLimits,
             tableBlocks: tableBlocks, frontendOf: frontendOf, runtimeImageSwizzles: runtimeImageSwizzles,
             nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes,
-            subgroupVotesAsBallots: subgroupVotesAsBallots, roundingModeRteFloat32: roundingModeRteFloat32, prepared: prepared);
+            subgroupVotesAsBallots: subgroupVotesAsBallots, roundingModeRteFloat32: roundingModeRteFloat32, prepared: prepared,
+            translation: translation);
 
     /// <summary>
     /// Translates a recorded graphics program through the shared plan, layout and request builders

@@ -19,6 +19,12 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 public static class TranslationCache
 {
     public static void UseGameFolder(string? folder, string? backend) => TranslationDiskCache.UseGameFolder(folder, backend);
+
+    // What every key of the running game starts with (TranslationDiskCache.KeyPrefix); null while no game named its folder.
+    public static string? KeyPrefix => TranslationDiskCache.Prefix;
+
+    // Whether the folder has an entry of this key. The entry is not read: a damaged one is found, and made again, by its taker.
+    public static bool Holds(string key) => TranslationDiskCache.Holds(key);
 }
 
 // SHARPEMU_TRANSLATION_CACHE=0 turns it off. Each game keeps the programs it translated on disk, so a later session
@@ -171,6 +177,10 @@ internal static class TranslationDiskCache
     }
 
     internal static string? Folder => _folder;
+
+    internal static string? Prefix => _prefix;
+
+    internal static bool Holds(string key) => _folder is { } folder && File.Exists(Path.Combine(folder, key + Extension));
 
     // Entries that were on disk under their key and were not taken (damaged, another format, or refused by the backend);
     // each is translated again and its entry replaced.

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
@@ -4376,12 +4377,13 @@ internal sealed partial class ShaderProgramCache
         bool runtimeImageSwizzles = false,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
         bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false,
-        PreparedComputePrograms? prepared = null)
+        PreparedComputePrograms? prepared = null, PrewarmTranslation? translation = null)
     {
         compiled = null;
         layout = null;
         try
         {
+            var clock = Stopwatch.GetTimestamp();
             IShaderFrontend? frontend = null;
             Gen5ShaderProgram program;
             if (code.FrontendDomain != 0)
@@ -4422,6 +4424,7 @@ internal sealed partial class ShaderProgramCache
 
             if (program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"))
                 throw new InvalidOperationException("The prewarm program has unresolved shader calls.");
+            clock = PrewarmStageClock.Add(PrewarmStageKind.Decode, clock);
             var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, record.Hash, record.UserDataBase, record.UserDataCount,
                 waveSize: record.Info.WaveSize, bindlessNullDescriptors: BindlessNullDescriptors, bindlessHeap: bindlessHeap,
                 // Match LinkProgram's extraction policy; linked plans currently do not use stable image tables.
@@ -4433,6 +4436,7 @@ internal sealed partial class ShaderProgramCache
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords);
+            clock = PrewarmStageClock.Add(PrewarmStageKind.Plan, clock);
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
             var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
@@ -4446,6 +4450,7 @@ internal sealed partial class ShaderProgramCache
                 maxComputeSharedMemoryBytes: maxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
                 nonUniformSampledImageIndexing: nonUniformSampledImageIndexing, roundingModeRteFloat32: roundingModeRteFloat32,
                 fmaFloat16: fmaFloat16);
+            clock = PrewarmStageClock.Add(PrewarmStageKind.Specialize, clock);
             // A linked record compiles without the translation cache. Its session looks the program up under the caller's
             // key, which carries the caller's device record count option; the record keeps only whether the linked plan has
             // counts (it never does), so a store under the key rebuilt below would never be read.
@@ -4470,9 +4475,24 @@ internal sealed partial class ShaderProgramCache
             var key = new ProgramKey(ShaderStage.Compute, record.Hash, record.UserDataCount, record.CodeSize,
                 record.ContinuationAddressOffset, [.. state]);
             var translationKey = TranslationDiskCache.Key(key, record.UserDataBase, specialization, record.PushDataCursor, request);
-            if (!TranslationDiskCache.TryTranslate(compiler, request, translationKey, out compiled, out error) || compiled is null)
+            clock = PrewarmStageClock.Add(PrewarmStageKind.Key, clock);
+            if (translation is not null)
             {
-                return false;
+                translation.Key = translationKey;
+            }
+
+            if (translation is { PlanOnly: true } && translationKey is not null && TranslationDiskCache.Holds(translationKey))
+            {
+                error = string.Empty;
+            }
+            else
+            {
+                var translated = TranslationDiskCache.TryTranslate(compiler, request, translationKey, out compiled, out error);
+                PrewarmStageClock.Add(PrewarmStageKind.Translate, clock);
+                if (!translated || compiled is null)
+                {
+                    return false;
+                }
             }
 
             if (translationKey is not null && frontend is null && (!record.DeviceRecordCounts || DeviceRecordCountPlan.Enabled) && !TranslationDiskCache.AddressInKey)

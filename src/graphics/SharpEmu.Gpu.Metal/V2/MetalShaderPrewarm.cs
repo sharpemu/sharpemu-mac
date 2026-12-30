@@ -416,6 +416,8 @@ internal static class MetalShaderPrewarm
     private static int _runtimeHits;
     private static int _deduplicated;
     private static int _archived;
+    private static ComputePrewarmIndex? _index;
+    private static int _ready;
 
     // SHARPEMU_SHADER_PREWARM_SKIP_ARCHIVED=0 compiles the computes the binary archive holds too.
     private static readonly bool SkipsArchived =
@@ -564,6 +566,15 @@ internal static class MetalShaderPrewarm
         var progressStamp = MetalTranslationCache.Stamp(compiler, device) + "|" + StampPart(typeof(MetalShaderPrewarm));
         var pending = PendingComputes(list, progressStamp, out var resumed);
         var started = Stopwatch.GetTimestamp();
+        var ready = TakeReady(pending, directory, progressStamp, device);
+        if (ready.Count != 0)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Shader prewarm: {ready.Count} of {ready.Count + pending.Count} recorded computes have their translation and " +
+                $"library on disk (checked in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms).");
+            PrepareReady(ready, compiler, device);
+        }
+
         if (pending.Count == 0 && graphics.Count == 0)
         {
             Finish(list, stamp, started);
@@ -1207,6 +1218,7 @@ internal static class MetalShaderPrewarm
         }
 
         list.AppendProgress(stamp, batch);
+        _index?.Flush();
     }
 
     // The translators' code, not their build: every commit gives every assembly a new
@@ -1233,8 +1245,10 @@ internal static class MetalShaderPrewarm
 
     /// <summary>The identity of a compiled module, for the runtime match count: the hash of
     /// its UTF-8 payload, which the shader keeps instead of the payload itself.</summary>
-    public static string Identity(MetalCompiledGuestShader shader) =>
-        shader.PayloadHash.ToString("X16", System.Globalization.CultureInfo.InvariantCulture);
+    public static string Identity(MetalCompiledGuestShader shader) => Identity(shader.PayloadHash);
+
+    private static string Identity(ulong payloadHash) =>
+        payloadHash.ToString("X16", System.Globalization.CultureInfo.InvariantCulture);
 
     /// <summary>
     /// A recorded compute program translated as the live host translates it: the compile flags the host answers
@@ -1245,7 +1259,7 @@ internal static class MetalShaderPrewarm
     /// </summary>
     internal static bool TryCompileCompute(ComputePrewarmRecord record, ShaderCodeCapture code, IGuestGpuBackend compiler,
         SharpEmu.ShaderCompiler.Resources.StableImageDescriptorLimits stableImageLimits, PreparedComputePrograms? prepared,
-        out IGuestCompiledShader? compiled, out string error) =>
+        out IGuestCompiledShader? compiled, out string error, PrewarmTranslation? translation = null) =>
         ShaderPrewarmCompiler.TryCompilePrewarm(
             record,
             code,
@@ -1265,7 +1279,112 @@ internal static class MetalShaderPrewarm
             // As the live dispatch plans it (IShaderPipelineHost.SupportsBindlessHeap): a linked record holds the
             // heap policy it was linked with and is refused under another.
             bindlessHeap: MetalRenderHost.BindlessHeapEnabled,
-            prepared: prepared);
+            prepared: prepared,
+            translation: translation);
+
+    /// <summary>
+    /// Takes the records out of <paramref name="pending"/> whose results an earlier start of this build kept
+    /// (<see cref="ComputePrewarmIndex"/>) and whose translation and library are both still on disk: the prewarm would plan
+    /// each again, find its library archived and compile nothing. The others stay.
+    /// </summary>
+    private static List<(ComputePrewarmRecord Record, ShaderCodeCapture Code, ComputePrewarmResult Result)> TakeReady(
+        List<(ComputePrewarmRecord Record, ShaderCodeCapture Code)> pending, string directory, string stamp, nint device)
+    {
+        if (!ComputePrewarmIndex.Enabled || !SkipsArchived || TranslationCache.KeyPrefix is null ||
+            MetalBinaryArchive.For(device) is not { } archive)
+        {
+            return [];
+        }
+
+        var index = ComputePrewarmIndex.Open(
+            directory, ComputePrewarmIndex.Stamp(stamp + "|" + ComputeHost(MetalStableImageLimits.Of(device))));
+        _index = index;
+        // The archive lists its files on its own thread; before it has, it holds nothing.
+        if (index.Count == 0 || !archive.WaitLoaded(TimeSpan.FromSeconds(10)))
+        {
+            return [];
+        }
+
+        var ready = SplitReady(pending, index, archive.IsStored, TranslationCache.Holds);
+        foreach (var (_, _, result) in ready)
+        {
+            if (_prewarmedShaderIdentities!.TryAdd(Identity(result.SourceHash), 0))
+            {
+                _ready++;
+            }
+            else
+            {
+                _deduplicated++;
+            }
+        }
+
+        return ready;
+    }
+
+    internal static List<(ComputePrewarmRecord Record, ShaderCodeCapture Code, ComputePrewarmResult Result)> SplitReady(
+        List<(ComputePrewarmRecord Record, ShaderCodeCapture Code)> pending, ComputePrewarmIndex index,
+        Func<UInt128, bool> hasLibrary, Func<string, bool> hasTranslation)
+    {
+        var ready = new List<(ComputePrewarmRecord, ShaderCodeCapture, ComputePrewarmResult)>();
+        pending.RemoveAll(item =>
+        {
+            if (!index.TryGet(item.Record, out var result) || !hasLibrary(result.LibraryKey) || !hasTranslation(result.TranslationKey))
+            {
+                return false;
+            }
+
+            ready.Add((item.Record, item.Code, result));
+            return true;
+        });
+        return ready;
+    }
+
+    /// <summary>
+    /// Decodes and plans the ready programs for the session's first use of each (<see cref="ShaderPrewarmList.Prepared"/>) on
+    /// threads of their own at Utility, which the guest does not wait for: until its memory limit is reached, and not the
+    /// programs the session has planned by then. Each comes to its translation's key again, which checks the index.
+    /// </summary>
+    private static void PrepareReady(
+        List<(ComputePrewarmRecord Record, ShaderCodeCapture Code, ComputePrewarmResult Result)> ready, IGuestGpuBackend compiler, nint device)
+    {
+        if (List?.Prepared is not { } prepared) return;
+        var work = new ConcurrentQueue<(ComputePrewarmRecord Record, ShaderCodeCapture Code, ComputePrewarmResult Result)>(ready);
+        var remaining = Math.Max(1, WorkerCount / 2);
+        var started = Stopwatch.GetTimestamp();
+        var planned = 0;
+        _prepareThreads = Enumerable.Range(0, remaining).Select(index => MetalCompileThread.Start(
+            $"SharpEmu shader prepare {index}", SharpEmu.HLE.Host.HostThreadQos.Utility, () =>
+            {
+                while (!_stopping && !prepared.Full && work.TryDequeue(out var item))
+                {
+                    if (prepared.WasMissed(item.Record.Hash, item.Record.CodeSize)) continue;
+                    var learned = ComputePrewarmIndex.LearnedLoads(item.Record.Hash);
+                    var translation = new PrewarmTranslation { PlanOnly = true };
+                    var good = TryCompileCompute(item.Record, item.Code, compiler, MetalStableImageLimits.Of(device), prepared, out _,
+                        out var error, translation);
+                    Interlocked.Increment(ref planned);
+                    // Loads learned meanwhile change the plan, not the index.
+                    if ((!good || translation.Key != item.Result.TranslationKey) &&
+                        learned == ComputePrewarmIndex.LearnedLoads(item.Record.Hash))
+                    {
+                        Console.Error.WriteLine(
+                            $"[LOADER][WARN] Shader prewarm results dropped: cs=0x{item.Record.Hash:X16} is not what they say " +
+                            $"({(good ? "another translation" : error)}); the next start plans every program again.");
+                        _index?.Discard();
+                    }
+                }
+
+                if (Interlocked.Decrement(ref remaining) == 0)
+                {
+                    Console.Error.WriteLine(
+                        $"[LOADER][INFO] Shader prepare done: planned={planned} of {ready.Count} prepared={prepared.Count} " +
+                        $"prepared_mb={prepared.RetainedBytes >> 20} full={(prepared.Full ? 1 : 0)} " +
+                        $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
+                }
+            })).ToArray();
+    }
+
+    private static MetalCompileThread[] _prepareThreads = [];
 
     /// <summary>What the live host answers a compute program's plan and request, as <see cref="TryCompileCompute"/> passes it:
     /// a program predicted under other answers (StaticShaderPlanner) is not the one a dispatch asks for.</summary>
@@ -1289,7 +1408,10 @@ internal static class MetalShaderPrewarm
         nint device,
         bool backgroundLinked = false)
     {
-        if (!TryCompileCompute(record, code, compiler, MetalStableImageLimits.Of(device), List?.Prepared, out var compiled, out var error))
+        var learned = ComputePrewarmIndex.LearnedLoads(record.Hash);
+        var translation = new PrewarmTranslation();
+        if (!TryCompileCompute(record, code, compiler, MetalStableImageLimits.Of(device), List?.Prepared, out var compiled, out var error,
+                translation))
         {
             NoteComputeRefusal(record, error);
             return true;
@@ -1305,6 +1427,12 @@ internal static class MetalShaderPrewarm
         // MSL; about half of Demon's Souls' 1389 recorded computes repeat another one's
         // source, and a cold start compiled each copy again, side by side with the first.
         var identity = Identity(metal);
+        if (translation.Key is { } translationKey)
+        {
+            _index?.Add(record, learned, new ComputePrewarmResult(
+                MetalBinaryArchive.LibraryKey(metal.Shader.Source, metal.Shader.UsesPerVertexInputs), metal.PayloadHash, translationKey));
+        }
+
         if (!_prewarmedShaderIdentities!.TryAdd(identity, 0))
         {
             Interlocked.Increment(ref _deduplicated);
@@ -1317,8 +1445,11 @@ internal static class MetalShaderPrewarm
         // the cost of a front end and a back end per program (a second start of a title
         // compiled every recorded compute once more, behind the guest's first frame for the
         // held ones). The translation above still ran: its source names the file.
-        if (SkipsArchived && MetalBinaryArchive.For(device) is { } archive &&
-            archive.IsStored(MetalBinaryArchive.LibraryKey(metal.Shader.Source, metal.Shader.UsesPerVertexInputs)))
+        var clock = Stopwatch.GetTimestamp();
+        var stored = SkipsArchived && MetalBinaryArchive.For(device) is { } archive &&
+            archive.IsStored(MetalBinaryArchive.LibraryKey(metal.Shader.Source, metal.Shader.UsesPerVertexInputs));
+        PrewarmStageClock.Add(PrewarmStageKind.Archive, clock);
+        if (stored)
         {
             Interlocked.Increment(ref _archived);
             return true;
@@ -1365,7 +1496,7 @@ internal static class MetalShaderPrewarm
         }
         finally
         {
-            var compileSeconds = (Stopwatch.GetTimestamp() - compileStarted) / (double)Stopwatch.Frequency;
+            var compileSeconds = (PrewarmStageClock.Add(PrewarmStageKind.Compile, compileStarted) - compileStarted) / (double)Stopwatch.Frequency;
             if (compileSeconds > 5)
             {
                 Console.Error.WriteLine(
@@ -1487,13 +1618,15 @@ internal static class MetalShaderPrewarm
         var summary =
             $"[LOADER][INFO] Shader prewarm done: compiled={Volatile.Read(ref _compiled)} " +
             $"failed={Volatile.Read(ref _failed)} same_source={Volatile.Read(ref _deduplicated)} " +
-            $"archived={Volatile.Read(ref _archived)} " +
+            $"archived={Volatile.Read(ref _archived)} ready={Volatile.Read(ref _ready)} " +
             $"runtime_first={Volatile.Read(ref _runtimeFirst)} " +
             $"graphics_libraries={Volatile.Read(ref _graphicsCompiled)} graphics_failed={Volatile.Read(ref _graphicsFailed)} " +
             $"graphics_stale={Volatile.Read(ref _graphicsStale)} compute_stale={Volatile.Read(ref _computeStale)} " +
             $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
             $"yielded_ms={Interlocked.Read(ref _yieldedTicks) * 1000 / Stopwatch.Frequency} " +
             $"runtime_compute_modules={runtime.Count} matched={matched} " +
+            // Thread time by stage, all workers together (PrewarmStageClock).
+            $"stage_ms=[{PrewarmStageClock.Summary()}] " +
             // What the session has not used yet of the plans kept for its first uses.
             $"prepared={list.Prepared.Count} prepared_mb={list.Prepared.RetainedBytes >> 20}";
         if (Precompile.HoldsUntilComplete)
@@ -1547,7 +1680,7 @@ internal static class MetalShaderPrewarm
         MetalStaticPrecompile.Stop();
         MetalLibraryPrewarm.Stop();
         MetalDeviceDataLoadsStore.Stop();
-        foreach (var thread in Volatile.Read(ref _threads))
+        foreach (var thread in Volatile.Read(ref _threads).Concat(Volatile.Read(ref _prepareThreads)))
         {
             if (!thread.IsCurrentThread)
             {
