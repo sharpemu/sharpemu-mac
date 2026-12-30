@@ -26,6 +26,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SharpEmu.Tools.PerfAudit" />
     <InternalsVisibleTo Include="SharpEmu.Libs.Tests" />
     <InternalsVisibleTo Include="SharpEmu.GnmMode" />
     <InternalsVisibleTo Include="SharpEmu.Gpu.Vulkan" />

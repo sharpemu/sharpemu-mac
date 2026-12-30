@@ -15,6 +15,10 @@ foreach (var a in args) if (a.StartsWith("--soak=")) E2EBenches.SoakSeconds = do
 if (args.Contains("--allocs")) E2EBenches.TrackAllocations = true;
 if (args.Contains("--quick")) { Harness.Runs = 3; Harness.TargetRunMs = 60; Harness.WarmupMs = 250; }
 
+if (filter == "prewarm") { LoadBenches.Run(args); return; }
+if (filter == "frame") { FrameBenches.Run(args); return; }
+if (filter == "front") { FrontBenches.Run(); return; }
+if (filter == "files") { FileBenches.Run(args); return; }
 if (filter == "smoke") RigBenches.Smoke();
 if (On("pm4")) Pm4Benches.Run();
 if (On("plan")) PlanningBenches.Run();

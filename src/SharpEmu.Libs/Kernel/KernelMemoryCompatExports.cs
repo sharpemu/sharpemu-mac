@@ -5576,7 +5576,7 @@ public static partial class KernelMemoryCompatExports
     // Every mount root a built-in branch can use. Resolution depends on nothing else
     // that changes at runtime (the mount table clears the cache itself), so a memoized
     // answer stays valid exactly as long as this token does.
-    private static string RootConfigurationToken() =>
+    internal static string RootConfigurationToken() =>
         string.Concat(
             Environment.GetEnvironmentVariable("SHARPEMU_APP0_DIR"), "|",
             Environment.GetEnvironmentVariable("SHARPEMU_HOSTAPP_DIR"), "|",
@@ -9305,7 +9305,10 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    private static void InvalidateAprFileSizeCache(string hostPath)
+    /// <summary>
+    /// Forgets the length and existence remembered for a host file: whoever opens one to write, or changes its length, calls this.
+    /// </summary>
+    internal static void InvalidateAprFileSizeCache(string hostPath)
     {
         try
         {

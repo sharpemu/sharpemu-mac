@@ -82,6 +82,7 @@ public sealed partial class ResourceTracker
         _callRecordsEnabled = callRecords;
         _graph = plan.Graph;
         _loopCarriedReads = new LoopCarriedReads(Dependencies);
+        _undefinedOrigins = new ReachableFlags(static value => value.Operands, UndefinedOriginFlags);
         var roots = new List<ScalarValue>();
         foreach (var access in plan.Accesses)
         {
@@ -381,33 +382,41 @@ public sealed partial class ResourceTracker
         word.Kind is ScalarValueKind.ScalarBufferWord or ScalarValueKind.ScalarAddressWord && word.Operands.Length != 0 &&
         word.Operands[0].Operands.Any(handleWord => HasUndefinedOrigin(handleWord, ScalarValueGraph.SystemRegisterOrigin));
 
-    private bool HasUndefinedOrigin(ScalarValue value, string opcodePrefix)
+    // The instructions a descriptor's undefined words are told apart by, as TryGetUndefinedOrigin's opcode starts.
+    private static readonly string[] OriginPrefixes =
+    [
+        "VAdd3U32", "VCvtU32F32", "VRcpIflagF32", "BufferLoadFormat", ScalarValueGraph.SystemRegisterOrigin, "VReadlaneB32", "SAndB32",
+    ];
+
+    private const uint LaneDescriptorOrigins = 0b111;
+
+    private readonly ReachableFlags _undefinedOrigins;
+
+    private uint UndefinedOriginFlags(ScalarValue value)
     {
-        var seen = new HashSet<ScalarValue>();
-        var pending = new Stack<ScalarValue>();
-        pending.Push(value);
-        while (pending.Count != 0)
+        if (value.Kind != ScalarValueKind.Undefined || !_graph.TryGetUndefinedOrigin(value, out var origin))
         {
-            var current = pending.Pop();
-            if (!seen.Add(current))
-            {
-                continue;
-            }
+            return 0;
+        }
 
-            if (current.Kind == ScalarValueKind.Undefined &&
-                _graph.TryGetUndefinedOrigin(current, out var origin) &&
-                origin.Opcode.StartsWith(opcodePrefix, StringComparison.Ordinal))
+        var flags = 0u;
+        for (var index = 0; index < OriginPrefixes.Length; index++)
+        {
+            if (origin.Opcode.StartsWith(OriginPrefixes[index], StringComparison.Ordinal))
             {
-                return true;
-            }
-
-            foreach (var operand in current.Operands)
-            {
-                pending.Push(operand);
+                flags |= 1u << index;
             }
         }
 
-        return false;
+        return flags;
+    }
+
+    private bool HasUndefinedOrigin(ScalarValue value, string opcodePrefix)
+    {
+        var index = Array.IndexOf(OriginPrefixes, opcodePrefix);
+        return index >= 0
+            ? (_undefinedOrigins.Of(value) & (1u << index)) != 0
+            : throw new ArgumentOutOfRangeException(nameof(opcodePrefix), opcodePrefix, "Not one of OriginPrefixes.");
     }
 
     // ---- descriptor sources ----
@@ -768,7 +777,7 @@ public sealed partial class ResourceTracker
     private bool DependsOnLoopCarriedRead(ScalarValue value) => _loopCarriedReads.DependsOn(value);
 
     // A resource-table word stands for the flattened read it names.
-    private IEnumerable<ScalarValue> Dependencies(ScalarValue value) =>
+    private ScalarValue[] Dependencies(ScalarValue value) =>
         value.Kind == ScalarValueKind.ResourceTableWord && value.Payload < (ulong)_plan.TableReads.Count
             ? [_plan.TableReads[(int)value.Payload].Value]
             : value.Operands;
@@ -1378,10 +1387,8 @@ public sealed partial class ResourceTracker
                 access.Handle is { Kind: ScalarValueKind.BufferHandle } writeHandle)
             {
                 var writeSource = MakeSource(writeHandle, 4, false, false, memory.Pc);
-                if (writeSource.Dwords.Any(dword =>
-                    HasUndefinedOrigin(dword, "VAdd3U32") ||
-                    HasUndefinedOrigin(dword, "VCvtU32F32") ||
-                    HasUndefinedOrigin(dword, "VRcpIflagF32")))
+                // VAdd3U32, VCvtU32F32 or VRcpIflagF32 (OriginPrefixes).
+                if (writeSource.Dwords.Any(dword => (_undefinedOrigins.Of(dword) & LaneDescriptorOrigins) != 0))
                 {
                     MarkRuntimeDescriptor(memory, deviceFormatStore);
                     return;

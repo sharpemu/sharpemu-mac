@@ -24,19 +24,17 @@ internal static class MetalTranslationCache
 {
     /// <summary>
     /// What the payload of a translation depends on beyond what TranslationDiskCache keys itself
-    /// (the build of SharpEmu.ShaderCompiler, the request, the shared and SPIR-V SHARPEMU_ switches it lists in
+    /// (the code of SharpEmu.ShaderCompiler, the request, the shared and SPIR-V SHARPEMU_ switches it lists in
     /// TranslationDiskCache.KeyedVariables): the prewarm stamp (the translators' code, the backend, the math mode, the
     /// host's translation switches and every SHARPEMU_ switch the MSL translator reads, Gen5MslTranslationSwitches, the
-    /// device and the OS), the build of the MSL translator (any
-    /// rebuild, as Vulkan keys on its SPIR-V translator's), the build of this assembly (the shader
-    /// type the payload is read into) and the payload's format.
+    /// device and the OS) and the payload's format. No build ids: the backend hands the request to the translator as it is
+    /// and Gen5MslShaderPayload, in the translator's assembly, writes and reads the payload, so a build that changed
+    /// neither translator makes the same payloads, and its first start must not translate every recorded shader again.
     /// </summary>
     internal static string Stamp(IGuestGpuBackend compiler, nint device) =>
         string.Join(
             '|',
             MetalShaderPrewarm.Stamp(compiler, device),
-            typeof(Gen5MslTranslator).Module.ModuleVersionId.ToString("N"),
-            typeof(MetalTranslationCache).Module.ModuleVersionId.ToString("N"),
             "payload=" + Gen5MslShaderPayload.FormatVersion.ToString(CultureInfo.InvariantCulture));
 
     /// <summary>Points both caches at the running game's folders.</summary>

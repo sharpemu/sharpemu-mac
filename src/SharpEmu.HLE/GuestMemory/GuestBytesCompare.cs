@@ -5,17 +5,17 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
-namespace SharpEmu.Core.Memory;
+namespace SharpEmu.HLE.GuestMemory;
 
 /// <summary>
-/// Exact byte-range equality for guest-memory compares (<see cref="PhysicalVirtualMemory.TryCompare(ulong, ReadOnlySpan{byte}, out bool)"/>).
+/// Exact byte-range equality for guest-memory compares (<see cref="SharedBackingViews.TryCompareSingleView"/>).
 /// <see cref="MemoryExtensions.SequenceEqual{T}(ReadOnlySpan{T}, ReadOnlySpan{T})"/> tests a mask after every vector;
 /// on Apple silicon that per-vector test is what costs, so large compares XOR 64-byte runs,
 /// OR the differences into one accumulator and test it once per block. A block ends after
 /// <see cref="FirstBlockBytes"/> and then every <see cref="BlockBytes"/>, so a difference near the start still exits
 /// early. Only Vector128 is used: Vector256 is not hardware accelerated on arm64.
 /// </summary>
-internal static class GuestBytesCompare
+public static class GuestBytesCompare
 {
     /// <summary>
     /// Below this length the compare is SequenceEqual: the accumulating loop needs one whole 64-byte run (measured

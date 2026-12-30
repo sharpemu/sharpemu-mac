@@ -60,6 +60,30 @@ public sealed class MetalShaderPrewarmPendingTests : IDisposable
         Assert.Equal(new ulong[] { 0x1000, 0x2000 }, pending.Select(item => item.Record.Address).Order());
     }
 
+    // With what each record came to kept from an earlier start, only a record whose translation or library is gone is left.
+    [Fact]
+    public void ARecordWithBothItsFilesOnDiskIsReady()
+    {
+        using (var list = Open())
+        {
+            for (var address = 0x1000UL; address <= 0x4000; address += 0x1000) Record(list, address);
+        }
+
+        using var reopened = Open();
+        var index = ComputePrewarmIndex.Open(_directory, "build-a");
+        foreach (var (record, _) in reopened.LoadedComputes().Where(item => item.Record.Address != 0x4000))
+        {
+            index.Add(record, 0, new ComputePrewarmResult(record.Address, record.Address, record.Address.ToString("X64")));
+        }
+
+        var pending = MetalShaderPrewarm.PendingComputes(reopened, "build-a", out _);
+        var ready = MetalShaderPrewarm.SplitReady(pending, index,
+            library => library != 0x2000, translation => translation != 0x3000UL.ToString("X64"));
+
+        Assert.Equal(0x1000UL, Assert.Single(ready).Record.Address);
+        Assert.Equal(new ulong[] { 0x2000, 0x3000, 0x4000 }, pending.Select(item => item.Record.Address).Order());
+    }
+
     [Fact]
     public void AnInterruptedPrewarmResumesWithTheComputesItHadNotFinished()
     {

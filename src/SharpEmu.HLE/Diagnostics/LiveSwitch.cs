@@ -592,6 +592,16 @@ public static class LiveSwitches
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
         ParseOverlayHz, static value => value.ToString(CultureInfo.InvariantCulture)));
 
+    // A thread that waits for another's result spins with pauses instead of yields before it parks; 2: an idle one too (Host.PauseSpin).
+    public static readonly LiveSwitch PauseSpin = Add(new LiveSwitch("SHARPEMU_PAUSE_SPIN", LiveOwner.Immediate, "0..2",
+        ParseCountEnvironment("SHARPEMU_PAUSE_SPIN", Environment.GetEnvironmentVariable("SHARPEMU_PAUSE_SPIN"), unset: 1, most: 2),
+        static text => ParseCount(text, 2), static value => value.ToString(CultureInfo.InvariantCulture)));
+
+    // Guest code is compared with a kept copy where it lies, without the memory's gate (PhysicalVirtualMemory.TryCompare).
+    public static readonly LiveSwitch CompareInPlace = Add(new LiveSwitch("SHARPEMU_COMPARE_IN_PLACE", LiveOwner.Immediate, "0|1",
+        ParseFlagEnvironment("SHARPEMU_COMPARE_IN_PLACE", Environment.GetEnvironmentVariable("SHARPEMU_COMPARE_IN_PLACE")),
+        ParseFlag, static value => value != 0 ? "1" : "0"));
+
     // The ACM reverb runs beside the guest thread that starts its batch instead of in the job call (AcmReverbBatches).
     public static readonly LiveSwitch AcmReverbThread = Add(new LiveSwitch("SHARPEMU_ACM_REVERB_THREAD", LiveOwner.Immediate, "0|1",
         ParseFlagEnvironment("SHARPEMU_ACM_REVERB_THREAD", Environment.GetEnvironmentVariable("SHARPEMU_ACM_REVERB_THREAD")),

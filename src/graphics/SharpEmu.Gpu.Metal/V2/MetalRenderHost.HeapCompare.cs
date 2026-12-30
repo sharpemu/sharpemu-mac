@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -242,7 +243,7 @@ internal sealed partial class MetalRenderHost
             }
 
             var bytes = new ReadOnlySpan<byte>((void*)alias, held.Length);
-            same = bytes.SequenceEqual(held);
+            same = GuestBytesCompare.Equal(bytes, held);
             if (!same)
             {
                 bytes.CopyTo(read);
