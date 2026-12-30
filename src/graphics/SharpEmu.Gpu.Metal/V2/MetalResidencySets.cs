@@ -10,6 +10,37 @@ internal static class MetalResidencySets
 {
     private static readonly nint SelNewSet = MetalNative.Selector("newResidencySetWithDescriptor:error:");
 
+    /// <summary>
+    /// Held around a change of a set and around the calls in which a command buffer looks at the ones it was given. A
+    /// set's methods are not thread safe, and the encoder ring makes those calls while the worker fills the next sets.
+    /// </summary>
+    public static readonly Lock Gate = new();
+
+    /// <summary>Sends a set one of its own methods.</summary>
+    public static void Change(nint set, nint selector)
+    {
+        lock (Gate)
+        {
+            MetalNative.SendVoid(set, selector);
+        }
+    }
+
+    public static void Change(nint set, nint selector, nint allocation)
+    {
+        lock (Gate)
+        {
+            MetalNative.SendVoid(set, selector, allocation);
+        }
+    }
+
+    public static void Change(nint set, nint selector, nint allocations, nint count)
+    {
+        lock (Gate)
+        {
+            MetalNative.SendVoid(set, selector, allocations, count);
+        }
+    }
+
     /// <summary>macOS before 15 has none.</summary>
     public static bool AreSupportedBy(nint device) =>
         device != 0 && MetalNative.SendBool(device, MetalNative.Selector("respondsToSelector:"), SelNewSet);

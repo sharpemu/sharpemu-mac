@@ -297,6 +297,8 @@ internal sealed partial class MetalRenderHost
     private ulong ReleaseAfterOutOfMemory(ulong completed)
     {
         var before = _device == 0 ? 0UL : MetalV2Native.SendValue64(_device, SelDeviceCurrentAllocatedSize);
+        // What is let go of here goes at once, not behind recorded work that has not been played.
+        _encodeRing?.Settle();
         // Replaced windows, dropped views and idle upload rings.
         _guestMemory.NoteCompleted(completed);
         StagingTiler?.Staging.ReleaseIdle(completed);

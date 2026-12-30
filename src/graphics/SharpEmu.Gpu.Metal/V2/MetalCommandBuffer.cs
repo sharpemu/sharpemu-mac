@@ -24,9 +24,31 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     private readonly nint _handle;
     private readonly Metal4CommandBuffer? _modern;
 
+    // Set for one whose calls go into an encoder ring. The identity, and what became of it, are the real one's.
+    private readonly MetalRecordedBuffer? _recorded;
+
     public MetalCommandBuffer(nint handle) => _handle = handle;
 
     public MetalCommandBuffer(Metal4CommandBuffer modern) => _modern = modern;
+
+    public MetalCommandBuffer(MetalCommandBuffer real, MetalRecordedBuffer recorded)
+    {
+        (_handle, _modern) = (real._handle, real._modern);
+        _recorded = recorded;
+    }
+
+    /// <summary>The MTLCommandBuffer of the classic API, or zero (the encoder ring).</summary>
+    internal nint NativeHandle => _handle;
+
+    /// <summary>The Metal 4 one, or null (the encoder ring).</summary>
+    internal Metal4CommandBuffer? Modern => _modern;
+
+    // This one with everything recorded so far played into it, for what is not recorded.
+    private MetalCommandBuffer Settled()
+    {
+        _recorded?.Ring.Settle();
+        return _modern is null ? new(_handle) : new(_modern);
+    }
 
     public bool IsNull => _handle == 0 && _modern is null;
 
@@ -37,7 +59,7 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     /// The MTLCommandBuffer that work only the classic API takes is encoded into: this one's own, or a part of a Metal 4
     /// one that runs in its order. No encoder may be open. Asked for again after any other work.
     /// </summary>
-    public nint ClassicHandle => _modern is null ? _handle : _modern.ClassicPart()._handle;
+    public nint ClassicHandle => _recorded is not null ? Settled().ClassicHandle : _modern is null ? _handle : _modern.ClassicPart()._handle;
 
     public bool Equals(MetalCommandBuffer other) => _handle == other._handle && ReferenceEquals(_modern, other._modern);
 
@@ -52,6 +74,7 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     /// <summary>Takes a reference, for a buffer held past the autorelease pool it came from.</summary>
     public MetalCommandBuffer Retain()
     {
+        _recorded?.Retained();
         if (_handle != 0)
         {
             MetalNative.SendVoid(_handle, Sel.Retain);
@@ -62,6 +85,7 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     public void Release()
     {
+        _recorded?.Released();
         if (_handle != 0)
         {
             MetalNative.SendVoid(_handle, Sel.Release);
@@ -71,6 +95,7 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     // The encoders. One is open at a time.
 
     public MetalEncoder BlitEncoder() =>
+        _recorded is not null ? Open(MetalRingOp.BlitEncoder) :
         _modern?.ComputeEncoder(serial: true) ?? new(MetalNative.Send(_handle, Sel.BlitEncoder));
 
     /// <summary>A blit encoder that has the GPU write when it starts and ends.</summary>
@@ -79,6 +104,11 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
         if (times.IsNone)
         {
             return BlitEncoder();
+        }
+
+        if (_recorded is not null)
+        {
+            return Open(MetalRingOp.BlitEncoder, 0, times);
         }
 
         if (_modern is not null)
@@ -93,10 +123,12 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     /// <summary>A compute encoder whose dispatches run one after the other.</summary>
     public MetalEncoder ComputeEncoder() =>
+        _recorded is not null ? Open(MetalRingOp.ComputeEncoder) :
         _modern?.ComputeEncoder(serial: true) ?? new(MetalNative.Send(_handle, Sel.ComputeEncoder));
 
     /// <summary>A compute encoder of an MTLDispatchType: a concurrent one orders only what its barriers order.</summary>
     public MetalEncoder ComputeEncoderWithDispatchType(nint dispatchType) =>
+        _recorded is not null ? Open(MetalRingOp.ComputeEncoderWithDispatchType, dispatchType) :
         _modern?.ComputeEncoder(serial: dispatchType == 0) ?? new(MetalNative.Send(_handle, Sel.ComputeEncoderWithDispatchType, dispatchType));
 
     /// <summary>The same, and the GPU writes when it starts and ends.</summary>
@@ -105,6 +137,11 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
         if (times.IsNone)
         {
             return ComputeEncoderWithDispatchType(dispatchType);
+        }
+
+        if (_recorded is not null)
+        {
+            return Open(MetalRingOp.ComputeEncoderWithDispatchType, dispatchType, times);
         }
 
         if (_modern is not null)
@@ -122,8 +159,17 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     /// A render encoder of <see cref="MetalQueue.NewRenderPass"/>, or of any MTLRenderPassDescriptor. With
     /// <paramref name="times"/> the GPU writes when its stages start and end.
     /// </summary>
+    /// <remarks>
+    /// A recorded one reads the descriptor when it is played: it is filled in before the call, not changed after it, and
+    /// released like anything else.
+    /// </remarks>
     public MetalEncoder RenderEncoder(nint descriptor, MetalTimestamps times = default)
     {
+        if (_recorded is not null)
+        {
+            return Open(MetalRingOp.RenderEncoder, descriptor, times);
+        }
+
         if (_modern is not null)
         {
             return _modern.RenderEncoder(descriptor, times);
@@ -137,6 +183,26 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
         return new(MetalNative.Send(_handle, Sel.RenderEncoder, descriptor));
     }
 
+    /// <summary>A render encoder of the classic API, whichever this buffer is of (<see cref="ClassicHandle"/>).</summary>
+    public MetalEncoder ClassicRenderEncoder(nint descriptor) => _recorded is not null
+        ? _recorded.Ring.Open(MetalRingOp.ClassicRenderEncoder, _recorded.Slot, modern: false, descriptor)
+        : new MetalCommandBuffer(ClassicHandle).RenderEncoder(descriptor);
+
+    private MetalEncoder Open(MetalRingOp op, nint argument = 0, MetalTimestamps times = default) =>
+        _recorded!.Ring.Open(op, _recorded.Slot, IsMetal4, argument, times);
+
+    // Whether the operation went into a ring instead.
+    private bool Recorded<T>(MetalRingOp op, in T arguments) where T : unmanaged
+    {
+        if (_recorded is null)
+        {
+            return false;
+        }
+
+        _recorded.Ring.OnBuffer(_recorded.Slot, op, in arguments);
+        return true;
+    }
+
     // Between encoders.
 
     /// <summary>
@@ -145,6 +211,12 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     /// </summary>
     public void UpdateTextureMappings(nint texture, nint heap, ReadOnlySpan<MetalSparseMapping> operations)
     {
+        if (_recorded is not null)
+        {
+            _recorded.Ring.UpdateTextureMappings(_recorded.Slot, texture, heap, operations);
+            return;
+        }
+
         if (_modern is not null)
         {
             _modern.UpdateTextureMappings(texture, heap, operations);
@@ -167,11 +239,17 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     }
 
     /// <summary>Has a Metal 4 MetalFX scaler encode itself (<see cref="MetalFxScaler"/>).</summary>
-    public void EncodeMetal4Scaler(nint scaler, nint fence, ReadOnlySpan<nint> textures) => (_modern ?? throw GpuFatal.Fatal(
+    /// <remarks>Never recorded: the scaler reads the properties it has now.</remarks>
+    public void EncodeMetal4Scaler(nint scaler, nint fence, ReadOnlySpan<nint> textures) => (Settled()._modern ?? throw GpuFatal.Fatal(
         "A classic command buffer was given a Metal 4 scaler.")).EncodeScaler(scaler, fence, textures);
 
     public void SignalEvent(nint @event, ulong value)
     {
+        if (Recorded(MetalRingOp.SignalEvent, new RingObjectValue(@event, (nuint)value)))
+        {
+            return;
+        }
+
         if (_modern is not null)
         {
             _modern.SignalEvent(@event, value);
@@ -184,6 +262,11 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     public void WaitForEvent(nint @event, ulong value)
     {
+        if (Recorded(MetalRingOp.WaitForEvent, new RingObjectValue(@event, (nuint)value)))
+        {
+            return;
+        }
+
         if (_modern is not null)
         {
             _modern.WaitForEvent(@event, value);
@@ -196,6 +279,7 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     public void PresentDrawable(nint drawable)
     {
+        _recorded?.Ring.Settle();
         if (_modern is not null)
         {
             _modern.PresentDrawable(drawable);
@@ -208,13 +292,21 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     public void UseResidencySet(nint set)
     {
-        if (_modern is not null)
+        if (Recorded(MetalRingOp.UseResidencySet, new RingObject(set)))
         {
-            _modern.UseResidencySet(set);
+            return;
         }
-        else
+
+        lock (MetalResidencySets.Gate)
         {
-            MetalNative.SendVoid(_handle, Sel.UseResidencySet, set);
+            if (_modern is not null)
+            {
+                _modern.UseResidencySet(set);
+            }
+            else
+            {
+                MetalNative.SendVoid(_handle, Sel.UseResidencySet, set);
+            }
         }
     }
 
@@ -223,6 +315,11 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
     /// <summary>Has <see cref="MetalCompletionSignal"/>'s handler told of this buffer once the GPU is done with it.</summary>
     public void SignalCompletion()
     {
+        if (Recorded(MetalRingOp.SignalCompletion, default(RingNone)))
+        {
+            return;
+        }
+
         if (_modern is not null)
         {
             _modern.SignalCompletion();
@@ -235,19 +332,29 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     public void Commit()
     {
-        if (_modern is not null)
+        if (_recorded is not null)
         {
-            _modern.Commit();
+            _recorded.Commit();
+            return;
         }
-        else
+
+        lock (MetalResidencySets.Gate)
         {
-            MetalNative.SendVoid(_handle, Sel.Commit);
+            if (_modern is not null)
+            {
+                _modern.Commit();
+            }
+            else
+            {
+                MetalNative.SendVoid(_handle, Sel.Commit);
+            }
         }
     }
 
     /// <summary>Has the driver take the buffer now. A Metal 4 queue takes each at its commit.</summary>
     public void WaitUntilScheduled()
     {
+        _recorded?.Ring.PlayAll(MetalDrainCause.Wait);
         if (_modern is null)
         {
             MetalNative.SendVoid(_handle, Sel.WaitUntilScheduled);
@@ -256,6 +363,7 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     public void WaitUntilCompleted()
     {
+        _recorded?.Ring.PlayAll(MetalDrainCause.Wait);
         if (_modern is not null)
         {
             _modern.WaitUntilCompleted();
@@ -296,6 +404,14 @@ internal readonly struct MetalCommandBuffer : IEquatable<MetalCommandBuffer>
 
     public void SetLabel(nint label)
     {
+        if (_recorded is not null)
+        {
+            // A string its caller's autorelease pool may take before it is played.
+            MetalNative.SendVoid(label, Sel.Retain);
+            _ = Recorded(MetalRingOp.CommandBufferLabel, new RingObject(label));
+            return;
+        }
+
         if (_modern is not null)
         {
             _modern.SetLabel(label);

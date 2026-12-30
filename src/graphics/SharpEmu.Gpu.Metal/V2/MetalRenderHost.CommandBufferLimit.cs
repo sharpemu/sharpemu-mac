@@ -65,9 +65,9 @@ internal sealed partial class MetalRenderHost
         try
         {
             WaitForCommandBufferRoom(extra);
-            return EncoderStatusEnabled
+            return Recorded(EncoderStatusEnabled
                 ? RecordQueue.NewCommandBuffer(EncoderStatusDescriptor.Value)
-                : RecordQueue.NewCommandBuffer();
+                : RecordQueue.NewCommandBuffer());
         }
         finally
         {

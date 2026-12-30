@@ -129,8 +129,8 @@ internal sealed class MetalSubmissionResidency : IDisposable
                 continue;
             }
 
-            MetalNative.SendVoid(set, SelRemoveAll);
-            MetalNative.SendVoid(set, SelCommit);
+            MetalResidencySets.Change(set, SelRemoveAll);
+            MetalResidencySets.Change(set, SelCommit);
             Interlocked.Increment(ref _commits);
             Interlocked.Increment(ref _recycled);
             _free.Push(set);
@@ -175,7 +175,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
         fixed (nint* allocations = buffers)
         {
-            MetalNative.SendVoid(_current, SelAddAllocations, (nint)allocations, (nint)buffers.Length);
+            MetalResidencySets.Change(_current, SelAddAllocations, (nint)allocations, (nint)buffers.Length);
         }
 
         _currentDirty = true;
@@ -203,7 +203,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
         if (_currentDirty)
         {
-            MetalNative.SendVoid(_current, SelCommit);
+            MetalResidencySets.Change(_current, SelCommit);
             Interlocked.Increment(ref _commits);
         }
 
