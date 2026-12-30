@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using Iced.Intel;
 using SharpEmu.Core.Memory;
+using SharpEmu.ShaderCompiler;
 
 namespace SharpEmu.Core.Loader;
 
@@ -28,9 +29,10 @@ internal static partial class GuestRedZonePatcher
         // only reusable for the exact bytes it was derived from, so those are part of the key.
         if (!TryHashExecutableMemory(hash, memory, headers, imageBase))
             return null;
-        // Build identities also invalidate changes to analysis, trampolines, and the decoder.
-        hash.AppendData(typeof(GuestRedZonePatcher).Module.ModuleVersionId.ToByteArray());
-        hash.AppendData(typeof(Iced.Intel.Decoder).Module.ModuleVersionId.ToByteArray());
+        // The code of this assembly and of the decoder, so a change to the analysis or the trampolines is another key. Not
+        // their module version ids: the build stamps this assembly with its commit, and every commit scanned the game again.
+        hash.AppendData(Encoding.UTF8.GetBytes(AssemblyCodeIdentity.Of(typeof(GuestRedZonePatcher).Assembly)));
+        hash.AppendData(Encoding.UTF8.GetBytes(AssemblyCodeIdentity.Of(typeof(Iced.Intel.Decoder).Assembly)));
         hash.AppendData([(byte)PatchCacheVersion, (byte)(protectRedZone ? 1 : 0),
             (byte)(ShaInstructionRewrite.IsRequired ? 1 : 0), (byte)(Sse4aRewrite.IsRequired ? 1 : 0),
             (byte)(CacheLineRewrite.IsRequired ? 1 : 0),

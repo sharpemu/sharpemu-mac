@@ -558,9 +558,10 @@ internal static class MetalShaderPrewarm
         }
 
         // Progress is kept under the translation cache's stamp, not the prewarm stamp alone: a program finished under
-        // another build of this backend was translated into that build's translations folder (MetalTranslationCache),
-        // and resuming past it would leave it untranslated in this build's until the next full prewarm.
-        var progressStamp = MetalTranslationCache.Stamp(compiler, device);
+        // other translators was translated into their translations folder (MetalTranslationCache), and resuming past it
+        // would leave it untranslated in this build's until the next full prewarm. This backend's code is part of it
+        // too: it names the libraries (MetalBinaryArchive.LibraryKey) and chooses the flags a record is planned with.
+        var progressStamp = MetalTranslationCache.Stamp(compiler, device) + "|" + StampPart(typeof(MetalShaderPrewarm));
         var pending = PendingComputes(list, progressStamp, out var resumed);
         var started = Stopwatch.GetTimestamp();
         if (pending.Count == 0 && graphics.Count == 0)

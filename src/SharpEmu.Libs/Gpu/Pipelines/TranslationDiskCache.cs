@@ -58,13 +58,12 @@ internal static class TranslationDiskCache
             property.Name != nameof(ShaderCompileRequest.Program))
         .OrderBy(static property => property.Name, StringComparer.Ordinal)
         .ToArray();
-    // The code that decides an entry: the module version id the compiler derives from the content of the assembly that
-    // plans (SharpEmu.ShaderCompiler builds without a commit or CI stamp, so an unchanged translator keeps it in every
-    // build), and the runtime it runs on. SharpEmu.Libs references no backend emitter, so the backend's own translator
+    // The code that decides an entry: the assembly that plans, by its code (AssemblyCodeIdentity: a module version id also
+    // follows comments, paths and build attributes), and the runtime it runs on. SharpEmu.Libs references no backend emitter, so the backend's own translator
     // (Gen5MslTranslator, Gen5SpirvTranslator) is named by the backend string each host passes to UseGameFolder.
     internal static readonly string[] Translator =
     [
-        typeof(ShaderCompileRequest).Module.ModuleVersionId.ToString("N"),
+        AssemblyCodeIdentity.Of(typeof(ShaderCompileRequest).Assembly),
         Environment.Version.ToString(),
     ];
     // Translator variables that affect cached output. Other runtime variables can affect a translation through its request.
