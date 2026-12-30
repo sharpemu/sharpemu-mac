@@ -285,6 +285,80 @@ public sealed partial class DrawRepeatSceneTests
         }
     }
 
+    // Records the CPU wrote. With launches written outside the pass a delta of a plain pipeline reads them on the CPU, while its full
+    // path leaves them to the GPU: verify compares the record's words with the delta's counts, and none is missed for it.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void VerifyComparesACpuWrittenRecordWhoeverReadsIt(bool launchesInPass, bool primitiveShader)
+    {
+        if (SkipsPointerScenes()) return;
+        var (on, verify) = CompareNonIndexed(ownMemory: false, (rig, mesh) =>
+        {
+            rig.Host.LaunchesInPass = launchesInPass;
+            var positions = rig.Memory.Upload<float>(mesh.ListPositions, 256);
+            var pm4 = new ScenePm4();
+            for (var stripe = 0; stripe < Stripes; stripe++)
+            {
+                if (stripe == 0) PositionRegisters(rig, mesh, pm4, primitiveShader, positions, DeltaColour(stripe));
+                else MoveUserData(pm4, positions, DeltaColour(stripe));
+                pm4.DrawIndirect(rig.Memory.Upload<uint>([StripeVertices, 1, FirstVertex(stripe), 0], 256));
+            }
+
+            rig.Submit(pm4);
+            for (var stripe = 0; stripe < Stripes; stripe++) Assert.Equal(DeltaColour(stripe), mesh.Pixel(stripe * 2));
+        });
+        Assert.InRange(on["deltas_non_indexed"], Stripes - 2, Stripes - 1);
+        Assert.Equal(launchesInPass && !primitiveShader ? on["deltas_non_indexed"] : 0, on["deltas_gpu_counts"]);
+        // The first follows the draw that acquired the target, whose seal the host's replay refuses.
+        Assert.InRange(verify["delta_verified"], Stripes - 2, Stripes - 1);
+        Assert.Equal(Stripes - 1, verify["delta_verified"] + verify["delta_verify_missed"]);
+    }
+
+    // The record's word a delta reads is another one by the time its full path is compared: that is still a difference.
+    [Fact]
+    public void VerifyStopsAtARecordThatHoldsOtherCounts()
+    {
+        if (SkipsPointerScenes()) return;
+        using var nonIndexed = new NonIndexedMode(2);
+        using var modes = new DeltaModes(DrawDelta.DeltaMode.On);
+        using var rig = CreateRig()!;
+        rig.Host.LaunchesInPass = false;
+        var mesh = new StripeMesh(rig);
+        var positions = rig.Memory.Upload<float>(mesh.ListPositions, 256);
+        var records = Enumerable.Range(0, 4).Select(stripe => rig.Memory.Upload<uint>([StripeVertices, 1, FirstVertex(stripe), 0], 256)).ToArray();
+        var checks = 0;
+        rig.Host.DrawDeltaProbe = () => checks++;
+        rig.Host.PreparationProbe = () =>
+        {
+            // After the third draw was described as a delta, before its full path binds.
+            if (checks == 2) rig.Memory.Write<uint>(records[2], [3u]);
+        };
+        var pm4 = new ScenePm4();
+        for (var stripe = 0; stripe < records.Length; stripe++)
+        {
+            if (stripe == 0) PositionRegisters(rig, mesh, pm4, primitiveShader: false, positions, DeltaColour(stripe));
+            else MoveUserData(pm4, positions, DeltaColour(stripe));
+            pm4.DrawIndirect(records[stripe]);
+        }
+
+        try
+        {
+            rig.Submit(pm4);
+        }
+        catch (Exception) when (rig.Fatals.Count != 0)
+        {
+            // The fatal ends the submission.
+        }
+
+        var fatal = Assert.Single(rig.Fatals);
+        Output.WriteLine(fatal);
+        Assert.Contains("draw: DrawCall { Name = DrawAuto, Operation = DrawIndexAuto, Count = 3,", fatal, StringComparison.Ordinal);
+        rig.Fatals.Clear();
+    }
+
     // Direct and indirect draws in turns leave the same state on the encoder. An indirect one is a delta once one of them took the
     // full path, which says who reads its record.
     [Theory]

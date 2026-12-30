@@ -74,6 +74,18 @@ public static partial class AgcExports
             return _recorder!.TryDescribeRepeat(in draw.AutoArguments, draw.Banks.UserConfig.IndexOffset, _repeatLeavesRecord, out resolved, out repeated);
         }
 
+        // Verify: the fast path's draw and the full path's, comparable. Who reads the record of a draw without an index buffer may
+        // differ between them, as with launches outside the pass (SHARPEMU_METAL_V2_LAUNCH_IN_PASS=0), where only the full path
+        // leaves it to the GPU: both draw what it holds, so the one that names its address is compared by its words. False when
+        // they cannot be read.
+        private bool TryCountAlike(PendingDraw draw, in RenderRecorder.RepeatedDraw fast, in RenderRecorder.RepeatedDraw full,
+            out RenderRecorder.RepeatedDraw fastCounted, out RenderRecorder.RepeatedDraw fullCounted)
+        {
+            (fastCounted, fullCounted) = (fast, full);
+            return draw.Indexed || fast.CountsOnGpu == full.CountsOnGpu ||
+                (fast.CountsOnGpu ? _recorder!.TryReadCounts(in fast, out fastCounted) : _recorder!.TryReadCounts(in full, out fullCounted));
+        }
+
         // An indirect draw without an index buffer whose record is read on the CPU is recorded a first time for its targets, with no
         // draw, before it starts again from the counts (RenderExecutor.DrawAutoAgainWithCpuArguments).
         private static bool IsOneDraw(PendingDraw draw, long records) =>

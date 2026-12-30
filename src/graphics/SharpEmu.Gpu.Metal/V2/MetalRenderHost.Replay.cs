@@ -963,10 +963,10 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    public bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+    public bool TryReplayDraw(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive)
     {
         _ = RequirePipelineEntry(in pipeline);
-        return ReplayDraw(vertexUserData, pixelUserData, default, default, rebound: 0);
+        return ReplayDraw(vertex.Resources.UserData, pixelActive ? pixel.Resources.UserData : ReadOnlySpan<uint>.Empty, in vertex, in pixel, rebound: 0);
     }
 
     // vertexTable, pixelTable: the stage differs from the sealed one in its buffers or its flattened table, and in nothing
@@ -985,7 +985,8 @@ internal sealed partial class MetalRenderHost
     private static bool IsRebound(ReplayStage stage, int rebound) =>
         (rebound & (stage.StageIndex == StageFragment ? ReboundPixel : ReboundVertex)) != 0;
 
-    // rebound: the stages that take the buffers and the table of vertex or pixel.
+    // rebound: the stages that take the buffers and the table of vertex or pixel. Every stage takes its user data from there, and
+    // one that reads through device addresses its ranges.
     private bool ReplayDraw(ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData,
         in ShaderStageResources vertex, in ShaderStageResources pixel, int rebound)
     {
@@ -1024,7 +1025,7 @@ internal sealed partial class MetalRenderHost
             }
 
             // After the buffers, as BindResources binds them.
-            if (pointers && !BindPointerStages(capture, in vertex, in pixel, rebound))
+            if (pointers && !BindPointerStages(capture, in vertex, in pixel))
             {
                 return MissDraw(ReplayMiss.Pointers);
             }

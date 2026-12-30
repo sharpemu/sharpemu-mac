@@ -398,7 +398,7 @@ public interface IRenderHost
     {
     }
 
-    bool TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData) => false;
+    bool TryReplayDraw(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive) => false;
 
     // Whether a draw whose vertex or pixel program reads a flattened resource table may seal a replay basis: the host
     // replays such a draw by binding the sealed draw's upload of the table, which is only sound while that upload stands
@@ -472,7 +472,7 @@ public interface IRenderHost
     // addresses and stores nothing through them: its ranges are bound again at every replay, as BindResources binds them.
     bool ReplaysPointerReads => false;
 
-    // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, inside the open preparation: replays the sealed draw for these stages, keeps
+    // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify and the verify of repeats and deltas, inside the open preparation: replays the sealed draw for these stages, keeps
     // what that left bound and named, and puts the preparation back as it was opened. False: the replay refused the draw.
     // CompareDrawReplay, after the full path of the same draw committed its bindings, says what differs (null: nothing).
     // compared: false when a commit between the two left nothing to compare.

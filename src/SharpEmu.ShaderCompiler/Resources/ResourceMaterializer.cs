@@ -1040,10 +1040,15 @@ public static partial class ResourceMaterializer
         }
 
         _proofHits.Increment();
-        // Proved: the changes before it were not in a row.
+        // Proved: the changes before it were not in a row, nor is the next one with the last.
         if (origin.ProofChanges != 0)
         {
             origin.ProofChanges = 0;
+        }
+
+        if (origin.ChangedLast)
+        {
+            origin.ChangedLast = false;
         }
 
         if (mode == ReadProofMode.Verify)

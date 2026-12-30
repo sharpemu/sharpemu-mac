@@ -751,7 +751,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     void IRenderHost.SealDrawReplay() => Calls.Add("seal_draw");
 
-    bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, ReadOnlySpan<uint> vertexUserData, ReadOnlySpan<uint> pixelUserData)
+    bool IRenderHost.TryReplayDraw(in PipelineHandle pipeline, in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive)
     {
         Calls.Add("replay_draw");
         return AcceptDrawReplay;
