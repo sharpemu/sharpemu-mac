@@ -68,7 +68,7 @@ One line per pass and a `RESULT` line at the end:
 | `worker_cpu_ms`, `resolver_cpu_ms`, `stream_cpu_ms` | CPU time per frame of the GPU worker, all program resolvers, the command stream thread. |
 | `worker_minstr`, `resolver_minstr`, `stream_minstr` | Millions of instructions the same threads ran per frame. On a busy machine these hold still where the times do not. |
 | `unknown_answers` | Questions of the GPU side the recording has no answer to. |
-| `paged_mb` | What the whole machine fetched from compressed memory and the swap file during the run (added by the script). A replay holds about 11 GB; past 8 GB of paging the script says that the run is no measurement. |
+| `paged_mb` | What the whole machine fetched from compressed memory and the swap file during the run (added by the script), other work's too. A replay holds about 11 GB; compare only runs with about the same figure |
 | `memory` | With `--hash`: guest memory after the first pass, as one number. Equal runs of most titles differ in it, because a frame depends in part on what the GPU finishes first. `--hash` therefore compares the runs page by page and names what differs between two arms while the runs of each arm agree. |
 
 A run that fails, or takes longer than `--limit` seconds, ends with an error, and the script with it.

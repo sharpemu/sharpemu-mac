@@ -85,7 +85,6 @@ find_host() {
 }
 
 # A replay holds about 11 GB. While other work pushes it out, a pass takes twenty times as long, and GPU and CPU times grow with it.
-MOST_PAGED_MB=8192
 NEED_FREE_MB=${SHARPEMU_REPLAY_FREE_MB:-7000}
 
 lock=${SHARPEMU_DEVICE_LOCK:-$HOME/.sharpemu/device-test.lock}
@@ -180,7 +179,6 @@ play() {
   grep -aF "[FRAME-REPLAY] SWITCH " "$log" | sed 's/^.*SWITCH /  /' || true
   before=$(($(paged) - before))
   played="$name ${line#*RESULT } paged_mb=$before"
-  [ "$before" -lt "$MOST_PAGED_MB" ] || echo "replay-frames: the machine was short of memory in $name ($before MB paged in): no measurement" >&2
 }
 
 for ((index = 0; index < ${#arms[@]}; index++)); do
