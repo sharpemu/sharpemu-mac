@@ -31,7 +31,7 @@ namespace SharpEmu.ShaderCompiler.Metal;
 //     S_CBRANCH_EXECZ inside it is half-local too (one the wave takes as a whole exchanges).
 // The same holds for an S_CBRANCH_VCCZ or VCCNZ over a body where VCC is all of EXEC or nothing
 // (Gen5MslTranslator.WaveUniform.cs): a half with a lane in EXEC goes the wave's way, and one without
-// may skip the body or run it.
+// skips the body.
 // Then the branch tests this half's EXEC (simd_ballot) and the mask-ballot elision drops the
 // exchange no reader is left for. The body's emitted text is checked again once the ballots
 // are resolved; if one still exchanges, the program is translated again with the branches

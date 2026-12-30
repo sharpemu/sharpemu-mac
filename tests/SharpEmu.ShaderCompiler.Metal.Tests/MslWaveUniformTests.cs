@@ -79,6 +79,11 @@ public sealed class MslWaveUniformTests
         // Lanes 0-19 are on, so the high half has none and VCC 0 for it.
         Add("narrowed", 1, Below(20, [.. greater, .. Vccz(Add5)]));
         Add("narrowed-vccnz", 1, Below(20, [.. smaller, .. Vccnz(Add5)]));
+        // The loop runs s22 times and counts in a scalar: the half without a lane must not enter it where the wave skips it for s22 = 0.
+        uint[] counted = [Add5, 0x8016C116, 0xBF078016, 0xBF85FFFC];    // v5 += ..; s22 -= 1; scc = s22 != 0; s_cbranch_scc1
+        Add("narrowed-vccnz-over-a-loop-skipped", 1, [0xBE960380], Below(20, [.. greater, .. Vccnz(counted)]));
+        Add("narrowed-vccnz-over-a-loop-run", 1, [0xBE960383], Below(20, [.. smaller, .. Vccnz(counted)]));
+        Add("narrowed-vccz-over-a-loop-skipped", 1, [0xBE960380], Below(20, [.. smaller, .. Vccz(counted)]));
         Add("narrowed-in-an-if", 2, Below(20, Branch(0xBF880000, [Add1, .. greater, .. Vccz(Add5)])));
 
         // The body of a branch each half takes by its own EXEC: a half in it has a lane, until EXEC narrows.

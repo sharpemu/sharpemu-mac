@@ -44,9 +44,10 @@ public static partial class Gen5MslTranslator
         private readonly List<WaveScanResult> _waveScanResults = [];
 
         /// <summary>Whether all 64 lanes of every wave run in two simdgroups: what is left out would be the scan of lanes
-        /// that have no thread.</summary>
+        /// that have no thread, as in the last wave of a group of 96.</summary>
         private bool WaveScansApply =>
-            _options.WaveScanReductions && _stage == Gen5MslStage.Compute && _waveLaneCount == 64 && IsWave64 && !LanesLeaveAtEntry;
+            _options.WaveScanReductions && _stage == Gen5MslStage.Compute && _waveLaneCount == 64 && IsWave64 && !LanesLeaveAtEntry &&
+            (ComputeThreads == 64 || IsBridgedComputeWaves);
 
         private void FindWaveScans(IReadOnlyList<ShaderBlock> blocks)
         {

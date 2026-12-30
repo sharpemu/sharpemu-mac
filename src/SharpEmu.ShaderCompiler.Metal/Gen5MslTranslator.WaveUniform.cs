@@ -11,8 +11,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // register that only scalars went into: an exchange each, in a loop over the lights.
 //   - Where each half has a lane in EXEC, it decides as the wave does: the branch tests the half's own VCC. That is so with
 //     every lane in EXEC, and in the body of a branch each half takes by its own EXEC, until EXEC narrows again.
-//   - Elsewhere a half may be left without a lane. Its VCC is 0 whatever the compare says, so it may go the
-//     other way: only over a body it could skip or run alone (Gen5MslTranslator.HalfBranches.cs).
+//   - Elsewhere a half may be left without a lane. Its VCC is 0 whatever the compare says, so it cannot go the wave's
+//     way: it skips the body, which must be one it can skip alone (Gen5MslTranslator.HalfBranches.cs). It must not run
+//     one the wave skips: a loop in there that counts in a scalar may not end from what the scalar holds.
 //   - V_READFIRSTLANE of a register with one value in every lane is that register, in this lane. With one value in the
 //     lanes of EXEC, it is that of the half's own first lane, where the half has one.
 // VCC's own exchange then goes with the other ballots nobody reads (Gen5MslTranslator.MaskBallots.cs).
@@ -55,6 +56,15 @@ public static partial class Gen5MslTranslator
         /// <summary>The test of S_CBRANCH_VCCZ or VCCNZ on this half's lanes.</summary>
         private static string HalfVccCondition(Gen5ShaderInstruction branch) =>
             branch.Opcode == "SCbranchVccz" ? "(sharpemu_ballot(vcc) == 0u)" : "(sharpemu_ballot(vcc) != 0u)";
+
+        /// <summary>The test of a branch over a body this half can skip alone, true where it does: where the wave does, and
+        /// where none of the half's lanes is on.</summary>
+        private static string HalfSkipCondition(Gen5ShaderInstruction branch) => branch.Opcode switch
+        {
+            "SCbranchExecz" => HalfLocalExecCondition(zero: true),
+            "SCbranchVccz" => HalfVccCondition(branch),     // no lane on: VCC is 0
+            _ => $"({HalfVccCondition(branch)} || {HalfLocalExecCondition(zero: true)})",
+        };
 
         private bool? _loadsBuffersAlike;
 

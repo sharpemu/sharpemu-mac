@@ -247,6 +247,14 @@ public sealed class MslWaveScanTests
         Assert.Equal(1, Reductions(Translate(Program(64, false, ExactScan(Op("VMinU32"))), reduce: true, ieeeMode: true)));
     }
 
+    // The last wave of the group has no upper half, whose first scan a reduction would stand for.
+    [Fact]
+    public void AGroupThatIsNotWholeWaves_KeepsTheScan()
+    {
+        var words = Program(96, false, ExactScan(Op("VMinF32"), false));
+        Assert.Equal(Translate(words, reduce: false, threads: 96), Translate(words, reduce: true, threads: 96));
+    }
+
     [Fact]
     public void AWave32Program_IsLeftAsItIs()
     {

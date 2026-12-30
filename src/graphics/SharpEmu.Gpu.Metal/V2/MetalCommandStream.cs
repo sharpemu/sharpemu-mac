@@ -3240,12 +3240,13 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // ---- reusing label-barrier events (SHARPEMU_METAL_V2_LABEL_EVENT_POOL) ----
     //
     // Every command buffer with a label barrier made a new MTLSharedEvent and MTLEvent and released them once it had
-    // completed (Demon's Souls: ~20 buffers a frame, ~40 event objects), and that turned out right: an MTLSharedEvent or
-    // MTLEvent object a command buffer signals for the first time costs the GPU nothing extra, but one that was already
-    // signalled by an earlier, even long completed, command buffer costs an idle gap of 15-60 us per signal, measured with
-    // a synthetic bench by ring size 1 to 64 (subcost/ring.m) and confirmed by the ~57 us a label barrier and ~20 us a
-    // write fence cost in depth.m, both reusing one object for the run. SHARPEMU_METAL_V2_LABEL_EVENT_POOL=1 keeps the old
-    // pool, for comparison; off by default. At most LabelEventPoolLimit of each kind are kept when it is on.
+    // completed (Demon's Souls: ~20 buffers a frame, ~40 event objects), and that turned out right. An object that only one
+    // command buffer signals, however often, costs the GPU nothing extra (a command buffer is one submission here: Metal 4
+    // splits it at every signal). One that an earlier command buffer signalled, even one long completed, costs an idle gap
+    // of 15-60 us per signal, measured with a synthetic bench by ring size 1 to 64 (subcost/ring.m); depth.m's ~57 us for a
+    // label barrier and ~20 us for a write fence, both reusing one object for the run, agree. How much of it a game pays is
+    // not measured. SHARPEMU_METAL_V2_LABEL_EVENT_POOL=1 keeps the old pool, for comparison; off by default. At most
+    // LabelEventPoolLimit of each kind are kept when it is on.
     internal static readonly bool DefaultLabelEventPool =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_LABEL_EVENT_POOL") == "1";
 
