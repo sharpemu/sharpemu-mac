@@ -293,7 +293,8 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
         var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, new Gen5MslCodegenOptions()), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error, new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
-        Assert.Contains("isfinite(", plain.Source.Split("kernel void")[1], StringComparison.Ordinal);
+        Assert.Contains(") < INFINITY ? ", plain.Source.Split("kernel void")[1], StringComparison.Ordinal);
+        Assert.DoesNotContain("isfinite(", plain.Source.Split("kernel void")[1], StringComparison.Ordinal);
         var state = 0x12345678u;
         for (var run = 0; run < 8; run++)
         {
@@ -320,6 +321,61 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
                     $"half {half}: guarded 0x{want:X4}, plain 0x{got:X4}");
             }
         }
+    }
+
+    // Without the flush of its operands a cube coordinate keeps every bit, and V_CUBESC/V_CUBETC may hand on a denormal in
+    // place of the zero of its sign, which the arithmetic that reads it takes for that zero.
+    [Theory]
+    [InlineData("v_cubeid_f32", 0xD5440004u, true)]
+    [InlineData("v_cubesc_f32", 0xD5450004u, false)]
+    [InlineData("v_cubetc_f32", 0xD5460004u, false)]
+    [InlineData("v_cubema_f32", 0xD5470004u, true)]
+    public void CubeCoordinatesNeedNoFlush(string assembly, uint word, bool exact)
+    {
+        uint[] operation = [word, 0x040E0501u]; // v4, v1, v2, v3
+        var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error, new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
+        static int Flushes(string source) => source.Split("kernel void")[1].Split("sharpemu_flush_f32_denorm(").Length - 1;
+        Assert.Equal(3, Flushes(guarded.Source));
+        Assert.Equal(0, Flushes(plain.Source));
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            output.WriteLine("Numerical execution requires the exclusive Metal device gate.");
+            return;
+        }
+
+        // Every triple of the special values: 32 runs of 1024.
+        var denormals = 0;
+        for (var run = 0; run < Values.Length; run++)
+        {
+            var buffer = new byte[4 * Lanes * sizeof(uint)];
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(lane * 4), Values[run]);
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan((Lanes + lane) * 4), Values[lane % Values.Length]);
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan((2 * Lanes + lane) * 4), Values[lane / Values.Length]);
+            }
+
+            var expected = Execute(guarded, buffer);
+            var actual = Execute(plain, buffer);
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                var want = BinaryPrimitives.ReadUInt32LittleEndian(expected.AsSpan((3 * Lanes + lane) * 4));
+                var got = BinaryPrimitives.ReadUInt32LittleEndian(actual.AsSpan((3 * Lanes + lane) * 4));
+                if (!exact && (got & 0x7F800000u) == 0 && got != want)
+                {
+                    denormals++;
+                    got &= 0x80000000u;
+                }
+
+                Assert.True(want == got || (IsNaN(want) && IsNaN(got)),
+                    $"{assembly} of 0x{Values[run]:X8}, 0x{Values[lane % Values.Length]:X8}, 0x{Values[lane / Values.Length]:X8}: " +
+                    $"guarded 0x{want:X8}, plain 0x{got:X8}");
+            }
+        }
+
+        Assert.Equal(exact, denormals == 0);
     }
 
     // A position another program must reproduce keeps the guest's log2.

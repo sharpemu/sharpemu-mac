@@ -373,6 +373,7 @@ public static partial class Gen5MslTranslator
                 // ---- conversions ----
                 "VCvtF32I32" => FloatResult(instruction, $"(float)as_type<int>({RawSource(instruction, 0)})"),
                 "VCvtF32U32" => FloatResult(instruction, $"(float)({RawSource(instruction, 0)})"),
+                "VCvtU32F32" when ConvertsPixelPosition(instruction) => $"(uint){F(instruction, 0)}",
                 "VCvtU32F32" => SaturatedFloatToUint(Temp("float", F(instruction, 0))),
                 // gfx10 16-bit results keep the other half of the VGPR (LLVM zeroesHigh16BitsOfDest).
                 "VCvtU16F16" => Int16Result(
@@ -1198,7 +1199,7 @@ public static partial class Gen5MslTranslator
             if (_options.NativeFloatEdges && TradesExactFloats)
             {
                 // half() rounds what is left of a subnormal to the nearest of its 2^-24 steps.
-                return Temp("float", $"isfinite({value}) ? {normal} : {value}");
+                return Temp("float", $"fabs({value}) < INFINITY ? {normal} : {value}");
             }
 
             var subnormal = $"(trunc({value} * 16777216.0f) * 5.9604644775390625e-08f)";
@@ -2240,10 +2241,14 @@ public static partial class Gen5MslTranslator
             Gen5ShaderInstruction instruction,
             CubeCoordinate coordinate)
         {
-            // The coordinates are f32 operands, so a denormal is a zero of its sign.
-            var x = Temp("float", $"sharpemu_flush_f32_denorm({F(instruction, 0)})");
-            var y = Temp("float", $"sharpemu_flush_f32_denorm({F(instruction, 1)})");
-            var z = Temp("float", $"sharpemu_flush_f32_denorm({F(instruction, 2)})");
+            // The coordinates are f32 operands, so a denormal is a zero of its sign. The GPU compares and doubles it as one by
+            // itself; only V_CUBESC and V_CUBETC can hand one on, to the arithmetic that reads it as that zero.
+            var flush = !_options.NativeFloatEdges ||
+                (coordinate is CubeCoordinate.Sc or CubeCoordinate.Tc && !TradesExactFloats);
+            string Coordinate(int index) => Temp("float", flush ? $"sharpemu_flush_f32_denorm({F(instruction, index)})" : F(instruction, index));
+            var x = Coordinate(0);
+            var y = Coordinate(1);
+            var z = Coordinate(2);
             // The conditions are the ISA's pseudo-code, ordered compares included: with a NaN
             // coordinate they are false, where fmax would skip the NaN.
             var isZMax = Temp("bool", $"fabs({z}) >= fabs({x}) && fabs({z}) >= fabs({y})");

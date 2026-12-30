@@ -230,8 +230,11 @@ public sealed record Gen5MslCodegenOptions(
     /// <item>V_MIN, V_MAX, V_MIN3, V_MAX3 and V_MED3_F32 with two constants as fmin and fmax, while FLOAT_MODE flushes f32 input
     /// denormals: a NaN still gives the other operand, but either zero may come out of two, and a denormal may stay one;</item>
     /// <item>V_CVT_PKRTZ_F16_F32 with halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
-    /// <item>an output scale without the positive zero it makes of a negative one.</item>
+    /// <item>an output scale without the positive zero it makes of a negative one;</item>
+    /// <item>V_CUBESC_F32 and V_CUBETC_F32 without the flush of their operands: a denormal may stay one.</item>
     /// </list>
+    /// Every program takes V_CUBEID_F32 and V_CUBEMA_F32 without that flush, and the conversion of a pixel program's own
+    /// position to an unsigned integer as a cast (Gen5MslTranslator.PixelPosition.cs); both keep every bit.
     /// SHARPEMU_MSL_NATIVE_FLOAT_EDGES=0 emits the guest's rules around each.</summary>
     public bool NativeFloatEdges { get; init; } = true;
 
