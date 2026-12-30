@@ -34,7 +34,9 @@ internal enum Gen5MslPreludes
     DeviceFormatFetch = 1 << 14,
     // The report of a wait of the translation's own that gave up (wait_cap_prelude.msl); PairLocks always carries it.
     WaitCaps = 1 << 15,
-    All = (1 << 16) - 1,
+    // The test of a four-child BVH's node without calls and arrays (bvh_node_prelude.msl); always carries Bvh.
+    BvhNode = 1 << 16,
+    All = (1 << 17) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -1944,6 +1946,10 @@ public static partial class Gen5MslTranslator
             if (UsesBvhPrelude())
             {
                 preludes |= Gen5MslPreludes.Bvh;
+                if (UsesBvhNodeTest && _request.Program.Instructions.Any(static instruction => instruction.Control is Gen5RayIntersectControl { Bvh8: false }))
+                {
+                    preludes |= Gen5MslPreludes.BvhNode;
+                }
             }
 
             if (_request.Program.Instructions.Any(static instruction => instruction.Opcode == "DsBvhStackPush8Pop1RtnB32"))
@@ -1977,7 +1983,7 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0, deviceFallbackCalls, flatDeviceAddresses);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0, deviceFallbackCalls, flatDeviceAddresses);
             if (addressRegions)
             {
                 source.Append(AddressRegionPrelude(flatDeviceAddresses));
@@ -2058,7 +2064,7 @@ public static partial class Gen5MslTranslator
             {
                 source.Append(MslTemplates.Render(
                     "coherent_load_prelude",
-                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0)),
+                    ("missing_device_word", MissingDeviceWord((preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0)),
                     ("device_fallbacks", deviceFallbackCalls ? CoherentDeviceFallbackHelpers : string.Empty)));
             }
 
@@ -2077,7 +2083,7 @@ public static partial class Gen5MslTranslator
                 source.Append(MslTemplates.Render("float64_prelude"));
             }
 
-            if ((preludes & Gen5MslPreludes.Bvh) != 0)
+            if ((preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0)
             {
                 if (!floatBvhBoxes)
                 {
@@ -2085,6 +2091,11 @@ public static partial class Gen5MslTranslator
                 }
 
                 source.Append(MslTemplates.Render("bvh_prelude"));
+            }
+
+            if ((preludes & Gen5MslPreludes.BvhNode) != 0)
+            {
+                source.Append(MslTemplates.Render("bvh_node_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.BvhStack) != 0)

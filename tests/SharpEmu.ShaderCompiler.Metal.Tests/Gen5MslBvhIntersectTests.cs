@@ -51,7 +51,7 @@ public sealed class Gen5MslBvhIntersectTests(ITestOutputHelper output)
     public void TheInstructionCompilesToTheDevicePreludeOnlyWhereItIsUsed()
     {
         var shader = Compile(new Variant(true, false, Descriptor()));
-        Assert.Contains("sharpemu_bvh_intersect_ray(sharpemu_ranges", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("sharpemu_bvh4_intersect_ray(sharpemu_ranges", shader.Source, StringComparison.Ordinal);
         Assert.Contains("#pragma METAL fp contract(off)", shader.Source, StringComparison.Ordinal);
 
         var fixture = new Gen5ComputeFixture("no-bvh", [0x7E000280, 0xBF810000], 0, 0);
