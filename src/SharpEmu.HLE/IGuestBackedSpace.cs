@@ -121,4 +121,11 @@ public interface IGuestBackedSpace
     // no-copy MTLBuffer windows, so every address TryResolveBackingAlias returns falls
     // inside a window at a known offset.
     (ulong Base, ulong Size) BackingAliasRange => (0, 0);
+
+    // A copy of every view, by address. BackingAliasSnapshot is another object after each change of them.
+    bool TrySnapshotViews(out GuestMemory.ViewRecord[] views)
+    {
+        views = [];
+        return false;
+    }
 }

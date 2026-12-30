@@ -261,6 +261,8 @@ public sealed class GuestSpaceOwner : IDisposable, ICpuMappedCopySource, ICpuMap
 
     public object AliasSnapshot => _views.AliasSnapshot;
 
+    public bool TrySnapshotViews(out ViewRecord[] views) => _views.TrySnapshotViews(out views);
+
     public bool TryEnterAliasAccess() => _views.TryEnterAliasAccess();
 
     public void ExitAliasAccess() => _views.ExitAliasAccess();

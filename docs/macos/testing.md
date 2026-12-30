@@ -229,6 +229,12 @@ append `set SHARPEMU_DRAW_REPEAT=0` or `measure 20 no-repeat` lines to it.
 The hand-rolled time-sliced alternators (`SHARPEMU_RESOURCE_SLOT_REFRESH_AB_S`, `SHARPEMU_SPIN_NAP_AB_S`)
 still work on their own and are not live switches yet.
 
+### Frame replay
+
+`scripts/macos/replay-frames.sh <recording>` plays recorded frames of a game again without the game and compares builds or settings on
+them: GPU time per frame and per encoder, CPU time and instructions of the GPU side's threads. See
+[Frame recording and replay](frame-replay.md).
+
 ### Other tools
 
 | Tool | Purpose |

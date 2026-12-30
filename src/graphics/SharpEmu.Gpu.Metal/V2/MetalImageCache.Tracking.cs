@@ -1368,11 +1368,13 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
+        // A loaded frame state says which clears were taken, not by which image (LoadFrameState).
+        var taken = _loadedDccClaims && _materializedDccSlices.Contains((ResourceSlotIdentifier.Invalid, address, code));
         StandDccClaimLocked(image, address, code);
         IndexDccClaim(address);
         WatchMetadataLocked(address, size);
         Epochs.NoteDccChanged();
-        return true;
+        return !taken;
     }
 
     private ulong _reArmAddress;

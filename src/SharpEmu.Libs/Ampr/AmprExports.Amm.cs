@@ -1328,7 +1328,21 @@ public static partial class AmprExports
         Volatile.Read(ref _ammAreaReserved) && size != 0 && address >= AmmAreaStart && address < AmmAreaEnd &&
         size <= AmmAreaEnd - address;
 
+    // A frame replay knows the area from its recording: no title reserves it.
+    internal static void AdoptAmmAreaForReplay(ulong address, ulong size)
+    {
+        if (size != 0 && (address != AmmAreaStart || size != AmmAreaEnd - AmmAreaStart))
+        {
+            throw new InvalidDataException($"The recording's AMM area is 0x{address:X}+0x{size:X}; this build's is 0x{AmmAreaStart:X}+0x{AmmAreaEnd - AmmAreaStart:X}.");
+        }
+
+        Volatile.Write(ref _ammAreaReserved, size != 0);
+    }
+
     /// <summary>Whether the title uses AMM at all.</summary>
+    internal static (ulong Address, ulong Size) AmmAreaForRecording =>
+        Volatile.Read(ref _ammAreaReserved) ? (AmmAreaStart, AmmAreaEnd - AmmAreaStart) : default;
+
     internal static bool AmmAreaInUse => Volatile.Read(ref _ammAreaReserved);
 
     private static bool TryReserveAmmArea(CpuContext ctx) =>

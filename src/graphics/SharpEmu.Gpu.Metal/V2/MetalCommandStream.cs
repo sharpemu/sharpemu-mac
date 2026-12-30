@@ -1265,6 +1265,11 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
             NoteEndOfPipeForOverlapDiagnostic(in write);
         }
 
+        if (SharpEmu.HLE.GpuMemory.FrameRecordHooks.GpuWrite is { } note)
+        {
+            NoteEndOfPipeForRecorder(note, in write);
+        }
+
         _endOfPipeRecords++;
         // Recorded ahead of the label, so its bytes land before the guest is told the
         // work is done.
@@ -1495,6 +1500,31 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     /// RELEASE_MEM data select 7: the add happens once the work before it has finished, from
     /// that work's completion, and like an owed label it keeps later labels behind it.
     /// </summary>
+    // Every end-of-pipe write for the frame recorder: with its value where the packet gave it, as a range where the GPU will.
+    private static void NoteEndOfPipeForRecorder(SharpEmu.HLE.GpuMemory.FrameRecordHooks.GpuWriteNote note, in EndOfPipeWrite write)
+    {
+        if (write.Destination == 0)
+        {
+            return;
+        }
+
+        var bytes = EndOfPipeLabelBytes(write.Kind);
+        if (write.Kind == EndOfPipeWriteKind.GdsWrite32)
+        {
+            note(write.Destination, (ulong)write.GdsWordCount * sizeof(uint), SharpEmu.HLE.GpuMemory.OverlapWrite.EopGpuValued);
+        }
+        else if (write.Kind == EndOfPipeWriteKind.AtomicAdd32 || IsClockLabel(in write))
+        {
+            note(write.Destination, (ulong)Math.Max(bytes, sizeof(uint)), SharpEmu.HLE.GpuMemory.OverlapWrite.EopGpuValued);
+        }
+        else if (bytes != 0)
+        {
+            Span<byte> value = stackalloc byte[sizeof(ulong)];
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(value, write.Value);
+            SharpEmu.HLE.GpuMemory.FrameRecordHooks.GpuValue?.Invoke(write.Destination, value[..Math.Min((int)bytes, sizeof(ulong))]);
+        }
+    }
+
     // SHARPEMU_DIAG_FRAME_OVERLAP=1: the destination of every end-of-pipe write, and the ones an
     // overlapped frame could not publish early (GDS stores, GPU-valued clock samples, atomic adds).
     private static void NoteEndOfPipeForOverlapDiagnostic(in EndOfPipeWrite write)
@@ -1976,6 +2006,8 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
         {
             SharpEmu.HLE.GpuMemory.FrameOverlapDiagnostic.NoteGpuWrite(address, (ulong)source.Length, SharpEmu.HLE.GpuMemory.OverlapWrite.CpWrite);
         }
+
+        SharpEmu.HLE.GpuMemory.FrameRecordHooks.GpuValue?.Invoke(address, source);
 
         if (TryPublishEarlyLabel(address, source, kind, causal))
         {

@@ -6,7 +6,7 @@ using SharpEmu.Libs.Gpu.Images;
 namespace SharpEmu.Libs.Gpu.GpuCommands.Registers;
 
 // The three typed register banks of one queue, with the state the register writers carry between packets.
-public sealed class RegisterBanks
+public sealed partial class RegisterBanks
 {
     private ContextRegisters? _savedContext;
     private uint? _savedCompositeDepthSizeXy;
