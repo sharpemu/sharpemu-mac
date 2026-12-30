@@ -407,7 +407,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (kept.Proofs != ReuseProof.None && VerifiesKeptTargets)
         {
-            VerifyAcquiredTargets(record, in state);
+            if (!VerifyAcquiredTargets(record, in state))
+            {
+                return false;
+            }
         }
 
         for (var index = 0; index < state.ColorCount; index++)
@@ -736,14 +739,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 break;
             case ResolvedDrawKind.Draw:
             {
+                _verifyAcquisitionScope = null;
                 var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope, out var restoreMask);
                 if (inPlace && _inPlace.Proofs != ReuseProof.None && VerifiesKeptTargets)
                 {
                     DrawState.CopyBound(ref _verifyAcquired, in state);
-                    RestoreFoundTargets(ref state, restoreMask);
-                    VerifyFoundTargets(record, in _verifyAcquired, in state);
+                    RestoreFoundTargets(ref _verifyAcquired, restoreMask);
+                    inPlace = VerifyFoundTargets(record, in state, in _verifyAcquired);
                 }
-                else if (inPlace)
+
+                if (inPlace)
                 {
                     RestoreFoundTargets(ref state, restoreMask);
                 }
@@ -1297,7 +1302,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             _renderingIsKept = false;
-            AcquireAttachments(context, ref state);
+            if (!TakeVerifiedAcquisition(ref state))
+            {
+                AcquireAttachments(context, ref state);
+            }
+
             NoteAcquiredTargets(record);
         }
 
@@ -2680,6 +2689,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         if (memo == 2)
         {
+            // The key holds the one input the lookup reads that another thread sets (MipStatistics.TitleUsesCounters). A
+            // difference with other words than the memo was asked with is that, and the lookup's answer is the draw's.
+            if (!remembered.Equals(pipeline) && !PipelineMemoKey.Of(DrawState.BoundColors(ref state), in state.Depth, pixelInput, record.Context,
+                    in state.Rendering, record.Topology, record.PrimitiveRestart, state.Programs.DisableBlending, state.Programs.Vertex.Id,
+                    state.Programs.Pixel.Id).Same(in memoKey))
+            {
+                PipelineMemo.NoteRaced();
+                KeepPipeline(kept, in key, in state, pipeline);
+                return true;
+            }
+
             if (!remembered.Equals(pipeline))
             {
                 throw _host.Fatal(

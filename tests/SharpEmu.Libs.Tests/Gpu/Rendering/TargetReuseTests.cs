@@ -277,6 +277,128 @@ public sealed class TargetReuseTests : IDisposable
         }
     }
 
+    private static string Report() => RenderRecorderStatistics.TakeInPlaceReport();
+
+    private static void OnAnotherThread(Action action)
+    {
+        var thread = new Thread(() => action());
+        thread.Start();
+        thread.Join();
+    }
+
+    private static void Once(Action<Action?> set, Action action) => set(() =>
+    {
+        set(null);
+        action();
+    });
+
+    private RegisterBanks SecondDrawKeepsTargets(bool stores)
+    {
+        LiveSwitches.KeepTargetsAcrossDepthState.SetNow(2);
+        LiveSwitches.KeepTargetsBehindStores.SetNow(2);
+        var banks = DepthBanks(WriteAlways);
+        if (stores) StoreAt(Beside);
+        Acquired(banks);
+        _pipelines.Graphics = Programs();
+        if (!stores) Write(banks, ContextRegisterOffset.DbDepthControl, TestLess);
+        Report();
+        return banks;
+    }
+
+    // A guest thread's store moves the binding epoch between the check of the scope and the end of the step made again
+    // (MetalImageCache.MarkPreciseCpuWrite). The draw takes what an ordinary draw would, and the next one is compared again.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void VerifyTellsAnotherThreadsStoreFromADifference(bool stores, bool acquire)
+    {
+        var banks = SecondDrawKeepsTargets(stores);
+        Once(action => { if (acquire) _host.OnAcquireColor = action; else _host.OnFindAttachment = action; },
+            () => OnAnotherThread(() => _host.MoveScope()));
+        // Raced inside the acquire step: its own acquisition is the draw's, there is no second one.
+        Assert.Equal(2, Acquired(banks));
+        var report = Report();
+        Assert.Contains("targets_verify_raced=1 ", report);
+        Assert.Contains("targets_verify_settled=0 ", report);
+        Assert.Contains("targets_verified=0 ", report);
+
+        if (stores) return;
+        Write(banks, ContextRegisterOffset.DbDepthControl, TestAlways);
+        Acquired(banks);
+        report = Report();
+        Assert.Contains("targets_verify_raced=0 ", report);
+        Assert.Contains("targets_verified=1 ", report);
+    }
+
+    // Another thread's store does not lose the clear that the raced acquisition took over.
+    [Fact]
+    public void ARacedAcquisitionKeepsTheClearItTook()
+    {
+        var banks = SecondDrawKeepsTargets(stores: false);
+        _host.ColorMetadataClears[ColorBase] = default;
+        Once(action => _host.OnAcquireColor = action, () =>
+        {
+            _host.ColorMetadataClears.Clear();
+            OnAnotherThread(() => _host.MoveScope());
+        });
+        Acquired(banks);
+        Assert.True(_host.BegunRenderings[^1].ColorAttachments[0].IsClear);
+        Assert.Contains("targets_verify_raced=1 ", Report());
+    }
+
+    // The lookup of the verify is the first behind GPU work that completed: it drops a deferral of the target's DCC keys, which
+    // moves the epoch and nothing else (MetalDccMaterializationTests.ALookupBehindCompletedWorkOnlySettlesTheKeys). The kept
+    // targets stand and their acquisition is still compared.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VerifyTellsALookupThatOnlySettledKeysFromADifference(bool stores)
+    {
+        var banks = SecondDrawKeepsTargets(stores);
+        Once(action => _host.OnFindAttachment = action, () => _host.MoveScope(change: false));
+        Assert.Equal(2, Acquired(banks));
+        var report = Report();
+        Assert.Contains("targets_verify_settled=1 ", report);
+        Assert.Contains("targets_verify_raced=0 ", report);
+        Assert.Contains("targets_verified=1 ", report);
+
+        // A difference beside it is still one.
+        if (stores) return;
+        Once(action => _host.OnFindAttachment = action, () => _host.MoveScope(change: false));
+        _host.ColorMetadataClears[ColorBase] = default;
+        Write(banks, ContextRegisterOffset.DbDepthControl, TestAlways);
+        Assert.Contains("the acquire step", Assert.ThrowsAny<Exception>(() => Acquired(banks)).Message);
+    }
+
+    // The same moves by the step itself: what it found kept is not what the image cache holds now.
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    public void VerifyStopsAtAStepThatChangedTheImageCache(bool stores, bool acquire, bool tells)
+    {
+        var banks = SecondDrawKeepsTargets(stores);
+        _host.TellsScopeMoves = tells;
+        // A host that does not tell whose moves they are: another thread's stops it as well.
+        Action move = tells ? () => _host.MoveScope() : () => OnAnotherThread(() => _host.MoveScope(change: false));
+        Once(action => { if (acquire) _host.OnAcquireColor = action; else _host.OnFindAttachment = action; }, move);
+        var fatal = Assert.ThrowsAny<Exception>(() => Acquired(banks));
+        Assert.Contains($"the {(acquire ? "acquire" : "find")} step of a draw differs", fatal.Message);
+        Assert.Contains("it changed what the image cache holds", fatal.Message);
+    }
+
+    [Fact]
+    public void VerifyStopsAtAStepThatEndedThePass()
+    {
+        var banks = SecondDrawKeepsTargets(stores: false);
+        Once(action => _host.OnFindAttachment = action, () => _host.EndScope());
+        Assert.Contains("it ended the pass", Assert.ThrowsAny<Exception>(() => Acquired(banks)).Message);
+    }
+
     // The uses against the questions the host asks of the state itself.
     [Fact]
     public void TheUsesFollowTheDepthState()

@@ -21,7 +21,11 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // move what the attachments stand on only where they reach the attachments' own bytes: a store to an image the GPU wrote before
 // moves no epoch, so the bytes are compared here, and a store of unknown bytes keeps nothing.
 //
-// verify, for either: such a draw finds and acquires its targets as well, and stops at the first difference.
+// verify, for either: such a draw finds and acquires its targets as well, and stops at the first difference. The scope can move
+// under that work without the kept targets being wrong (JudgeVerified): another thread stored into guest memory an image or its
+// metadata covers (verify_raced), or the lookup was the first behind GPU work that completed and dropped what it had noted of
+// that work's metadata keys (verify_settled). Without verify the next lookup does the second, and the first ends the reuse in
+// TryRestoreAttachments, which asks for the scope again right before the attachments are taken.
 internal sealed partial class RenderRecorder
 {
     [Flags]
@@ -56,13 +60,16 @@ internal sealed partial class RenderRecorder
     private static readonly ThreadCounter[] _storeKeeps = Array.ConvertAll(StoreKeepNames, static _ => new ThreadCounter());
     private static readonly ThreadCounter[] _depthStateKeeps = Array.ConvertAll(DepthStateKeepNames, static _ => new ThreadCounter());
     private static readonly ThreadCounter _keptTargetsVerified = new();
+    private static readonly ThreadCounter _keptTargetsRaced = new();
+    private static readonly ThreadCounter _keptTargetsSettled = new();
     private DrawState _verifyFound = DrawState.Create();
     private DrawState _verifyAcquired = DrawState.Create();
 
     private static string TakeTargetReuseReport() =>
         $"targets_across_depth_state=({Describe(DepthStateKeepNames, _depthStateKeeps)}) " +
         $"targets_behind_stores=({Describe(StoreKeepNames, _storeKeeps)}) " +
-        FormattableString.Invariant($"targets_verified={_keptTargetsVerified.Take()} ");
+        FormattableString.Invariant($"targets_verified={_keptTargetsVerified.Take()} ") +
+        FormattableString.Invariant($"targets_verify_raced={_keptTargetsRaced.Take()} targets_verify_settled={_keptTargetsSettled.Take()} ");
 
     private static string Describe(string[] names, ThreadCounter[] counters) =>
         string.Join(",", names.Zip(counters, static (name, counter) => FormattableString.Invariant($"{name}={counter.Take()}")));
@@ -167,74 +174,130 @@ internal sealed partial class RenderRecorder
         (_inPlace.Proofs & (LiveSwitches.KeepTargetsAcrossDepthState.Value == 2 ? ReuseProof.DepthState : 0)) != 0 ||
         (_inPlace.Proofs & (LiveSwitches.KeepTargetsBehindStores.Value == 2 ? ReuseProof.Stores : 0)) != 0;
 
-    // verify: what finding the targets gives, beside what the kept ones are; the draw's own state is untouched.
-    private void VerifyFoundTargets(ResolvedDraw record, in DrawState asked, in DrawState restored)
+    // verify: what finding the targets gives, beside what the kept ones are; the draw's own state is untouched. False when
+    // another thread moved the scope meanwhile: the draw then finds its targets as one that keeps none.
+    private bool VerifyFoundTargets(ResolvedDraw record, in DrawState asked, in DrawState restored)
     {
-        var kept = _inPlace;
+        var before = _host.DrawScopeMoves;
         DrawState.CopyBound(ref _verifyFound, in asked);
         FindTargets(ref _verifyFound);
-        for (var index = 0; index < restored.ColorCount; index++)
-        {
-            if (_verifyFound.Colors[index].Image != restored.Colors[index].Image)
-            {
-                throw KeptTargetsDiffer(record, "find", $"color {index} is another image");
-            }
-
-            if (!SameColorTarget(in _verifyFound.Colors[index].Resolution, in restored.Colors[index].Resolution))
-            {
-                throw KeptTargetsDiffer(record, "find", $"color {index} resolves to another subresource");
-            }
-        }
-
-        if (restored.DepthResolved)
-        {
-            if (_verifyFound.Depth.Image != restored.Depth.Image)
-            {
-                throw KeptTargetsDiffer(record, "find", "depth is another image");
-            }
-
-            if (!SameDepthTarget(_verifyFound.Depth.Target.Target, restored.Depth.Target.Target))
-            {
-                throw KeptTargetsDiffer(record, "find", "depth resolves to another subresource");
-            }
-        }
-
-        if (_host.DrawScope != kept.Token)
-        {
-            throw KeptTargetsDiffer(record, "find", "the lookup changed what the image cache holds");
-        }
+        return JudgeVerified(record, "find", before, FoundDifference(in _verifyFound, in restored));
     }
 
-    // verify: the acquisition itself, inside the open preparation, right before the kept attachments take its place.
-    private void VerifyAcquiredTargets(ResolvedDraw record, in DrawState state)
+    private static string? FoundDifference(in DrawState found, in DrawState restored)
     {
-        var kept = _inPlace;
-        DrawState.CopyBound(ref _verifyAcquired, in state);
-        AcquireAttachments(record.Context, ref _verifyAcquired);
-        for (var index = 0; index < state.ColorCount; index++)
+        for (var index = 0; index < restored.ColorCount; index++)
         {
-            if (_verifyAcquired.Colors[index].View != kept.Views[index])
+            if (found.Colors[index].Image != restored.Colors[index].Image)
             {
-                throw KeptTargetsDiffer(record, "acquire", $"color {index} has another view");
+                return $"color {index} is another image";
+            }
+
+            if (!SameColorTarget(in found.Colors[index].Resolution, in restored.Colors[index].Resolution))
+            {
+                return $"color {index} resolves to another subresource";
             }
         }
 
-        if (state.Depth.HasTarget && _verifyAcquired.Depth.View != kept.DepthView)
+        if (!restored.DepthResolved)
         {
-            throw KeptTargetsDiffer(record, "acquire", "depth has another view");
+            return null;
         }
 
-        if (!SameRendering(in _verifyAcquired.Rendering, in kept.Rendering))
-        {
-            throw KeptTargetsDiffer(record, "acquire", "the rendering state differs");
-        }
+        return found.Depth.Image != restored.Depth.Image ? "depth is another image"
+            : !SameDepthTarget(found.Depth.Target.Target, restored.Depth.Target.Target) ? "depth resolves to another subresource"
+            : null;
+    }
 
-        if (_host.DrawScope != kept.Token)
+    // verify: the acquisition itself, inside the open preparation, right before the kept attachments take its place. False when
+    // another thread moved the scope meanwhile: what was acquired here is then the draw's (TakeVerifiedAcquisition).
+    private bool VerifyAcquiredTargets(ResolvedDraw record, in DrawState state)
+    {
+        var before = _host.DrawScopeMoves;
+        DrawState.CopyBound(ref _verifyAcquired, in state);
+        AcquireAttachments(record.Context, ref _verifyAcquired);
+        if (!JudgeVerified(record, "acquire", before, AcquiredDifference(in _verifyAcquired, _inPlace)))
         {
-            throw KeptTargetsDiffer(record, "acquire", "the acquisition changed what the image cache holds");
+            _verifyAcquisitionScope = _host.DrawScopeMoves?.All;
+            return false;
         }
 
         _keptTargetsVerified.Increment();
+        return true;
+    }
+
+    private static string? AcquiredDifference(in DrawState acquired, InPlaceDraw kept)
+    {
+        for (var index = 0; index < acquired.ColorCount; index++)
+        {
+            if (acquired.Colors[index].View != kept.Views[index])
+            {
+                return $"color {index} has another view";
+            }
+        }
+
+        return acquired.Depth.HasTarget && acquired.Depth.View != kept.DepthView ? "depth has another view"
+            : !SameRendering(in acquired.Rendering, in kept.Rendering) ? "the rendering state differs"
+            : null;
+    }
+
+    // Whether the kept targets stand after a step made again. The scope was the kept one before the step, so what moved it since
+    // is the step's own work or another thread's; from a host that does not tell whose, every move counts as the step's.
+    private bool JudgeVerified(ResolvedDraw record, string step, DrawScopeMoves? before, string? difference)
+    {
+        var kept = _inPlace;
+        var after = _host.DrawScopeMoves;
+        var token = _host.DrawScope;
+        if (before is { } start && after is { } end)
+        {
+            var own = (ulong)(end.Own - start.Own);
+            if (end.All - DrawScopeMoves.AllOf(kept.Token) != own || (token.IsActive && DrawScopeMoves.AllOf(token) != end.All))
+            {
+                _keptTargetsRaced.Increment();
+                return false;
+            }
+
+            if (end.OwnChanges != start.OwnChanges)
+            {
+                difference ??= "it changed what the image cache holds";
+            }
+            else if (difference is null && own != 0 && token.Scope == kept.Token.Scope)
+            {
+                _keptTargetsSettled.Increment();
+                kept.Token = token;
+                return true;
+            }
+        }
+
+        if (token != kept.Token)
+        {
+            difference ??= !token.IsActive ? "it ended the pass, or left a refresh owed"
+                : token.Scope != kept.Token.Scope ? "it began another pass"
+                : "it changed what the image cache holds";
+        }
+
+        return difference is null ? true : throw KeptTargetsDiffer(record, step, difference);
+    }
+
+    // The scope under which VerifyAcquiredTargets left an acquisition for its draw.
+    private ulong? _verifyAcquisitionScope;
+
+    // The acquisition a raced check made for this draw: a second one would no longer find a clear the first one took over.
+    private bool TakeVerifiedAcquisition(ref DrawState state)
+    {
+        if (_verifyAcquisitionScope is not { } scope)
+        {
+            return false;
+        }
+
+        _verifyAcquisitionScope = null;
+        if (_host.DrawScopeMoves?.All != scope)
+        {
+            return false;
+        }
+
+        DrawState.CopyBound(ref state, in _verifyAcquired);
+        return true;
     }
 
     // The clear value of a colour attachment that loads no clear is what the last clear left there: nothing reads it.

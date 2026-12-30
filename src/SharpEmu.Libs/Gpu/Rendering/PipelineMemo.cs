@@ -152,12 +152,15 @@ internal sealed class PipelineMemo
     private static readonly ThreadCounter _missed = new();
     private static readonly ThreadCounter _replaced = new();
     private static readonly ThreadCounter _verified = new();
+    private static readonly ThreadCounter _raced = new();
     private readonly Entry[] _entries = new Entry[Capacity];
 
     internal static string TakeReport() => FormattableString.Invariant(
-        $"pipe_memo=(hit={_hits.Take()},missed={_missed.Take()},replaced={_replaced.Take()},verified={_verified.Take()}) ");
+        $"pipe_memo=(hit={_hits.Take()},missed={_missed.Take()},replaced={_replaced.Take()},verified={_verified.Take()},verify_raced={_raced.Take()}) ");
 
     internal static void NoteVerified() => _verified.Increment();
+
+    internal static void NoteRaced() => _raced.Increment();
 
     internal static bool Takes(VertexInputInfo vertexInput) => vertexInput.Tessellation is null;
 

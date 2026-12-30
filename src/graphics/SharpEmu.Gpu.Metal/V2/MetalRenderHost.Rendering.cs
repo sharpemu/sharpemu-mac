@@ -2904,6 +2904,15 @@ internal sealed partial class MetalRenderHost
             ? new DrawScopeToken(_renderPassScope, (ulong)_imageCache.Epochs.Binding, _imageCache.ImageSetVersion)
             : default;
 
+    public DrawScopeMoves? DrawScopeMoves
+    {
+        get
+        {
+            var (moves, changes) = MetalImageEpochs.Own;
+            return new DrawScopeMoves((ulong)_imageCache.Epochs.Binding + (ulong)_imageCache.ImageSetVersion, moves, changes);
+        }
+    }
+
     // Once the stream marks a dispatch that may run beside the one before it (DispatchOverlap),
     // compute encoders open concurrent. Every dispatch then leaves a barrier pending, which the
     // next one records unless it is marked too: a queue's dispatches with no barrier, wait or

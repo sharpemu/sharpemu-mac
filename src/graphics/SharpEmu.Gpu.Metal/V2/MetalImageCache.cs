@@ -570,6 +570,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     {
         lock (_imageSetChangeGate)
         {
+            MetalImageEpochs.NoteOwnMove();
             var version = Interlocked.Increment(ref _imageSetVersion);
             // An image without a guest range is found by no address; it still counts as a change of everything.
             _imageSetChanges[version % ImageSetChangeCount] = ImageDescription.IsEmptyRange(range)
@@ -584,6 +585,7 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     {
         lock (_imageSetChangeGate)
         {
+            MetalImageEpochs.NoteOwnMove();
             var version = Interlocked.Increment(ref _imageSetVersion);
             _imageSetChanges[version % ImageSetChangeCount] = (-version, 0, 0);
         }

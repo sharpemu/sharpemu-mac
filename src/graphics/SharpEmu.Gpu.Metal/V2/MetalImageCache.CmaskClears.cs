@@ -320,7 +320,7 @@ internal sealed partial class MetalImageCache
         using (var held = _lock.Hold())
         {
             // Bytes that have landed speak for themselves.
-            CutRecordedDccFillsLocked(address, size);
+            CutRecordedDccFillsLocked(address, size, settled: true);
         }
 
         Span<byte> chunk = stackalloc byte[1024];

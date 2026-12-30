@@ -63,25 +63,74 @@ internal sealed class MetalImageEpochs
 
     public long Binding => Volatile.Read(ref _binding);
 
+    // What the calling thread itself did to an image cache's binding epoch and image set, for a check that has to tell its own
+    // work from another thread's (IRenderHost.DrawScopeMoves). Read as differences, so one count serves every cache.
+    [ThreadStatic]
+    private static long t_ownMoves;
+    [ThreadStatic]
+    private static long t_ownChanges;
+
+    /// <summary>
+    /// The calling thread's moves of <see cref="Binding"/> and the image set, and its changes: the moves that were more than
+    /// a lookup settling DCC keys (<see cref="NoteDccSettled"/>), and the clears it applied to images.
+    /// </summary>
+    public static (long Moves, long Changes) Own => (t_ownMoves, t_ownChanges);
+
+    /// <summary>One move of the binding epoch or the image set (MetalImageCache.NoteImageSetChanged), and a change.</summary>
+    public static void NoteOwnMove()
+    {
+        t_ownMoves++;
+        t_ownChanges++;
+    }
+
+    /// <summary>The calling thread cleared an image's pixels, which moves no epoch when the GPU had written it before.</summary>
+    public static void NoteOwnClear() => t_ownChanges++;
+
+    /// <summary>
+    /// The change just noted was a claim taken for a clear that is not made, the surface having been written since it was due:
+    /// settling too (<see cref="NoteDccSettled"/>), since the surface stays written and a later lookup decides the same.
+    /// </summary>
+    public static void NoteOwnChangeSettled() => t_ownChanges--;
+
     public void NoteShapeChanged()
     {
+        NoteOwnMove();
         Interlocked.Increment(ref _shape);
         Interlocked.Increment(ref _binding);
     }
 
     public void NoteGpuModified()
     {
+        NoteOwnMove();
         Interlocked.Increment(ref _gpuModified);
         Interlocked.Increment(ref _binding);
     }
 
     public void NoteDccChanged()
     {
+        NoteOwnMove();
         Interlocked.Increment(ref _dcc);
         Interlocked.Increment(ref _binding);
     }
 
-    public void NoteBindingChanged() => Interlocked.Increment(ref _binding);
+    /// <summary>
+    /// <see cref="NoteDccChanged"/> for a lookup that dropped what it no longer needs to know of keys whose GPU work has
+    /// completed: a deferral, or the record of a fill. No event tells of the completion, so the first lookup behind it does
+    /// this, whichever draw it belongs to; no image, view, content or claim changed, and a lookup that does not come leaves
+    /// the same to the next one.
+    /// </summary>
+    public void NoteDccSettled()
+    {
+        t_ownMoves++;
+        Interlocked.Increment(ref _dcc);
+        Interlocked.Increment(ref _binding);
+    }
+
+    public void NoteBindingChanged()
+    {
+        NoteOwnMove();
+        Interlocked.Increment(ref _binding);
+    }
 
     // The images whose BindingVersion or ContentVersion moved, in order: slot n of the ring names the image of change n. A
     // reader that holds a set of bindings current asks for the images changed since it last looked and checks only those
