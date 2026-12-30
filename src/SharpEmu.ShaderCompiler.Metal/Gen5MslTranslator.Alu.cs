@@ -1190,6 +1190,13 @@ public static partial class Gen5MslTranslator
 
         private string EmitCvtPkrtzF16F32(Gen5ShaderInstruction instruction)
         {
+            if (_options.PackHalfStep)
+            {
+                var low = HalfTowardZero(F(instruction, 0));
+                var high = HalfTowardZero(F(instruction, 1));
+                return $"(((uint){low}) | (((uint){high}) << 16))";
+            }
+
             var first = TruncateFloat32ForPack(F(instruction, 0));
             var second = TruncateFloat32ForPack(F(instruction, 1));
             return $"(((uint)as_type<ushort>(half({first}))) | (((uint)as_type<ushort>(half({second}))) << 16))";

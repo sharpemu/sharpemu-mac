@@ -229,7 +229,7 @@ public sealed record Gen5MslCodegenOptions(
     /// <item>V_SQRT_F32 as the fast form and one Newton step: exact for squares, within two ulp for all;</item>
     /// <item>V_MIN, V_MAX, V_MIN3, V_MAX3 and V_MED3_F32 with two constants as fmin and fmax, while FLOAT_MODE flushes f32 input
     /// denormals: a NaN still gives the other operand, but either zero may come out of two, and a denormal may stay one;</item>
-    /// <item>V_CVT_PKRTZ_F16_F32 with halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
+    /// <item>V_CVT_PKRTZ_F16_F32 without <see cref="PackHalfStep"/>: halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
     /// <item>an output scale without the positive zero it makes of a negative one;</item>
     /// <item>V_CUBESC_F32 and V_CUBETC_F32 without the flush of their operands: a denormal may stay one.</item>
     /// </list>
@@ -260,6 +260,34 @@ public sealed record Gen5MslCodegenOptions(
     /// <summary>The fast path of a formatted load tests with one comparison that its run of dwords is aligned and inside the
     /// binding (Gen5MslTranslator.RunTests.cs). SHARPEMU_MSL_ROTATED_RUN_TESTS=0 makes the three tests.</summary>
     public bool RotatedRunTests { get; init; } = true;
+
+    /// <summary>V_CVT_PKRTZ_F16_F32 as half() and one step back where that rounded away from zero: the guest's bits for every
+    /// input, without a clamp or a test for infinity (Gen5MslTranslator.HalfTowardZero.cs).
+    /// SHARPEMU_MSL_PACK_HALF_STEP=0 keeps the clamp and the bit mask.</summary>
+    public bool PackHalfStep { get; init; } = true;
+
+    /// <summary>A wave64 compute group of at most 32 threads that must run as one wave, and whose EXEC never holds a lane the
+    /// launch left off, runs as one simdgroup and not as two with the upper one idle (Gen5MslTranslator's PadsToOneSimdgroup).
+    /// SHARPEMU_MSL_NARROW_PARTIAL_WAVES=0 pads it to 64 threads.</summary>
+    public bool NarrowPartialWaves { get; init; } = true;
+
+    /// <summary>What the bound images and samplers decide - a store's channel order and range, a comparison's function and view -
+    /// is a function constant beside the buffer words (<see cref="BufferWordConstants"/>, Gen5MslTranslator.StateWords.cs).
+    /// SHARPEMU_MSL_STATE_WORD_CONSTANTS=0 has the program read it.</summary>
+    public bool StateWordConstants { get; init; } = true;
+
+    /// <summary>A texel address is compared with its extent once, as unsigned. SHARPEMU_MSL_UNSIGNED_TEXEL_GUARDS=0 compares
+    /// it with zero and with the extent.</summary>
+    public bool UnsignedTexelGuards { get; init; } = true;
+
+    /// <summary>A pixel program that asks its wave something asks its quad: which fragments share a wave is not the program's to
+    /// know, and a wave of one quad is one the guest makes (Gen5MslTranslator.QuadWaves.cs). SHARPEMU_MSL_QUAD_WAVES=0 makes the
+    /// SIMD-group the wave.</summary>
+    public bool QuadWaves { get; init; } = true;
+
+    /// <summary>What a pixel program with host interpolants interpolates lies in as few vectors as hold it
+    /// (Gen5InterpolantPacking). Its vertex stage follows the process-wide setting, so only a test sets it here.</summary>
+    public bool PackInterpolants { get; init; } = Gen5InterpolantPacking.Enabled;
 
     /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
     /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
@@ -655,6 +683,11 @@ public sealed record Gen5MslCodegenOptions(
         RotatedRunTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ROTATED_RUN_TESTS") != "0",
         LeanComputeEntry = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LEAN_ENTRY") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
+        PackHalfStep = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACK_HALF_STEP") != "0",
+        StateWordConstants = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STATE_WORD_CONSTANTS") != "0",
+        UnsignedTexelGuards = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNSIGNED_TEXEL_GUARDS") != "0",
+        NarrowPartialWaves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NARROW_PARTIAL_WAVES") != "0",
+        QuadWaves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_QUAD_WAVES") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
         WaveUniformValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_UNIFORM") != "0",

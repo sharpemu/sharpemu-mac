@@ -229,7 +229,7 @@ public static partial class Gen5MslTranslator
             }
         }
 
-        return 16u + (16u * (uint)(parameters.Count + request.VertexInterpolants.Count)) + 48u;
+        return 16u + (16u * (uint)(parameters.Count + Gen5InterpolantPacking.Count(request.VertexInterpolants).Vectors)) + 48u;
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> MeshBudgetReported = new();
@@ -254,10 +254,8 @@ public static partial class Gen5MslTranslator
 
             offset = (offset + 15u) & ~15u;
             offset += 16u * (uint)_vertexOutputs.Count;
-            foreach (var encoded in _request.VertexInterpolants)
-            {
-                offset += Gen5Interpolant.IsEncodedAsHalves(encoded) ? 8u : 16u;
-            }
+            var (interpolants, halves) = Gen5InterpolantPacking.Count(_request.VertexInterpolants);
+            offset += (16u * (uint)interpolants) - (8u * (uint)halves);
 
             return (offset + 15u) & ~15u;
         }
@@ -349,11 +347,12 @@ public static partial class Gen5MslTranslator
             : WaveScratchDwords;
 
 
-        /// <summary>A wave64 primitive shader with no GS half, run as one 32-lane simdgroup.
+        /// <summary>A wave64 primitive shader with no GS half, or a compute wave64 of at most 32 threads that cannot turn on
+        /// another lane (<see cref="PadsToOneSimdgroup"/>), run as one 32-lane simdgroup.
         /// Guest lanes 32..63 do not exist: a lane-mask write to an SGPR pair leaves the high
         /// dword 0, EXEC_HI is 0, V_READLANE / V_READFIRSTLANE of a lane >= 32 read 0,
         /// V_MBCNT_HI passes its addend through and V_WRITELANE to such a lane is a no-op.</summary>
-        private bool IsNarrowWave64 => _meshInfo is { NarrowWave64: true };
+        private bool IsNarrowWave64 => _meshInfo is { NarrowWave64: true } || (_stage == Gen5MslStage.Compute && PadsToOneSimdgroup);
 
         /// <summary>The guest LDS lives in a slot of the device pool: the program uses LDS and
         /// the exact allocation is above the threadgroup-memory threshold.</summary>

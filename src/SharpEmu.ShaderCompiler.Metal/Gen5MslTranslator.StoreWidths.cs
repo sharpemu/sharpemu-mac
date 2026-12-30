@@ -95,7 +95,7 @@ public static partial class Gen5MslTranslator
 
             var dword = _request.Bindings.StorageImageWidthsDword + (uint)(slot / ImageStoreWidth.SlotsPerDword);
             var shift = slot % ImageStoreWidth.SlotsPerDword * ImageStoreWidth.BitsPerSlot;
-            return Temp("uint", $"({ShaderDataDword(dword)} >> {shift}u) & 3u");
+            return Temp("uint", $"({StateWord(dword)} >> {shift}u) & 3u");
         }
 
         // One integer component of a store as the texel component of kind. Through a uint texture a component of a signed

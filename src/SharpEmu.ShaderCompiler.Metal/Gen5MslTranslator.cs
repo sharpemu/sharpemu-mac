@@ -493,7 +493,7 @@ public static partial class Gen5MslTranslator
         /// several whole waves at each wave's pair barrier (<see cref="IsBridgedComputeWaves"/>).
         /// Any other workgroup runs each 32-wide simdgroup as a wave.</summary>
         private bool IsWave64 =>
-            (_waveLaneCount == 64 && _stage == Gen5MslStage.Compute && (ComputeThreads == 64 || PadsPartialWave)) ||
+            (_waveLaneCount == 64 && _stage == Gen5MslStage.Compute && (ComputeThreads == 64 || PadsToWholeWave)) ||
             IsBridgedComputeWaves ||
             IsBridgedMeshWave64;
 
@@ -520,6 +520,20 @@ public static partial class Gen5MslTranslator
             (NeedsWholeWaves || !Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program));
 
         private bool? _padsPartialWave;
+
+        /// <summary>A padded group of at most 32 threads whose EXEC never leaves the launch: the wave's upper 32 lanes are off
+        /// from the first instruction to the last, so the wave is one simdgroup, padded to its 32 lanes, and not two that meet
+        /// at a barrier for every mask, half of them with nothing to do. What an upper lane would hold is what the mesh stage's
+        /// narrow wave64 says of it (<see cref="IsNarrowWave64"/>).</summary>
+        private bool PadsToOneSimdgroup => _padsToOneSimdgroup ??=
+            _options.NarrowPartialWaves && PadsPartialWave && ComputeThreads <= 32 &&
+            Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program);
+
+        private bool? _padsToOneSimdgroup;
+
+        private bool PadsToWholeWave => PadsPartialWave && !PadsToOneSimdgroup;
+
+        private uint PaddedThreads => PadsToOneSimdgroup ? 32u : 64u;
 
         /// <summary>A one-wave64 group that can widen its launch mask starts with EXEC holding only the launched
         /// lanes (upstream's _partialExecAtEntry): those of the group inside the dispatch. The others run with
@@ -744,7 +758,7 @@ public static partial class Gen5MslTranslator
         /// <summary>A wave64 compute program run as independent 32-lane simdgroups: neither one wave of 64 threads nor
         /// bridged. Each simdgroup holds the low 32 lanes of its mask registers, and no thread stands behind the high
         /// ones.</summary>
-        private bool RunsAsHalfWaves => _stage == Gen5MslStage.Compute && _waveLaneCount == 64 && !IsWave64;
+        private bool RunsAsHalfWaves => _stage == Gen5MslStage.Compute && _waveLaneCount == 64 && !IsWave64 && !IsNarrowWave64;
 
         /// <summary>Whether a lane mask written to a general SGPR (V_CMP's or a carry's SDST) is that register alone, as in
         /// a guest wave32 program, whose next register is another value. In a wave64 program the mask is a pair whatever
@@ -1071,7 +1085,7 @@ public static partial class Gen5MslTranslator
                         Gen5MslStage.Vertex or Gen5MslStage.Mesh => (uint)_vertexOutputs.Count,
                         _ => 0,
                     },
-                    _stage == Gen5MslStage.Mesh ? Mesh.ThreadsPerThreadgroup : PadsPartialWave ? 64u : _localSizeX,
+                    _stage == Gen5MslStage.Mesh ? Mesh.ThreadsPerThreadgroup : PadsPartialWave ? PaddedThreads : _localSizeX,
                     PadsPartialWave ? 1u : _localSizeY,
                     PadsPartialWave ? 1u : _localSizeZ,
                     ArgumentLayout: _argumentLayout,
@@ -1187,7 +1201,7 @@ public static partial class Gen5MslTranslator
         /// is not declared.</summary>
         private string ThreadgroupSizeAttribute()
         {
-            var threads = PadsPartialWave ? 64ul : (ulong)_localSizeX * _localSizeY * _localSizeZ;
+            var threads = PadsPartialWave ? (ulong)PaddedThreads : (ulong)_localSizeX * _localSizeY * _localSizeZ;
             return _options.ThreadgroupSizeHint && _stage == Gen5MslStage.Compute && threads is > 1 and <= 1024
                 ? $"[[max_total_threads_per_threadgroup({threads})]] "
                 : string.Empty;
@@ -1235,6 +1249,7 @@ public static partial class Gen5MslTranslator
                     $"[[function_constant({Gen5MslShader.MipStatisticsFunctionConstantIndex})]];");
             }
 
+            var ownText = source.Length;
             AppendBufferWordConstants(source);
             if (_usesRuntimeFormatStore)
             {
@@ -1402,7 +1417,7 @@ public static partial class Gen5MslTranslator
 
             if (_stage == Gen5MslStage.Compute)
             {
-                // A padded wave is dispatched as one 64-thread row; the body numbers its threads in the guest group.
+                // A padded wave is dispatched as one row of its 64 (or 32) threads; the body numbers its threads in the guest group.
                 source.AppendLine(PadsPartialWave
                     ? "    uint3 sharpemu_padded_id [[thread_position_in_threadgroup]],"
                     : "    uint3 sharpemu_local_id [[thread_position_in_threadgroup]],");
@@ -1848,6 +1863,7 @@ public static partial class Gen5MslTranslator
             }
 
             source.AppendLine("}");
+            NarrowWavesToQuads(source, ownText);
         }
 
         // Shared helpers: MSL allows free functions, so unaligned and subdword

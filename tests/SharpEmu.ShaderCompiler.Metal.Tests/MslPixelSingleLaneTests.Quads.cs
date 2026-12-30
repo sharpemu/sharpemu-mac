@@ -85,7 +85,7 @@ public sealed partial class MslPixelSingleLaneTests
     public void AQuadReadIsOneShuffleWhereNoLaneIsAway(string name)
     {
         var (words, narrow, ofTheWave) = QuadsBesideLaneBranches[name];
-        var shader = Compile(words);
+        var shader = Compile(words, SimdLaneBits);
         Assert.True(shader.MasksHoldLaneBits, shader.WaveLanesReason);
         Assert.Equal((narrow, ofTheWave), (NarrowReads(shader.Source), WaveBranches(shader.Source)));
     }
@@ -99,7 +99,7 @@ public sealed partial class MslPixelSingleLaneTests
     [Fact]
     public void ARowReadStaysWide()
     {
-        var source = Compile([Vopc(CmpEqU32, Zero, 6), .. LaneBody, Vop1(1, 9, 0xFA), 0xFF01110A, .. ExportAndEnd]).Source;
+        var source = Compile([Vopc(CmpEqU32, Zero, 6), .. LaneBody, Vop1(1, 9, 0xFA), 0xFF01110A, .. ExportAndEnd], SimdLaneBits).Source;
         Assert.Equal(0, WaveBranches(source));
         Assert.Equal(0, NarrowReads(source));
     }
@@ -115,7 +115,7 @@ public sealed partial class MslPixelSingleLaneTests
             index => $"random quads {(part * 24) + index}", index => new RandomProgram((part * 24) + index, readsQuads: true).Words,
             StringComparer.Ordinal);
         var both = programs.Values.Count(static words =>
-            Compile(words) is { MasksHoldLaneBits: true } shader && NarrowReads(shader.Source) != 0 &&
+            Compile(words, SimdLaneBits) is { MasksHoldLaneBits: true } shader && NarrowReads(shader.Source) != 0 &&
             WaveBranches(shader.Source) < Branches(words));
         output.WriteLine($"{both} programs with a narrow read beside a branch of the lanes");
         Assert.True(both >= 4, "the programs no longer have both");

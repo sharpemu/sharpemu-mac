@@ -223,16 +223,14 @@ public static partial class Gen5MslTranslator
                 for (var component = 0; component < spatial.Length; component++)
                 {
                     spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
-                    guards.Add($"{spatial[component]} >= 0");
-                    guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
+                    AddTexelGuard(guards, spatial[component], ImageExtentQuery(texture, imageClass, component, null));
                 }
 
                 var layerArgument = string.Empty;
                 if (imageClass.Arrayed)
                 {
                     var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
-                    guards.Add($"{layer} >= 0");
-                    guards.Add($"{layer} < (int){texture}.get_array_size()");
+                    AddTexelGuard(guards, layer, $"{texture}.get_array_size()");
                     layerArgument = $", (uint){layer}";
                 }
 
@@ -718,16 +716,14 @@ public static partial class Gen5MslTranslator
             for (var component = 0; component < spatial.Length; component++)
             {
                 spatial[component] = Temp("int", $"as_type<int>({ImageIntegerAddress(image, component)})");
-                guards.Add($"{spatial[component]} >= 0");
-                guards.Add($"{spatial[component]} < (int){ImageExtentQuery(texture, imageClass, component, null)}");
+                AddTexelGuard(guards, spatial[component], ImageExtentQuery(texture, imageClass, component, null));
             }
 
             var layerArgument = string.Empty;
             if (imageClass.Arrayed)
             {
                 var layer = Temp("int", $"as_type<int>({ImageIntegerAddress(image, imageClass.SpatialComponents)})");
-                guards.Add($"{layer} >= 0");
-                guards.Add($"{layer} < (int){texture}.get_array_size()");
+                AddTexelGuard(guards, layer, $"{texture}.get_array_size()");
                 layerArgument = $", (uint){layer}";
             }
 
@@ -936,7 +932,7 @@ public static partial class Gen5MslTranslator
 
             var words = Temp("uint4", $"uint4({string.Join(", ", logical)})");
             var map = Temp("uint",
-                $"{ShaderDataDword(_request.Bindings.StorageImageSwizzlesDword + (uint)slot / 2)} >> {(uint)slot % 2 * 16}u");
+                $"{StateWord(_request.Bindings.StorageImageSwizzlesDword + (uint)slot / 2)} >> {(uint)slot % 2 * 16}u");
             // A signed image stored through its unsigned view: each component is clamped to the signed range of the width
             // its T# format gives (the map's bits 13-14, StoreComponentWidthCode).
             var width = kind == "float" ? null : Temp("uint", $"(({map}) >> {StoreWidthCodeShift}u) & 3u");
@@ -1461,7 +1457,9 @@ public static partial class Gen5MslTranslator
             var packed = IsPackedPixelAttribute(interpolation.Attribute);
             var channel = packed
                 ? $"as_type<float>({WithDefaultHalf(interpolation.Attribute, interpolation.Channel, $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]")})"
-                : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
+                : IsPackedSmooth(interpolation.Attribute)
+                    ? PackedInput(PixelInputControl(interpolation.Attribute) & 0x1Fu, Gen5InterpolantKind.Float, interpolation.Channel)!
+                    : $"{PixelInputField(interpolation.Attribute)}[{interpolation.Channel}]";
             if (IsManuallyInterpolated(interpolation.Attribute))
             {
                 // Only feeds a hand interpolation whose result the host's replaces. That of V_INTERP_P2_F16 goes beside

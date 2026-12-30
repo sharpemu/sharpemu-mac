@@ -199,14 +199,14 @@ public sealed partial class MslPixelSingleLaneTests
         Assert.False(shader.RunsSingleLanes, shader.Source);
         Assert.True(Gen5MslTranslator.BallotPrograms > counted);
         Assert.Contains(reason, shader.WaveLanesReason, StringComparison.Ordinal);
-        Assert.Equal(Compile(words, Ballots).Source, shader.Source);
+        Assert.Equal(Compile(words, QuadBallots).Source, shader.Source);
     }
 
     [Theory]
     [MemberData(nameof(MaskNumberPrograms))]
     public void AMaskReadAsANumberIsBallotedForItsReader(string name)
     {
-        var shader = Compile(MaskNumbers[name]);
+        var shader = Compile(MaskNumbers[name], SimdLaneBits);
         Assert.False(shader.RunsSingleLanes);
         Assert.True(shader.MasksHoldLaneBits, shader.WaveLanesReason);
         Assert.Matches(
@@ -215,7 +215,7 @@ public sealed partial class MslPixelSingleLaneTests
             : @"\bs(\[?\d+\]?) = sharpemu_ballot\(\(s\1 & 1u\) != 0u\);", shader.Source);
         var plain = Compile(MaskNumbers[name], new Gen5MslCodegenOptions { PixelMaskNumbers = false });
         Assert.False(plain.MasksHoldLaneBits);
-        Assert.Equal(Compile(MaskNumbers[name], Ballots).Source, plain.Source);
+        Assert.Equal(Compile(MaskNumbers[name], QuadBallots).Source, plain.Source);
     }
 
     [Fact]

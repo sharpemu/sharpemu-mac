@@ -261,6 +261,7 @@ public static partial class Gen5MslTranslator
                     _request.PixelGuestWave32, out var reason);
                 _manualInterpolationFailure = _manualInterpolation is null ? reason : null;
                 _interpolationRewrites = _manualInterpolation?.Rewrites.ToLookup(rewrite => rewrite.Pc);
+                PackInterpolants();
             }
 
             foreach (var attribute in _pixelAttributes)
@@ -378,15 +379,15 @@ public static partial class Gen5MslTranslator
             int scalars;
             if (_stage == Gen5MslStage.Pixel)
             {
-                scalars = 4 * (_manualInterpolation?.Interpolants.Count ?? 0) + (ReconstructPerspectiveBarycentrics ? 3 : 0) +
+                scalars = 4 * (_manualInterpolation?.Interpolants.Count(interpolant => !IsPacked(interpolant)) ?? 0) + 4 * PackedVectorCount + (ReconstructPerspectiveBarycentrics ? 3 : 0) +
                     ((EnabledPixelInputs & (1u << 13)) != 0 ? 1 : 0) + // the layer, from ANCILLARY
-                    _pixelAttributes.Where(attribute => !_sharedPixelInputs.ContainsKey(attribute) && !IsUnreadInput(attribute))
+                    _pixelAttributes.Where(attribute => !_sharedPixelInputs.ContainsKey(attribute) && !IsUnreadInput(attribute) && !IsPackedSmooth(attribute))
                         .Sum(attribute => PerVertexInputsFromPrimitive && _perVertexAttributes.Contains(attribute) ? 12 : 4);
             }
             else if (_stage == Gen5MslStage.Mesh)
             {
                 var perVertex = MeshPerVertexLocations.Count();
-                scalars = 4 + 4 * (_vertexOutputs.Count + _request.VertexInterpolants.Count) + 12 * perVertex + (perVertex != 0 ? 3 : 0) +
+                scalars = 4 + 4 * (_vertexOutputs.Count + Gen5InterpolantPacking.Count(_request.VertexInterpolants).Vectors) + 12 * perVertex + (perVertex != 0 ? 3 : 0) +
                     (_writesPointSize ? 1 : 0) + (_writesLayer ? 1 : 0) + (_writesViewportIndex ? 1 : 0) + (HostClipDistanceCount != 0 ? 1 : 0);
             }
             else
@@ -414,7 +415,7 @@ public static partial class Gen5MslTranslator
             for (var index = 0; index < attributes.Length; index++)
             {
                 var attribute = attributes[index];
-                if (IsUnreadInput(attribute))
+                if (IsUnreadInput(attribute) || IsPackedSmooth(attribute))
                 {
                     // Its location stays taken, so the other slots keep theirs.
                     continue;
@@ -463,8 +464,14 @@ public static partial class Gen5MslTranslator
                 source.AppendLine($"    {PixelInputType(attribute)} attr{attribute} [[user(locn{locations[index]}){qualifier}]];");
             }
 
+            EmitPackedInputMembers(source);
             foreach (var interpolant in _manualInterpolation?.Interpolants ?? [])
             {
+                if (IsPacked(interpolant))
+                {
+                    continue;
+                }
+
                 var field = InterpolantField(interpolant.Location, interpolant.Kind);
                 var halves = TravelsAsHalves(interpolant);
                 var name = InterpolantName(interpolant.Location, interpolant.Kind, halves);
@@ -879,6 +886,12 @@ public static partial class Gen5MslTranslator
         {
             foreach (var encoded in _request.VertexInterpolants)
             {
+                if (Gen5PackedChannel.IsPacked(encoded))
+                {
+                    EmitPackedExport(Gen5PackedChannel.Decode(encoded), location, param);
+                    continue;
+                }
+
                 var (interpolantLocation, kind) = Gen5Interpolant.Decode(encoded);
                 if (interpolantLocation == location)
                 {
@@ -893,6 +906,12 @@ public static partial class Gen5MslTranslator
         {
             foreach (var encoded in _request.VertexInterpolants.OrderBy(Gen5Interpolant.IsEncodedAsHalves))
             {
+                if (Gen5PackedChannel.IsPacked(encoded))
+                {
+                    EmitPackedOutputMember(source, Gen5PackedChannel.Decode(encoded));
+                    continue;
+                }
+
                 var (location, kind) = Gen5Interpolant.Decode(encoded);
                 var halves = Gen5Interpolant.IsEncodedAsHalves(encoded);
                 source.AppendLine($"    {(halves ? "half4" : "float4")} {InterpolantField(location, kind)} " +

@@ -108,6 +108,13 @@ public sealed class MetalRuntimeDepthCompareTests(ITestOutputHelper output)
             .Select(index => samplerBinding.IndexOf(info.SamplerBinding((uint)index)))
             .ToHashSet();
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var error), error + shader.Source);
+
+        // The same program with the compare words as function constants: made for the bound words, and without values.
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var stated, out error,
+            new Gen5MslCodegenOptions { BufferWordConstants = true }), error);
+        Assert.Equal([request.Bindings.CompareSamplersDword, request.Bindings.CompareImagesDword],
+            stated.BufferWordConstants.Select(static constant => constant.Dword).Order());
+        Assert.True(MetalNative.TryCompileLibrary(stated.Source, out var statedLibrary, out error), error + stated.Source);
         ResourceSpecialization? first = null;
         var visibility = bilinear ? 3f / 16 : 0f;
         foreach (var (format, function, expected) in new (uint, uint, float)[]
@@ -135,6 +142,22 @@ public sealed class MetalRuntimeDepthCompareTests(ITestOutputHelper output)
             var value = BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(result));
             output.WriteLine($"format={format} function={function} filterMode={filterMode} bilinear={bilinear} -> {value} (expected {expected})");
             Assert.Equal(expected, value);
+
+            var push = ShaderData(request, snapshot);
+            uint Word(uint dword) => BinaryPrimitives.ReadUInt32LittleEndian(
+                push.AsSpan((int)(request.Bindings.PushDataStartDword + dword) * 4));
+            foreach (var constants in new (uint, uint)[][]
+                { [], [.. stated.BufferWordConstants.Select(constant => (constant.Index, Word(constant.Dword)))] })
+            {
+                // Made for the words, the function no longer reads them.
+                var data = constants.Length == 0 ? push : new byte[push.Length];
+                Assert.True(MetalNative.TryExecuteWithArgumentBuffer(statedLibrary, stated.EntryPoint, new byte[16],
+                    data, stated.ArgumentLayout!, 1, out result, out _, out error,
+                    textureOfClass: kind => ImageDescriptorBinding.IsDepthCompare(kind) ? (usesColor ? 0 : depth) : (usesColor ? color : 0),
+                    samplerOfElement: element => compareElements.Contains(element) ? compareSampler : plainSampler,
+                    constants: constants), error);
+                Assert.Equal(expected, BitConverter.UInt32BitsToSingle(BinaryPrimitives.ReadUInt32LittleEndian(result)));
+            }
         }
     }
 
