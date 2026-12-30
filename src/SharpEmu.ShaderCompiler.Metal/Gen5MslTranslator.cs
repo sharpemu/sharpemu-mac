@@ -2529,6 +2529,8 @@ public static partial class Gen5MslTranslator
             var block = blocks[blockIndex];
             var instructions = _request.Program.Instructions;
             var waveReductions = FindWaveReductions(block);
+            FindWaveScans(blocks);
+            _waveScanResults.Clear();
             for (var index = block.StartIndex; index < block.EndIndex; index++)
             {
                 var instruction = instructions[index];
@@ -2537,6 +2539,7 @@ public static partial class Gen5MslTranslator
                 var inExecRun = IsExecRunInstruction(instruction) &&
                     !IsUnobservedAluInstruction(instruction) &&
                     !(!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1])) &&
+                    !IsWaveScanInstruction(instruction) &&
                     waveReductions?.ContainsKey(index) != true;
                 if (!inExecRun)
                 {
@@ -2729,7 +2732,12 @@ public static partial class Gen5MslTranslator
                 }
 
                 var emittedFrom = _body.Length;
-                if (!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1]))
+                if (IsWaveScanInstruction(instruction))
+                {
+                    BeginInstruction(instruction);
+                    EmitWaveScanInstruction(instruction);
+                }
+                else if (!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1]))
                 {
                     // One exchange for both reads (see EmitFusedWave64ReadLanes).
                     var second = instructions[++index];

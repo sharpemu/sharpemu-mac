@@ -61,7 +61,13 @@ public static class Gen5ExecFullAnalysis
 
     // The same, and with singleMasks (a 32-lane wave whose backend writes a mask as the one SGPR it is) a compare or
     // carry leaves the next SGPR alone: compilers save EXEC in VCC_HI and compare into VCC_LO inside the block.
-    public static IReadOnlySet<uint> Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave, bool singleMasks)
+    public static IReadOnlySet<uint> Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave, bool singleMasks) =>
+        Analyze(program, wave32, trackLaneSpills, trackWholeWave, singleMasks, entryFull: true);
+
+    // The same for a wave that may be launched with some of its lanes off (entryFull false): EXEC is full only from the
+    // instruction on that sets every lane.
+    public static IReadOnlySet<uint> Analyze(
+        Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave, bool singleMasks, bool entryFull)
     {
         var instructions = program.Instructions;
         var result = new HashSet<uint>();
@@ -82,7 +88,7 @@ public static class Gen5ExecFullAnalysis
         }
 
         var states = new State[instructions.Count];
-        states[0] = new State(true, true, 0);
+        states[0] = new State(true, entryFull, 0);
         var pending = new Queue<int>();
         var queued = new bool[instructions.Count];
         pending.Enqueue(0);

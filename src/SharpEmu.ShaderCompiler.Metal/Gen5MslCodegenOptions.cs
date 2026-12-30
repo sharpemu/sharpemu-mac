@@ -238,6 +238,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_GROUP_HALF_BRANCHES=0 keeps it to one-wave groups.</summary>
     public bool HalfLocalGroupBranches { get; init; } = true;
 
+    /// <summary>A scan of the rows that a wave64 compute program makes to reduce a register over the wave (four DPP row
+    /// shifts, V_PERMLANEX16, reads of lanes 31 and 63) as one SIMD-group reduction a half and one exchange, where nothing
+    /// else reads the scan (<see cref="Ir.Gen5WaveScanAnalysis"/>, Gen5MslTranslator.WaveScans.cs).
+    /// SHARPEMU_MSL_WAVE_SCANS=0 emits the scan as written.</summary>
+    public bool WaveScanReductions { get; init; } = true;
+
     /// <summary>DS_WRITE_B8/B16 and DS_READ_U8/I8/U16/I16 on a group's LDS as byte and short accesses. Before, a store
     /// merged its bits into the dword with a compare-exchange loop, which lanes storing the two halves of one dword
     /// retry, and a short load read two dwords. SHARPEMU_MSL_SUBWORD_LDS=0 emits those.</summary>
@@ -541,6 +547,7 @@ public sealed record Gen5MslCodegenOptions(
                 ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
+        WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
         NativeSubwordLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SUBWORD_LDS") != "0",
         HalfLocalGroupBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",

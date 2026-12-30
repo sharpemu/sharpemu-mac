@@ -2010,7 +2010,8 @@ public static partial class Gen5MslTranslator
         {
             if (!_options.FusedLaneReads || !IsWave64 || IsSingleLaneStage ||
                 first.Opcode != "VReadlaneB32" || second.Opcode != "VReadlaneB32" ||
-                !IsPlainConstantLaneRead(first) || !IsPlainConstantLaneRead(second))
+                !IsPlainConstantLaneRead(first) || !IsPlainConstantLaneRead(second) ||
+                IsWaveScanInstruction(first) || IsWaveScanInstruction(second))
             {
                 return false;
             }
