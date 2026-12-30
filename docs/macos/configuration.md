@@ -238,6 +238,7 @@ undoes an optimization to isolate a miscompile:
 | `SHARPEMU_METAL_V2_BUFFER_WORD_MESH` | on | The same variants for mesh pipelines (primitive-shader programs, e.g. Demon's Souls' G-buffer): the variant specializes the mesh function for the draw's words, so its vertex fetches stop decoding formats at run time (same pixels). Off whenever `SHARPEMU_METAL_V2_BUFFER_WORD_CONSTANTS=0`. `0` keeps every mesh draw on its generic pipeline (counted in `buffer_words=[... generic_kind ...]`); it does not change the MSL. |
 | `SHARPEMU_METAL_V2_BUFFER_WORD_VARIANTS` | on | `0` draws and dispatches with the generic pipelines although variants are built, to measure within one run what they save. |
 | `SHARPEMU_LOD_STATS` | guarded | `always` compiles the LOD statistics counters into every pixel pipeline. |
+| `SHARPEMU_METAL_V2_LOD_CURRENT_IDS` | on | `0` lets a draw count into the LOD counter its texture had when the draw's cached descriptors were built. By default it counts into the one the texture descriptor names now: a texture streamer (Demon's Souls) gives the 256 counters to other textures after every report, and an old id reports one texture's level as another's, so the game keeps loading finer levels than the screen needs, or leaves a texture coarse. |
 
 ## Guest sleeps during host compiles
 
