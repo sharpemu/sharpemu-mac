@@ -334,6 +334,21 @@ public sealed partial class RenderExecutor
             inputs.SampleShading);
     }
 
+    // What the programs of a delta or a take repair are verified against (IShaderPipelineProvider.GetReferenceGraphicsPrograms).
+    // Neither is ever made for a mesh draw (TryResolveGraphicsDelta).
+    internal GraphicsPrograms ResolveReferencePrograms(RegisterBanks banks, in GraphicsProgramInputs inputs) =>
+        _pipelines.GetReferenceGraphicsPrograms(
+            banks,
+            inputs.Mapping,
+            inputs.PixelActive,
+            inputs.DepthBound,
+            inputs.DepthAspectBound,
+            inputs.StencilAspectBound,
+            inputs.TriangleList,
+            inputs.StartInstanceUserData,
+            inputs.BaseVertexUserData,
+            inputs.SampleShading);
+
     // The programs of a draw that differs from the one last describes in its user data words alone (ResolveDelta), or null.
     internal GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
     {
@@ -349,7 +364,7 @@ public sealed partial class RenderExecutor
     internal GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, in GraphicsProgramInputs inputs)
     {
         var held = inputs;
-        return _pipelines.VerifyGraphicsDelta(banks, last, delta, () => ResolveGraphicsPrograms(banks, in held));
+        return _pipelines.VerifyGraphicsDelta(banks, last, delta, () => ResolveReferencePrograms(banks, in held));
     }
 
     // A dispatch's program resolved ahead of it (ParallelProgramPrefetch), or null with the reason it cannot stand for it.

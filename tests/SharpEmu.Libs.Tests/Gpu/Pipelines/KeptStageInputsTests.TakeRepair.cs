@@ -34,6 +34,17 @@ public sealed partial class KeptStageInputsTests
         public bool IsStillCurrent(object assumptions) => Current;
     }
 
+    // What ProgramInputsOf needs of the banks for a draw with a pixel stage.
+    private static void DrawToATarget(RegisterBanks banks)
+    {
+        var targets = RenderExecutorFixtures.Banks().Context;
+        banks.Context.ColorTargets[0] = targets.ColorTargets[0];
+        banks.Context.RenderTargetMask = targets.RenderTargetMask;
+        banks.Context.ShaderInterface.ColorShaderMask = 0xF;
+        banks.Context.ScreenViewport.Primary = targets.ScreenViewport.Primary;
+        banks.MarkWritten(RegisterStamps.AllBits);
+    }
+
     // A draw over the tables of TableShapeCache whose job is resolved, and refused at its take for the given reason.
     private sealed class RefusedDraw : IDisposable
     {
@@ -47,12 +58,7 @@ public sealed partial class KeptStageInputsTests
 
         public RefusedDraw(ShaderPipelineCache cache, RegisterBanks banks, TakeRefusedFor reason)
         {
-            var targets = RenderExecutorFixtures.Banks().Context;
-            banks.Context.ColorTargets[0] = targets.ColorTargets[0];
-            banks.Context.RenderTargetMask = targets.RenderTargetMask;
-            banks.Context.ShaderInterface.ColorShaderMask = 0xF;
-            banks.Context.ScreenViewport.Primary = targets.ScreenViewport.Primary;
-            banks.MarkWritten(RegisterStamps.AllBits);
+            DrawToATarget(banks);
             _reason = reason;
             _executor = new RenderExecutor(_host, cache);
             _prefetch = new ParallelProgramPrefetch(_executor, _host, _concurrent)
@@ -97,9 +103,11 @@ public sealed partial class KeptStageInputsTests
         public void Dispose() => _prefetch.Dispose();
     }
 
-    private RefusedDraw Refused(TakeRefusedFor reason, out ShaderPipelineCache cache)
+    // admitSeen false: the memo keeps the job's resolution under the draw's key at once.
+    private RefusedDraw Refused(TakeRefusedFor reason, out ShaderPipelineCache cache, bool admitSeen = true)
     {
         cache = TableShapeCache(ResolveMemoMode.On);
+        cache.ResolveMemoAdmitSeen = admitSeen;
         PointAtTables(AttributeTable, BufferTable);
         PointPixelAt(ShapeDescriptor(0));
         return new RefusedDraw(cache, _banks, reason);

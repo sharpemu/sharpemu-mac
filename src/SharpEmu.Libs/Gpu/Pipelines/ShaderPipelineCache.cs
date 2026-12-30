@@ -566,6 +566,42 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
     }
 
+    // What a draw made from another's programs is verified against (IShaderPipelineProvider.GetReferenceGraphicsPrograms): the
+    // full resolution, which evaluates both stages from the registers and guest memory. The usual resolution would not do: a memo
+    // hit revalidates the stages the memo holds, by the read proofs and the evaluation the draw under test was just made with, so
+    // a stale stage answers "current" to both. Nothing is stored in the memo or its shapes, and what a full resolution leaves for
+    // the store after it (_lastSources, _lastShape) is put back.
+    public GraphicsPrograms GetReferenceGraphicsPrograms(
+        RegisterBanks banks,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        bool pixelActive,
+        bool depthBound,
+        bool depthAspectBound,
+        bool stencilAspectBound,
+        bool triangleList,
+        int startInstanceUserData,
+        int baseVertexUserData,
+        DrawSampleShading sampleShading)
+    {
+        EnterShared(SharedReason.Verify);
+        var vertexSource = _lastSources[(int)ShaderStage.Vertex];
+        var pixelSource = _lastSources[(int)ShaderStage.Pixel];
+        var shape = _lastShape;
+        try
+        {
+            var flags = KeptFlags(banks.Context, pixelActive, depthBound, depthAspectBound, stencilAspectBound, triangleList, startInstanceUserData,
+                baseVertexUserData, sampleShading);
+            return ResolveFull(banks, targetExportMapping, flags);
+        }
+        finally
+        {
+            _lastSources[(int)ShaderStage.Vertex] = vertexSource;
+            _lastSources[(int)ShaderStage.Pixel] = pixelSource;
+            _lastShape = shape;
+            Monitor.Exit(_resolveGate);
+        }
+    }
+
     // A draw through its shard's memo, under the shard's gate; a miss takes the shared tier inside (ResolveThroughMemo).
     private GraphicsPrograms GetGraphicsProgramsSharded(RegisterBanks banks, ReadOnlySpan<ColorComponentMap> targetExportMapping, in KeptGraphicsFlags flags)
     {
