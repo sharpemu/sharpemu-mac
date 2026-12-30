@@ -77,9 +77,9 @@ internal sealed partial class RenderRecorder
         }
 
         _repeatIndirect = record.Emission.IndirectArgumentsAddress != 0;
-        _repeatVertexStage = vertexInput.Stage;
-        _repeatPixelStage = state.PixelActive ? pixelInput.Stage : default;
-        _repeatNotesSampled = CountsSampledMips(_repeatVertexStage) || CountsSampledMips(_repeatPixelStage);
+        ref readonly var pixelStage = ref PixelStageOf(state.PixelActive, pixelInput);
+        _repeatNotesSampled = CountsSampledMips(in vertexInput.StageRef) || CountsSampledMips(in pixelStage);
+        KeepRepeatStages(in vertexInput.StageRef, in pixelStage);
         _repeatPrimitiveType = record.PrimitiveType;
         _repeatDraw = draw;
         _repeatEmission = emission;
@@ -90,6 +90,21 @@ internal sealed partial class RenderRecorder
         _repeatInterpolators = state.PixelActive ? pixelInput.InterpolatorSettings : [];
         _repeatArmed = true;
         RepeatArms++;
+    }
+
+    // A repeat looks at its stages only to note the textures they count (_repeatNotesSampled).
+    private void KeepRepeatStages(in ShaderStageResources vertex, in ShaderStageResources pixel)
+    {
+        if (_repeatNotesSampled)
+        {
+            _repeatVertexStage = vertex;
+            _repeatPixelStage = pixel;
+        }
+        else if (_repeatVertexStage.Program is not null)
+        {
+            _repeatVertexStage = default;
+            _repeatPixelStage = default;
+        }
     }
 
     // What the two largest refusals of a title that stores from most of its draws are made of (arm_stores_by, arm_emission_by).
@@ -177,8 +192,8 @@ internal sealed partial class RenderRecorder
         }
 
         // A program that reads device addresses names memory no binding does.
-        if (vertexInput.Stage.Program is not { UsesDeviceAddresses: false } ||
-            (state.PixelActive && pixelInput.Stage.Program is not { UsesDeviceAddresses: false }))
+        if (vertexInput.StageRef.Program is not { UsesDeviceAddresses: false } ||
+            (state.PixelActive && pixelInput.StageRef.Program is not { UsesDeviceAddresses: false }))
         {
             return DrawRepeat.ArmRefusal.DeviceAddresses;
         }

@@ -112,16 +112,16 @@ public sealed partial class RenderExecutor
             case ResolvedDrawKind.Draw:
             case ResolvedDrawKind.Tessellation:
                 MarkTargets(record, sequence, into);
-                MarkStageWrites(record.State.Programs.VertexInput.Stage, sequence, into);
+                MarkStageWrites(record.State.Programs.VertexInput.StageRef, sequence, into);
                 if (record.State.Programs.Tessellation is { } tessellation)
                 {
-                    MarkStageWrites(tessellation.Hull.Input.Stage, sequence, into);
-                    if (tessellation.Hull.Input.Stage.Program?.Frontend?.TessellationLocalDataRing is { } ring)
+                    MarkStageWrites(tessellation.Hull.Input.StageRef, sequence, into);
+                    if (tessellation.Hull.Input.StageRef.Program?.Frontend?.TessellationLocalDataRing is { } ring)
                         MarkRange(ring.Address, ring.Bytes, sequence, PendingWriteKind.Buffer, into);
                 }
                 if (record.State.PixelActive)
                 {
-                    MarkStageWrites(record.State.Programs.PixelInput.Stage, sequence, into);
+                    MarkStageWrites(record.State.Programs.PixelInput.StageRef, sequence, into);
                 }
 
                 break;
@@ -145,8 +145,8 @@ public sealed partial class RenderExecutor
     internal void CollectDrawStageWrites(ResolvedDraw record, List<PendingMark> into)
     {
         if (record.Kind != ResolvedDrawKind.Draw || record.State.Programs is not { } programs) return;
-        MarkStageWrites(programs.VertexInput.Stage, 0, into);
-        if (record.State.PixelActive) MarkStageWrites(programs.PixelInput.Stage, 0, into);
+        MarkStageWrites(programs.VertexInput.StageRef, 0, into);
+        if (record.State.PixelActive) MarkStageWrites(programs.PixelInput.StageRef, 0, into);
     }
 
     // The marks a dispatch record would make, collected for a deferred dispatch's finalization.
@@ -164,7 +164,7 @@ public sealed partial class RenderExecutor
             MarkRange(imageCopy.Destination.Description.Data.Address, imageCopy.Destination.Description.Data.Size, sequence, PendingWriteKind.Target, into);
             return;
         }
-        MarkStageWrites(record.Program.Input.Stage, sequence, into);
+        MarkStageWrites(record.Program.Input.StageRef, sequence, into);
         if (record.ConstantFill is { } fill)
         {
             MarkRange(fill.Address, fill.Size, sequence, PendingWriteKind.Fill, into);

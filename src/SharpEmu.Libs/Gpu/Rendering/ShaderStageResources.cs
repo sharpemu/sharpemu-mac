@@ -501,7 +501,12 @@ public sealed class VertexInputInfo
     public ClipSpaceTransform ClipSpace { get; init; }
     public int StartInstanceUserData { get; set; } = -1;
     public int BaseVertexUserData { get; set; } = -1;
-    public ShaderStageResources Stage { get; set; }
+    public ShaderStageResources Stage { get => _stage; set => _stage = value; }
+
+    // The stage where it is: Stage hands out a copy of its 152 bytes, which the draw path cannot afford at every look.
+    // It shows what Stage is set to afterwards.
+    internal ref readonly ShaderStageResources StageRef => ref _stage;
+    private ShaderStageResources _stage;
 
     public VertexInputInfo WithoutStage()
     {
@@ -654,7 +659,12 @@ public sealed class PixelInputInfo
     public bool SampleShading { get; init; }
     public bool EarlyDepth { get; init; }
     public bool ExecuteOnNoop { get; init; }
-    public ShaderStageResources Stage { get; set; }
+    public ShaderStageResources Stage { get => _stage; set => _stage = value; }
+
+    // The stage where it is: Stage hands out a copy of its 152 bytes, which the draw path cannot afford at every look.
+    // It shows what Stage is set to afterwards.
+    internal ref readonly ShaderStageResources StageRef => ref _stage;
+    private ShaderStageResources _stage;
 
     public bool PositionXY => PositionX && PositionY;
 
@@ -699,7 +709,12 @@ public sealed class ComputeInputInfo
     public uint ScratchDwords { get; init; }
     public bool NeedsLocalDataShareBarriers { get; init; }
     public int WorkgroupRegister { get; init; }
-    public ShaderStageResources Stage { get; set; }
+    public ShaderStageResources Stage { get => _stage; set => _stage = value; }
+
+    // The stage where it is: Stage hands out a copy of its 152 bytes, which the draw path cannot afford at every look.
+    // It shows what Stage is set to afterwards.
+    internal ref readonly ShaderStageResources StageRef => ref _stage;
+    private ShaderStageResources _stage;
 }
 
 // The four buffer resource words as the guest writes them.

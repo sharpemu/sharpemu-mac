@@ -54,7 +54,7 @@ public sealed partial class RenderExecutor
 
         var colorCount = (uint)System.Numerics.BitOperations.PopCount(writtenColors);
         var blendExportMasks = state.PixelActive && !state.Programs.DisableBlending
-            ? state.Programs.PixelInput.Stage.Program?.PixelColorExportMasks ?? 0 : 0;
+            ? state.Programs.PixelInput.StageRef.Program?.PixelColorExportMasks ?? 0 : 0;
 
         var key = new DynamicStateKey(
             banks.ContextStamp,

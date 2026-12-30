@@ -311,7 +311,7 @@ internal sealed partial class MetalRenderHost
         _ => throw GpuFatal.Fatal($"The shader stage kind is unknown: stage={kind}."),
     };
 
-    private static ShaderProgramInfo RequireProgram(ShaderStageResources stage)
+    private static ShaderProgramInfo RequireProgram(in ShaderStageResources stage)
     {
         var program = stage.Program ?? throw GpuFatal.Fatal("The stage has no program.");
         if (program.Resources is null || program.Bindings is null)
@@ -514,7 +514,7 @@ internal sealed partial class MetalRenderHost
         _textureMemoStores++;
     }
 
-    public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+    public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         var program = RequireProgram(stage);
         var resources = program.Resources!;

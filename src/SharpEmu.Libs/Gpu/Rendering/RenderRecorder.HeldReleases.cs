@@ -178,7 +178,7 @@ internal sealed partial class RenderRecorder
         }
 
         var vertexInput = state.Programs.VertexInput;
-        var vertexStage = vertexInput.Stage;
+        ref readonly var vertexStage = ref vertexInput.StageRef;
         if (vertexStage.Program is not { } vertexProgram)
         {
             return HoldRefusal.Launch;
@@ -200,7 +200,7 @@ internal sealed partial class RenderRecorder
             return HoldRefusal.ImageRead;
         }
 
-        if (state.PixelActive && state.Programs.PixelInput.Stage is { Program: { } pixelProgram } pixelStage)
+        if (state.PixelActive && state.Programs.PixelInput.StageRef is { Program: { } pixelProgram } pixelStage)
         {
             refusal = StoresOutsideHeldImages(in pixelStage, pixelProgram);
             if (refusal == HoldRefusal.None)

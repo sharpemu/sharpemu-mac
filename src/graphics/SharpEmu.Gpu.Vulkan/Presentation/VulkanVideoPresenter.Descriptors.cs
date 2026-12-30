@@ -1151,7 +1151,7 @@ internal static unsafe partial class VulkanVideoPresenter
             (stage.Stage with { TessellationData = data }).WriteTessellationData(stage.ShaderData);
         }
 
-        public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+        public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
         {
             if (MeshDrawTrace.Active) MeshDrawTrace.Write("stage-binding", $"stage={stage.Program?.Stage} hash=0x{stage.Program?.Hash:X16} shaderBase=0x{stage.ShaderBase:X16} userData={string.Join(",", stage.Resources.UserData.Select(value => value.ToString("X8")))}");
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DescriptorPreparation);
