@@ -385,6 +385,10 @@ public static class LiveSwitches
     // (MetalRenderHost.WantedCommitGoesToDryGpu): 0 off, 1 with a draw or dispatch in it, 2 always.
     public static readonly LiveSwitch CommitWantedWhenGpuDry = Add(Count("SHARPEMU_METAL_V2_COMMIT_WANTED_WHEN_GPU_DRY", unset: 1, most: 2));
 
+    // While a present is queued on the GPU each guest submission with labels gets a command buffer of its own, so its
+    // labels land with it and not with the submissions gathered after it (MetalRenderHost.AfterPresent.cs).
+    public static readonly LiveSwitch SubmissionBuffersAfterPresent = Add(Flag("SHARPEMU_METAL_V2_SUBMISSION_BUFFERS_AFTER_PRESENT"));
+
     // How many images over the same bytes a memoised texture binding may stand beside before it is looked up in full each time
     // (MetalImageCache.TryStampTextureLocked).
     public static readonly LiveSwitch MemoMaxAliases = Add(Count("SHARPEMU_METAL_V2_MEMO_MAX_ALIASES", unset: 1024, most: 65536));

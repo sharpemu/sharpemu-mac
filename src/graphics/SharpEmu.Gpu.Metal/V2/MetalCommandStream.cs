@@ -110,14 +110,23 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
     // A slice's beginning on the worker (DeferredCommandThread.SlicePrologue): the guest CPU's stores before it are new
     // to the bindless heap and the label-staged views, its queue counts the occlusion queries that follow, and an
     // overdue coalesced commit goes out before its work.
-    private void BeginSliceOnWorker(int queueId, ulong submissionId)
+    internal void BeginSliceOnWorker(int queueId, ulong submissionId)
     {
         NoteHeapMemoryChanged();
         NoteLabelStagedReadsSubmission();
         NativeOcclusionBeginQueue(queueId);
+        var ownBuffer = BeginsItsOwnBuffer(queueId, submissionId);
         NoteStreamSubmission(queueId, submissionId);
         EnterCommandMemory(queueId, submissionId);
-        CommitCoalescedIfOverdue();
+        if (ownBuffer)
+        {
+            CommitSubmissionAfterPresent();
+        }
+        else
+        {
+            CommitCoalescedIfOverdue();
+        }
+
         _ = EnsureCommandBuffer();
     }
 
@@ -498,7 +507,7 @@ internal sealed partial class MetalRenderHost : ICommandStreamHost
 
     /// <summary>
     /// Every Stream commit by what made it, most first: stream-submissions, stream-encoders and stream-age (the limit
-    /// reached with no pass open), stream-overdue, stream-dry (CommitWantedWhenGpuDry), stream-capped, stream-idle, stream-frame. Worker thread.
+    /// reached with no pass open), stream-overdue, stream-dry (CommitWantedWhenGpuDry), stream-after-present (SubmissionBuffersAfterPresent), stream-capped, stream-idle, stream-frame. Worker thread.
     /// </summary>
     internal string TakeStreamCommitReasons()
     {

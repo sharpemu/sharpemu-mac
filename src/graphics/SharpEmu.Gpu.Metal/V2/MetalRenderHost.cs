@@ -878,6 +878,11 @@ internal sealed partial class MetalRenderHost :
         NoteCommandBufferForTelemetry();
         MetalMemoryTelemetry.Commits.Add();
         Volatile.Write(ref _submittedSerial, serial);
+        if (why == MetalFlushCause.Present)
+        {
+            NotePresentCommit(serial);
+        }
+
         var residency = _guestMemory.AttachSubmissionResidency(discarded == 0 ? _commandBuffer : default);
         if (discarded == 0)
         {
