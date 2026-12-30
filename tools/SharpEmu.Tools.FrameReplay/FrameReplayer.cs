@@ -211,11 +211,6 @@ internal sealed unsafe partial class FrameReplayer
         FindLabelStores();
         FrameRecordHooks.Attach(null, NoteLabel);
         FrameRecordHooks.AttachReplay(MayGoOn, (work, start, end) => _gpuTimes.Enqueue((work, start, end)));
-        if (_options.KeepsGpuBusy)
-        {
-            _backend.KeepGpuBusy((start, end) => _fillTimes.Enqueue((0, start, end)));
-        }
-
         var passes = new List<Pass>();
         var turns = new List<(int Loop, Pass Pass)>();
         ulong hash = 0;
@@ -240,6 +235,12 @@ internal sealed unsafe partial class FrameReplayer
                 _boundaries.Clear();
                 LoadState();
                 ForgetLabels();
+            }
+
+            // The first pass finds the order, thousands of waits one behind the other, and work of no use stood before each of them.
+            if (_options.KeepsGpuBusy && loop == Math.Min(1, loops - 1))
+            {
+                _backend.KeepGpuBusy((start, end) => _fillTimes.Enqueue((0, start, end)));
             }
 
             TakeSwitch(loop);

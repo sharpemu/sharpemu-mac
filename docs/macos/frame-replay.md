@@ -79,7 +79,7 @@ A difference between two arms that is not clearly larger says nothing. CPU times
 threads take the same cores; compare arm with arm, not a replay with a game.
 
 In the replay the GPU waits for the CPU more than in the game, and where it idles its clock falls: the same dispatch can then take
-twice as long. `--keep-busy` gives the GPU short pieces of arithmetic wherever the recording leaves it idle. A commit of the recording's
+twice as long. `--keep-busy` gives the GPU short pieces of arithmetic wherever the recording leaves it idle, from the second pass on. A commit of the recording's
 work waits for the piece under way, and none starts before that work is finished; the line `kept busy` behind each pass says how much
 time both had on the GPU nevertheless. The pieces count for no `gpu` field. `frame_ms` and `pass_ms` grow by the waits.
 
