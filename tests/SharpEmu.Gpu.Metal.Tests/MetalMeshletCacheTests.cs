@@ -27,6 +27,7 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
         public readonly MetalGuestMemory Memory;
         public readonly MetalMeshletCache Cache;
         private readonly HookedMemory _read;
+        private readonly MetalCompareCrew _crew = new("meshlet test crew");
 
         /// <summary>Runs before each read of guest memory the cache makes, with how many came before it.</summary>
         public Action<int>? BeforeRead
@@ -40,7 +41,7 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
                 Device.Value, Backing, new MetalGuestWindowGranuleTests.BackingMemory(Backing),
                 MetalGuestWindowGranuleTests.GranuleBytes, MetalGuestWindowGranuleTests.MaxWindowBytes);
             _read = new HookedMemory(new MetalGuestWindowGranuleTests.BackingMemory(Backing));
-            Cache = new MetalMeshletCache(Memory, _read, maxVersions, pool);
+            Cache = new MetalMeshletCache(Memory, _read, _crew, maxVersions, pool);
         }
 
         public void Write(uint[] indices, ulong address = RangeAddress)
@@ -72,6 +73,7 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
 
         public void Dispose()
         {
+            _crew.Dispose();
             Memory.Dispose();
             Backing.Dispose();
         }

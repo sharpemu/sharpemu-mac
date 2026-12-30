@@ -6,8 +6,9 @@ using SharpEmu.HLE.Host;
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
-/// Threads that share one thread's work of looking at blocks of memory, a few microseconds each. The caller takes blocks as
-/// they do, and waits for none that has not begun one: with every helper asleep or busy it does all of them itself.
+/// Threads that share one thread's work over blocks of memory, some microseconds each (a heap compare, a meshlet build). The
+/// caller takes blocks as they do, and waits for none that has not begun one: with every helper asleep or busy it does all of
+/// them itself.
 /// </summary>
 internal sealed class MetalCompareCrew : IDisposable
 {

@@ -380,6 +380,9 @@ public static class LiveSwitches
     // 0: none.
     public static readonly LiveSwitch HeapCompareThreads = Add(Count("SHARPEMU_METAL_V2_HEAP_COMPARE_THREADS", unset: 2, most: 4));
 
+    // How many threads build the meshlets of a large index range, the worker included (MeshletChunkBuilder); 1: the worker alone.
+    public static readonly LiveSwitch MeshletBuildThreads = Add(Count("SHARPEMU_METAL_MESHLET_BUILD_THREADS", unset: 3, most: 5, least: 1));
+
     // The heap textures some pass writes are not named to each encoder again while the encoder fence orders them
     // (MetalRenderHost.HeapOrderedByFence).
     public static readonly LiveSwitch HeapFenceOrdered = Add(Flag("SHARPEMU_METAL_V2_HEAP_FENCE_ORDERED"));
@@ -626,14 +629,14 @@ public static class LiveSwitches
         ParseBarEnvironment(Environment.GetEnvironmentVariable(name), unset),
         ParseBar, static value => value.ToString(CultureInfo.InvariantCulture));
 
-    private static LiveSwitch Count(string name, int unset, int most) => new(name, LiveOwner.Worker, $"0..{most}",
-        ParseCountEnvironment(name, Environment.GetEnvironmentVariable(name), unset, most),
-        text => ParseCount(text, most), static value => value.ToString(CultureInfo.InvariantCulture));
+    private static LiveSwitch Count(string name, int unset, int most, int least = 0) => new(name, LiveOwner.Worker, $"{least}..{most}",
+        ParseCountEnvironment(name, Environment.GetEnvironmentVariable(name), unset, most, least),
+        text => ParseCount(text, most, least), static value => value.ToString(CultureInfo.InvariantCulture));
 
-    /// <summary>The start value of a count from 0 to <paramref name="most"/>: refused when it is none.</summary>
-    internal static int ParseCountEnvironment(string name, string? value, int unset, int most) =>
+    /// <summary>The start value of a count from <paramref name="least"/> to <paramref name="most"/>: refused when it is none.</summary>
+    internal static int ParseCountEnvironment(string name, string? value, int unset, int most, int least = 0) =>
         string.IsNullOrWhiteSpace(value) ? unset
-        : ParseCount(value, most) ?? throw new InvalidOperationException($"{name}={value} is not a number from 0 to {most}.");
+        : ParseCount(value, most, least) ?? throw new InvalidOperationException($"{name}={value} is not a number from {least} to {most}.");
 
     /// <summary>The start value of the pose scan is always 0: a scan at launch would find nothing, so asking for one is refused.</summary>
     internal static int ParsePoseScanEnvironment(string? value) =>
@@ -647,8 +650,8 @@ public static class LiveSwitches
         : throw new InvalidOperationException(
             $"{FrameTrace.Variable}={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
 
-    private static int? ParseCount(string text, int most) =>
-        int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value <= most ? value : null;
+    private static int? ParseCount(string text, int most, int least = 0) =>
+        int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value >= least && value <= most ? value : null;
 
     /// <summary>The start value of a switch that is on unless turned off, or off unless turned on: refused when neither.</summary>
     internal static int ParseFlagEnvironment(string name, string? value, int unset = 1) =>

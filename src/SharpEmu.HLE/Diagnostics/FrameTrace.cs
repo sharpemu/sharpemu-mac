@@ -71,7 +71,7 @@ public enum FrameTraceWait : byte
     WorkerIdle,
     /// <summary>The worker, for another thread's pipeline build.</summary>
     Pipeline,
-    /// <summary>The worker, for the threads that compare the heap with it.</summary>
+    /// <summary>The worker, for the threads that compare the heap or build meshlets with it.</summary>
     CompareCrew,
     /// <summary>The command stream, with no submission.</summary>
     StreamNoWork,

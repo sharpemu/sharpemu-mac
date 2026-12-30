@@ -346,7 +346,7 @@ internal sealed class MetalMeshletCache
     private readonly int _maxVersions;
     private int _versionCount;
     private readonly byte[] _chunk = new byte[HashChunkBytes];
-    private readonly MeshletBuilder.Scratch _scratch = new();
+    private readonly MeshletChunkBuilder _builder;
     private readonly System.IO.Hashing.XxHash3 _hasher = new();
     private uint[] _indices = [];
     private readonly List<(nint Buffer, nint Contents, ulong Bytes, ulong Serial)> _retired = [];
@@ -374,15 +374,25 @@ internal sealed class MetalMeshletCache
     private long _readTicks;
     private long _builderTicks;
     private long _allocTicks;
+    // Builds split into chunks (MeshletChunkBuilder), those no other thread took a chunk of, and what the chunks cost.
+    private long _chunkedBuilds;
+    private long _unhelpedBuilds;
+    private long _chunks;
+    private long _helpedChunks;
+    private long _helperNanoseconds;
+    private long _mergeTicks;
     private long _evictions;
     private long _versionHits;
     private long _poolHits;
     private long _residentChurn;
 
+    /// <param name="crew">The threads that share the build of a large range; the caller's to end.</param>
     /// <param name="maxVersions">Versions kept per key, 1 to 4; the env setting when null.</param>
     /// <param name="pool">Whether buffers are pooled; the env setting when null.</param>
-    public MetalMeshletCache(MetalGuestMemory guestMemory, ICpuMemory memory, int? maxVersions = null, bool? pool = null)
+    public MetalMeshletCache(
+        MetalGuestMemory guestMemory, ICpuMemory memory, MetalCompareCrew crew, int? maxVersions = null, bool? pool = null)
     {
+        _builder = new MeshletChunkBuilder(crew);
         _pool = pool ?? DefaultPool;
         _guestMemory = guestMemory;
         _memory = memory;
@@ -536,8 +546,8 @@ internal sealed class MetalMeshletCache
         }
 
         var readDone = System.Diagnostics.Stopwatch.GetTimestamp();
-        var built = _scratch;
-        MeshletBuilder.BuildInto(indices, maxVertices, maxPrimitives, built);
+        var built = _builder;
+        built.Build(_indices, (int)indexCount, maxVertices, maxPrimitives, SharpEmu.HLE.Diagnostics.LiveSwitches.MeshletBuildThreads.Value);
         var builderDone = System.Diagnostics.Stopwatch.GetTimestamp();
         var wordCount = built.WordCount;
         var size = _pool ? SizeClass((ulong)wordCount * sizeof(uint)) : (ulong)wordCount * sizeof(uint);
@@ -562,9 +572,20 @@ internal sealed class MetalMeshletCache
         }
 
         var buffer = TakeBuffer(size, out var contents);
+        var mergeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         unsafe
         {
             built.CopyTo(new Span<uint>((void*)contents, wordCount));
+        }
+
+        if (built.ChunkCount > 1)
+        {
+            _mergeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - mergeStarted;
+            _chunkedBuilds++;
+            _unhelpedBuilds += built.HelpedChunks == 0 ? 1 : 0;
+            _chunks += built.ChunkCount;
+            _helpedChunks += built.HelpedChunks;
+            _helperNanoseconds += built.HelperNanoseconds;
         }
 
         var entry = new Entry
@@ -856,6 +877,8 @@ internal sealed class MetalMeshletCache
             $"recurring={_buildsBy[(int)BuildReason.Recurring]}] " +
             $"meshlet_hash_kb={_hashBytes / 1024} meshlet_build_kb={_buildBytes / 1024} " +
             $"meshlet_build_split_ms=[read={Ms(_readTicks)} build={Ms(_builderTicks)} alloc={Ms(_allocTicks)}] " +
+            $"meshlet_chunked=[builds={_chunkedBuilds} unhelped={_unhelpedBuilds} chunks={_chunks} helped={_helpedChunks} " +
+            $"helper_cpu_ms={(_helperNanoseconds / 1e6).ToString("F2", culture)} merge_ms={Ms(_mergeTicks)}] " +
             $"meshlet_entries={_slots.Count} meshlet_evictions={_evictions} " +
             $"meshlet_version_hits={_versionHits} meshlet_versions={_versionCount} " +
             $"meshlet_pool_hits={_poolHits} meshlet_pool_mb={_freeBytes / (1024 * 1024)} meshlet_resident_churn={_residentChurn}";
@@ -871,6 +894,12 @@ internal sealed class MetalMeshletCache
         _readTicks = 0;
         _builderTicks = 0;
         _allocTicks = 0;
+        _chunkedBuilds = 0;
+        _unhelpedBuilds = 0;
+        _chunks = 0;
+        _helpedChunks = 0;
+        _helperNanoseconds = 0;
+        _mergeTicks = 0;
         _evictions = 0;
         _versionHits = 0;
         _poolHits = 0;

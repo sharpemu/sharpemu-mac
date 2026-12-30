@@ -2733,7 +2733,7 @@ internal sealed partial class MetalRenderHost
 
     private MetalMeshletCache? _meshletCache;
 
-    private MetalMeshletCache MeshletCache => _meshletCache ??= new MetalMeshletCache(_guestMemory, _memory);
+    private MetalMeshletCache MeshletCache => _meshletCache ??= new MetalMeshletCache(_guestMemory, _memory, _workerCrew);
 
     // The cached meshlets of the bound draw's index range, or false (counted by reason)
     // when it runs as whole-triangle subgroups.
