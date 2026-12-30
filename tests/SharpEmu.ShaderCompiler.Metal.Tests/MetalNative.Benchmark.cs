@@ -302,7 +302,7 @@ internal static partial class MetalNative
                     case MslArgumentFieldKind.Pointer:
                         BitConverter.TryWriteBytes(
                             arguments.AsSpan((int)field.ByteOffset),
-                            FindTable(tables, field.Kind) is { } table ? SendULong(table.Buffer, Selector("gpuAddress")) : SharedTableAddress());
+                            FindTable(tables, field.Kind) is { } table ? SendULong(table.Buffer, Selector("gpuAddress")) + table.Offset : SharedTableAddress());
                         break;
                     case MslArgumentFieldKind.Word:
                         BitConverter.TryWriteBytes(

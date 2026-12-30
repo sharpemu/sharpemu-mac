@@ -532,6 +532,13 @@ public sealed record Gen5MslCodegenOptions(
     /// structured loop of an invocation against one shared counter again.</summary>
     public bool PerLoopStepCounters { get; init; } = true;
 
+    /// <summary>An access through a guest pointer translates the address with two loads from a flat table the host puts
+    /// in front of the sorted ranges (<see cref="Resources.DeviceAddressFlatLayout"/>, address_flat_prelude.msl), instead of a
+    /// remembered range, a granule index and a binary search at every access: one program of 4,563 guest instructions had
+    /// 72,550 native ones, 34,000 this way. Words, dropped stores and what is reported are the same.
+    /// SHARPEMU_MSL_FLAT_ADDRESSES=0 searches again; the host reads the same variable and leaves the flat table out.</summary>
+    public bool FlatDeviceAddresses { get; init; } = true;
+
     /// <summary>The per-dword path of a multi-dword device-address access whose span did not resolve whole (it
     /// crosses a 16 KB page or is unmapped; <see cref="DeviceAddressSpans"/>) calls out-of-line copies of the dword load
     /// and store (sharpemu_load_device_dword_fallback, Gen5MslTranslator.Resources.cs) instead of inlining the page-table
@@ -647,6 +654,7 @@ public sealed record Gen5MslCodegenOptions(
         StaticScratchSlots = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STATIC_SCRATCH") != "0",
         MeshExitJoin = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_EXIT_JOIN") == "1",
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
+        FlatDeviceAddresses = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FLAT_ADDRESSES") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",
         AliasComputeBridgeIntoLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ALIAS_BRIDGE_LDS") != "0",

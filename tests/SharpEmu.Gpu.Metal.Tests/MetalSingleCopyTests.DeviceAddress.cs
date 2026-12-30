@@ -54,10 +54,10 @@ public sealed unsafe partial class MetalSingleCopyTests
     private static string TempDirectory() => Path.Combine(Path.GetTempPath(), $"sharpemu-sc-da-{Guid.NewGuid():N}");
 
     // Reads one dword per address through the device-address table, as a translated program does.
-    private static uint[] Probe(Rig rig, MetalDeviceAddressTable table, MetalDeviceAddressReach reach, ulong[] probes)
+    private static uint[] Probe(Rig rig, MetalDeviceAddressTable table, MetalDeviceAddressReach reach, ulong[] probes, bool flat)
     {
         var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(
-            "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude() + ProbeKernel, "probe");
+            "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude(flat) + ProbeKernel, "probe");
         try
         {
             var harness = rig.Harness;
@@ -69,7 +69,17 @@ public sealed unsafe partial class MetalSingleCopyTests
             var encoder = harness.CommandBuffer.ComputeEncoder();
             encoder.SetComputePipelineState(pipeline);
             var setBuffer = MetalNative.Selector("setBuffer:offset:atIndex:");
-            encoder.SetBuffer(MetalStage.Compute, tableBuffer, 0, 0);
+            using var flatTable = new MetalFlatAddressTable(rig.Memory, reach.FlatFeedback);
+            if (flat)
+            {
+                flatTable.Take(table, null, 1, 0);
+                encoder.SetBuffer(MetalStage.Compute, flatTable.Buffer, (nuint)flatTable.Offset, 0);
+            }
+            else
+            {
+                encoder.SetBuffer(MetalStage.Compute, tableBuffer, 0, 0);
+            }
+
             encoder.SetBytes(MetalStage.Compute, (nint)(&count), sizeof(uint), 1);
             encoder.SetBuffer(MetalStage.Compute, reach.Buffer, 0, 2);
             encoder.SetBuffer(MetalStage.Compute, addresses, 0, 3);
@@ -247,8 +257,10 @@ public sealed unsafe partial class MetalSingleCopyTests
     // flags it, the shader reads zero there (not the dummy's sentinel) and reports the page, and
     // the host gives the chunk back, pins it and sets the title's kill switch. The next table
     // flags nothing and the program reads the guest's bytes.
-    [Fact]
-    public void AReleasedChunkReadThroughTheTableIsTrappedGivenBackAndPinned()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReleasedChunkReadThroughTheTableIsTrappedGivenBackAndPinned(bool flat)
     {
         if (!RequireDevice()) return;
         using var pins = new PinsOn();
@@ -266,7 +278,7 @@ public sealed unsafe partial class MetalSingleCopyTests
         var reach = new MetalDeviceAddressReach(rig.Memory, null);
         var inside = rig.ImageAddress + Chunk + 0x40;
         var outside = rig.ImageAddress + size + 0x80;
-        var results = Probe(rig, table, reach, [inside, outside]);
+        var results = Probe(rig, table, reach, [inside, outside], flat);
         Assert.Equal(0u, results[0]);
         Assert.Equal(BitConverter.ToUInt32(beside, 0x80), results[1]);
 
@@ -304,7 +316,7 @@ public sealed unsafe partial class MetalSingleCopyTests
         rig.Submit();
         table.Recut(rig.Memory);
         Assert.Equal(0, table.TrapEntryCount);
-        results = Probe(rig, table, reach, [inside, outside]);
+        results = Probe(rig, table, reach, [inside, outside], flat);
         Assert.Equal(BitConverter.ToUInt32(bytes, (int)(Chunk + 0x40)), results[0]);
         Assert.Equal(BitConverter.ToUInt32(beside, 0x80), results[1]);
         pages.Clear();
@@ -315,8 +327,10 @@ public sealed unsafe partial class MetalSingleCopyTests
     // The shadow mode runs the protocol to the end but punches and empties nothing: the guest
     // copy keeps its bytes, the GPU reads them through the windows, the table still flags the
     // chunks, and the trap counts the read as a shadow hit, lets it through, and sets no switch.
-    [Fact]
-    public void TheShadowModeReleasesNothingAndCountsWhatWouldHaveBeenRead()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheShadowModeReleasesNothingAndCountsWhatWouldHaveBeenRead(bool flat)
     {
         if (!RequireDevice()) return;
         using var pins = new PinsOn(false);
@@ -338,7 +352,7 @@ public sealed unsafe partial class MetalSingleCopyTests
         Assert.Equal(1, table.TrapEntryCount);
         var reach = new MetalDeviceAddressReach(rig.Memory, null);
         var inside = rig.ImageAddress + 2 * Chunk + 0x10;
-        var results = Probe(rig, table, reach, [inside]);
+        var results = Probe(rig, table, reach, [inside], flat);
         Assert.Equal(BitConverter.ToUInt32(bytes, (int)(2 * Chunk + 0x10)), results[0]);
         var pages = new List<ulong>();
         var hits = reach.TakeTrapHits(pages);

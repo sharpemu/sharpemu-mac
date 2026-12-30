@@ -1,0 +1,95 @@
+// Finds the mapped range of a guest address; a miss records the page in the fault bitmap.
+static inline device uint* sharpemu_resolve_device_address(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, thread bool& valid)
+{
+    ulong masked = address & {{address_mask}};
+    ulong page = masked >> {{page_bits}}u;
+    if (page - cache.first_page < cache.page_count)
+    {
+        valid = true;
+        ulong byte_offset = ((page - cache.first_page) << {{page_bits}}u) + (masked & {{page_offset_mask}});
+        return (device uint*)((device uchar*)cache.base + byte_offset);
+    }
+
+    // range_count carries the table's entry count in its low 31 bits and, in bit 31, whether
+    // the host appended a granule index after the entries. The index narrows the search to
+    // the entries that can matter for this page; the result is the same upper bound the
+    // full search finds, and a page outside the index's coverage takes the full search.
+    uint entry_count = range_count & 0x7FFFFFFFu;
+    uint low = 0u;
+    uint high = entry_count;
+    if ((range_count & 0x80000000u) != 0u)
+    {
+        device const uint* index = (device const uint*)(ranges + entry_count);
+        ulong granule = (page >> index[0]) - (ulong(index[3]) << 32 | ulong(index[2]));
+        if (granule < ulong(index[1]))
+        {
+            uint2 bucket = *(device const uint2*)(index + 4u + (uint)granule * 2u);
+            low = bucket.x;
+            high = bucket.y;
+        }
+    }
+    for (uint step = 0u; step < {{search_steps}}u && low < high; step++)
+    {
+        uint middle = low + ((high - low) >> 1u);
+        bool move_up = ranges[middle].first_page <= page;
+        low = move_up ? middle + 1u : low;
+        high = move_up ? high : middle;
+    }
+    valid = false;
+    if (low != 0u)
+    {
+        Gen5AddressRange range = ranges[low - 1u];
+        // The low 32 bits of page_count are the page count. Bit 63 marks a range in a guest
+        // memory window this submission did not name resident, bits 32..61 its granule.
+        // The access still goes through - the window's pages are mapped for the life of
+        // the buffer - and the granule is reported in the feedback words (word 0 counts such
+        // lookups, then from word 8 one bit per granule) so the host names it from then on.
+        ulong page_count = range.page_count & 0xFFFFFFFFul;
+        if (page - range.first_page < page_count)
+        {
+            ulong flags = range.page_count >> 62u;
+            if (flags == 1ul)
+            {
+                // Bit 62: the range's backing chunks are single-copy released (their GPU alias
+                // pages are a hole), bits 32..61 its first backing page. The hit is counted in
+                // word 1 and its backing page set in the bitmap words 2 and 3 locate, so the
+                // host gives the chunk back and keeps it. Word 4 set is the shadow mode, where
+                // nothing was emptied and the access goes through; otherwise it reads zero and
+                // a store is dropped. Never cached: every access to the range is seen.
+                uint backing_page = ((uint)(range.page_count >> 32u) & 0x3FFFFFFFu) + (uint)(page - range.first_page);
+                uint bitmap_word = backing_page >> 5u;
+                if (bitmap_word < faults[3])
+                {
+                    atomic_fetch_or_explicit((device atomic_uint*)(faults + faults[2] + bitmap_word), 1u << (backing_page & 31u), memory_order_relaxed);
+                }
+                atomic_fetch_add_explicit((device atomic_uint*)(faults + 1u), 1u, memory_order_relaxed);
+                if (faults[4] == 0u)
+                {
+                    return nullptr;
+                }
+                valid = true;
+                ulong trap_offset = ((page - range.first_page) << {{page_bits}}u) + (masked & {{page_offset_mask}});
+                return (device uint*)((device uchar*)range.base + trap_offset);
+            }
+            if (flags != 0ul)
+            {
+                uint granule = (uint)(range.page_count >> 32u) & 0x3FFFFFFFu;
+                atomic_fetch_or_explicit((device atomic_uint*)(faults + 8u + (granule >> 5u)), 1u << (granule & 31u), memory_order_relaxed);
+                atomic_fetch_add_explicit((device atomic_uint*)faults, 1u, memory_order_relaxed);
+            }
+            valid = true;
+            cache.first_page = range.first_page;
+            cache.page_count = page_count;
+            cache.base = range.base;
+            ulong byte_offset = ((page - range.first_page) << {{page_bits}}u) + (masked & {{page_offset_mask}});
+            return (device uint*)((device uchar*)range.base + byte_offset);
+        }
+    }
+    uint page_index = (uint)page;
+    uint word = page_index >> 5u;
+    if (word < fault_words)
+    {
+        atomic_fetch_or_explicit((device atomic_uint*)(faults + word), 1u << (page_index & 31u), memory_order_relaxed);
+    }
+    return nullptr;
+}

@@ -1,0 +1,18 @@
+// Reads the flat table only (address_flat_prelude.msl): a base the program never loads through is no fault. The word 2048
+// further on says how many pages of the range are left from this one, where the page is not reported.
+static inline Gen5AddressRegion sharpemu_address_region(device const Gen5AddressRange* ranges, uint range_count, ulong address)
+{
+    device const uint* flat = (device const uint*)ranges - {{flat_top_words}}u;
+    uint2 at = as_type<uint2>(address & {{address_mask}});
+    uint slot = flat[min(at.y << {{flat_top_carry}}u | at.x >> {{flat_top_shift}}u, {{flat_top_count}}u)] + extract_bits(at.x, {{page_bits}}u, {{flat_leaf_bits}}u);
+    uint page = flat[slot];
+    uint pages = flat[slot + {{flat_leaf_pages}}u];
+    Gen5AddressRegion region = { nullptr, 0u };
+    if ((int)page > 0 && (at.x & 3u) == 0u)
+    {
+        uint offset = at.x & {{page_offset_mask}};
+        region.origin = (device uchar*)as_type<ulong>(uint2(page << {{page_bits}}u | offset, page >> {{flat_page_carry}}u));
+        region.room = (min(pages, 0x1FFFFu) << {{page_bits}}u) - offset;
+    }
+    return region;
+}

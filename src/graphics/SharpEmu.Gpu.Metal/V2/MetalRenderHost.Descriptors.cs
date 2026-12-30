@@ -2750,12 +2750,14 @@ internal sealed partial class MetalRenderHost
     private ulong _deviceAddressTableVersion;
     private MetalDeviceAddressTableVersions? _deviceAddressTableVersions;
     private bool _deviceAddressTableKept;
+    private MetalFlatAddressTable? _flatAddressTable;
 
     private void HoldPreparedDeviceAddressTable()
     {
         if (_preparation is not null && _submissionSerial != _preparationSerial)
         {
             _deviceAddressTableVersions?.HoldSince(_preparationSerial, _submissionSerial);
+            _flatAddressTable?.HoldSince(_preparationSerial, _submissionSerial);
         }
     }
 
@@ -2810,6 +2812,18 @@ internal sealed partial class MetalRenderHost
             }
         }
         var namedWindows = DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null;
+        if (MetalFlatAddressTable.Enabled)
+        {
+            // SHARPEMU_MSL_FLAT_ADDRESSES: the shaders look addresses up in a flat table, which is kept while it stands.
+            var flat = _flatAddressTable ??= new MetalFlatAddressTable(_guestMemory, Reach.FlatFeedback);
+            var version = flat.Version;
+            _deviceAddressTable = flat.Take(table, namedWindows, _submissionSerial, CompletedSerial);
+            _deviceAddressTableVersion += flat.Version != version ? 1UL : 0;
+            _deviceAddressEntryCount = (uint)table.Count;
+            _deviceAddressTableSerial = _submissionSerial;
+            return _deviceAddressTable;
+        }
+
         // SHARPEMU_METAL_V2_DA_FINE_INDEX: a table that stands gets a fine index and is kept; until then, or with 0, every
         // submission has its own copy with a coarse one.
         var fineIndex = SharpEmu.HLE.Diagnostics.LiveSwitches.DeviceAddressFineIndex.Value;

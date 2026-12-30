@@ -430,6 +430,10 @@ internal sealed class MetalDeviceAddressReach
 
     public ulong FeedbackAddress { get; }
 
+    /// <summary>Where the flat table's notes point (<see cref="MetalFlatAddressTable"/>): the bits the search sets itself.</summary>
+    public MetalFlatFeedback FlatFeedback =>
+        new(HeaderWords * 32, (uint)_trapFirstWord * 32, (uint)_trapWords * 32, _memory.IsSingleCopyShadow);
+
     /// <summary>The granules the title's device-address programs are known to reach.</summary>
     public MetalWindowSet Reached { get; } = new();
 

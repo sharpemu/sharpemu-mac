@@ -58,7 +58,8 @@ public static partial class Gen5MslTranslator
         source.AppendLine();
         source.AppendLine("using namespace metal;");
         source.AppendLine();
-        CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls);
+        CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls,
+            flatDeviceAddresses: options.FlatDeviceAddresses);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
             options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses, options.NativeFloatEdges, options.RotatedRunTests);
         return source.ToString();
@@ -1215,7 +1216,8 @@ public static partial class Gen5MslTranslator
             // no OpArrayLength equivalent, so buffer extents travel with the
             // dispatch instead of being queried in-shader.
             var preludes = ModulePreludes();
-            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls, UsesAddressRegions);
+            AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls, UsesAddressRegions,
+                _options.FlatDeviceAddresses && _hasDeviceAddressTable);
 
             // A request binds one argument buffer per stage; its lengths replace the uniforms.
             EmitResourceStruct(source);
@@ -1963,7 +1965,7 @@ public static partial class Gen5MslTranslator
         // The helpers ahead of the resource struct: the unified-format decoder and the
         // device-address page table.
         internal static void AppendLeadingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool outOfLineDeviceAddresses = false,
-            bool deviceFallbackCalls = false, bool addressRegions = false)
+            bool deviceFallbackCalls = false, bool addressRegions = false, bool flatDeviceAddresses = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
             if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch | Gen5MslPreludes.DeviceFormatFetch)) != 0)
@@ -1975,10 +1977,10 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0, deviceFallbackCalls);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0, deviceFallbackCalls, flatDeviceAddresses);
             if (addressRegions)
             {
-                source.Append(AddressRegionPrelude());
+                source.Append(AddressRegionPrelude(flatDeviceAddresses));
             }
         }
 

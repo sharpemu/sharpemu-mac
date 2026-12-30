@@ -277,9 +277,7 @@ public sealed class Gen5MslAddressRegionTests
         var (tables, faults) = MetalNative.CreateGuestMapping(GuestBase, guest, FaultWords, trailingRanges: 3, indexed: indexed);
         if (flag != 0)
         {
-            MetalNative.WriteWord(tables[0].Buffer, 3, ((uint)flag << 30) | 5u); // granule or backing page 5
-            MetalNative.WriteWord(faults, 2, 16);                                // the released pages' bitmap: words 16 to 23
-            MetalNative.WriteWord(faults, 3, 8);
+            MetalNative.FlagFirstRange(tables, GuestBase, GuestBytes, released: flag == 1, number: 5, bitmapWord: 16, bitmapWords: 8);
         }
 
         Assert.True(bindings.UsesPushData);

@@ -1,0 +1,23 @@
+// The host memory of a guest address, from the flat table that lies in front of the ranges (MetalFlatAddressTable,
+// DeviceAddressFlatLayout): the first word says where the 32 MB around the address have their leaf, the second which 16 KB
+// page of GPU memory the address lies in, 0 where nothing is mapped. Two loads and no loop, small enough to stand at every access.
+// The top bit marks a page whose accesses are reported: unnamed or released memory (words 0 and 1 count those), or an
+// unmapped page where the host wants faults. What to set for it stands 2048 words further on: a bit of the fault words, in
+// bit 30 whether it is released memory, in bit 31 that nothing is counted. A released page has no GPU page unless the host is
+// in the shadow mode, so a load there gives what a missing page gives and a store is dropped.
+static inline device uint* sharpemu_resolve_device_address(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, ulong address, thread bool& valid)
+{
+    device const uint* flat = (device const uint*)ranges - {{flat_top_words}}u;
+    uint2 at = as_type<uint2>(address & {{address_mask}});
+    uint slot = flat[min(at.y << {{flat_top_carry}}u | at.x >> {{flat_top_shift}}u, {{flat_top_count}}u)] + extract_bits(at.x, {{page_bits}}u, {{flat_leaf_bits}}u);
+    uint page = flat[slot];
+    if ((int)page < 0)
+    {
+        uint note = flat[slot + {{flat_leaf_pages}}u];
+        atomic_fetch_or_explicit((device atomic_uint*)(faults + (extract_bits(note, 5u, 25u))), 1u << (note & 31u), memory_order_relaxed);
+        atomic_fetch_add_explicit((device atomic_uint*)(faults + extract_bits(note, 30u, 1u)), 1u - (note >> 31u), memory_order_relaxed);
+        page &= 0x7FFFFFFFu;
+    }
+    valid = page != 0u;
+    return (device uint*)as_type<ulong>(uint2(page << {{page_bits}}u | (at.x & {{page_offset_mask}}), page >> {{flat_page_carry}}u));
+}
