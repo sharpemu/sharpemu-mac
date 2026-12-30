@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.Gpu.Metal.Tests.Scenes;
 using SharpEmu.Libs.Gpu.GpuCommands;
 
@@ -19,6 +20,9 @@ internal sealed class SyntheticFrames
     private const uint Rgba32F = 77;
     private const uint SmallEdge = 16;
     private const int Columns = 32, Rows = 16;
+    // Our programs are a few dozen instructions long, a title's median some 250. What a program's length costs before it runs
+    // is the compare of its code, once a draw, so they are filled up with instructions that do nothing.
+    private const int CodePadding = 200;
 
     /// <param name="ValueAt">Where the value its label gets lies in the stream: the guest writes the frame's number there.</param>
     /// <param name="Waited">The guest waits for the label before it submits what follows.</param>
@@ -65,6 +69,16 @@ internal sealed class SyntheticFrames
     private readonly ulong[][] _constants;
     private const int ConstantBuffers = 256;
 
+    // The registers of consecutive geometry draws come in pairs, as a title's do for half of its draws: the second draw has
+    // the first one's programs and writes its user data alone, so the resolver takes it as a delta. Seven of ten first draws
+    // have a vertex buffer table that the guest writes anew every frame: at the address the variant had it last time, with
+    // other words. Which of four equal constants buffers a table names is what changes, so the picture does not.
+    private const int RewrittenOf = 20, Rewritten = 14;
+    private readonly List<(ulong Table, uint[] Words)>[] _tables = [[], [], []];
+    private readonly ulong[] _equalConstants;
+    private static readonly uint[] ProgramRegisters =
+        [Sh.PgmLoEs, Sh.PgmHiEs, Sh.PgmRsrc1Gs, Sh.PgmRsrc2Gs, Sh.PgmLoPs, Sh.PgmHiPs, Sh.PgmRsrc1Ps, Sh.PgmRsrc2Ps];
+
     public ulong Display { get; }
 
     public uint DisplaySide { get; }
@@ -95,11 +109,12 @@ internal sealed class SyntheticFrames
             return rig.Memory.Upload<uint>([.. table], 256);
         })];
         _objectConstants = rig.Memory.Upload<float>(new float[16], 256);
+        _equalConstants = [.. Enumerable.Range(0, 4).Select(_ => rig.Memory.Upload<float>(new float[8], 256))];
         _meshes = [.. Enumerable.Range(0, Columns * Rows).Select(Mesh)];
-        _vertexPrograms = [.. Enumerable.Range(0, 24).Select(count => rig.Program(DsShapedPrograms.WithNops(DsShapedPrograms.TableVertex, count)))];
+        _vertexPrograms = [.. Enumerable.Range(0, 24).Select(count => rig.Program(DsShapedPrograms.WithNops(DsShapedPrograms.TableVertex, CodePadding + count)))];
         _pixelPrograms = [.. new[] { 5, 6 }.Select(targets => Enumerable.Range(0, 24).Select(count =>
-            rig.Program(DsShapedPrograms.WithNops(DsShapedPrograms.TablePixel(targets), count))).ToArray())];
-        _computePrograms = [.. Enumerable.Range(0, 24).Select(count => rig.Program(DsShapedPrograms.WithNops(DsShapedPrograms.TableCompute, count)))];
+            rig.Program(DsShapedPrograms.WithNops(DsShapedPrograms.TablePixel(targets), CodePadding + count))).ToArray())];
+        _computePrograms = [.. Enumerable.Range(0, 24).Select(count => rig.Program(DsShapedPrograms.WithNops(DsShapedPrograms.TableCompute, CodePadding + count)))];
         _fetch = rig.Program(ScenePrograms.FetchVertex);
         _plain = rig.Program(ScenePrograms.InterpolatedColor);
         _sampled = rig.Program(ScenePrograms.SampledTexture);
@@ -141,6 +156,13 @@ internal sealed class SyntheticFrames
         foreach (var constants in _constants[variant]) _rig.Memory.Write(constants, scale);
         ReadOnlySpan<uint> value = [number];
         foreach (var submission in Streams[variant]) _rig.Memory.Write(submission.ValueAt, value);
+        // The number of times this variant was written before, so that its tables differ from the last time.
+        var constantsNow = Descriptors.Buffer(_equalConstants[number / Variants % (uint)_equalConstants.Length], 16, 2);
+        foreach (var (table, words) in _tables[variant])
+        {
+            constantsNow.CopyTo(words, 16);
+            _rig.Memory.Write<uint>(table, words);
+        }
     }
 
     private ulong Texels(uint width, uint height, uint layers, Func<uint, uint, uint, uint> word)
@@ -303,6 +325,15 @@ internal sealed class SyntheticFrames
         }
 
         var (table, indices, arguments) = _meshes[at * 5 % _meshes.Length];
+        var second = !first && at % 2 == 1;
+        if (!second && at % RewrittenOf < Rewritten)
+        {
+            var words = new uint[20];
+            if (!_rig.Memory.TryRead(table, MemoryMarshal.AsBytes(words.AsSpan()))) throw new InvalidOperationException("The table is not mapped.");
+            table = _rig.Memory.Upload<uint>(words, 256);
+            _tables[variant].Add((table, words));
+        }
+
         var state = Registers();
         state.VertexShader(_vertexPrograms[at / 6 % _vertexPrograms.Length], [Descriptors.Lo(table), Descriptors.Hi(table), 0, 0, .. Descriptors.Buffer(_objectConstants, 16, 4)]);
         if (material)
@@ -314,6 +345,12 @@ internal sealed class SyntheticFrames
         else
         {
             state.PixelShader(pixels[0], []);
+        }
+
+        if (second)
+        {
+            // The programs change with an even draw only (every sixth and fourth).
+            foreach (var register in ProgramRegisters) state.Shader.Remove(register);
         }
 
         state.Emit(_pm4);

@@ -39,6 +39,7 @@ The executable has its own assembly name and cannot overwrite the Metal test DLL
 | `e2e` | Generated textured draws through the interpreter and Metal backend |
 | `gword` | Synthetic GPU-word wait path |
 | `smoke` | One generated triangle and pixel readback |
+| `front` | What the resolver and the command stream do at every draw: code compares |
 | `frame` | Whole synthetic frames, threaded as in a title; see below |
 | `prewarm` | The shader prewarm over a recorded list, by stage; see below |
 
@@ -63,7 +64,10 @@ submissions. `open` has those of an open-world title: 1,900 draws, half of them 
 the frame wrote, 2,800 dispatches of 120 programs with many images and guest pointers, and three labels a
 frame that the guest waits for before it submits the rest. The programs are ours; binding counts, not
 content, are what they share with a title, and the targets are small (`--edge=512`), so GPU times are not
-a title's.
+a title's. Half of the geometry draws write their user data alone, and a third find other words in their vertex buffer table than
+the last time, as in Demon's Souls, and the programs are filled up to a title's length: the resolver compares a program's code at every draw.
+The `resolves:` lines say how many jobs each way of answering took; compare them with `resolve_delta`, `resolve_memo` and
+`resolve_shapes` of a title's log.
 
 A guest thread writes and submits, the command stream thread parses, the resolvers plan, the worker's own loop
 (`MetalV2Presenter.RunWorkerStep`) records, the GPU runs it and the flip copies the picture. Printed per

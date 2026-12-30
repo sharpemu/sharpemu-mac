@@ -126,6 +126,18 @@ internal static class FrameBenches
 
     private static readonly string[] Counters = ["draws", "passes", "compute_encoders", "encoder_barriers", "label_barriers", "flushes"];
 
+    // How the program resolver answered its jobs, for comparison with a title's counters: a graphics job is a delta of the one
+    // before it, an earlier plan as it stands, one whose words changed, one of a known shape, or new.
+    private static readonly (string Name, string Pattern)[] Resolves =
+    [
+        ("resolves: delta", @"resolve_delta=\(mode=\w+,marked=\d+,taken=(\d+)"),
+        ("resolves: memo", @"resolve_memo=\(mode=\w+,hits=(\d+)"),
+        ("resolves: memo, other words", @"words_rebuilt=(\d+)"),
+        ("resolves: shape", @"resolve_shapes=\(taken=(\d+)"),
+        ("resolves: memo missed, new", @"miss_by=\(new=(\d+)"),
+        ("resolves: dispatches", @"dispatch_jobs=(\d+)"),
+    ];
+
     private static double Sum(string lines, string counter) =>
         Regex.Matches(lines, $@"(?<![\w.]){counter}=(-?\d+(?:\.\d+)?)").Sum(match => double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture));
 
@@ -292,6 +304,8 @@ internal static class FrameBenches
                 worker.Ask(() => rig.Host.ReportCounters(now: true));
                 var lines = counters.Take();
                 foreach (var counter in Counters) result[counter] = Sum(lines, counter) / frames;
+                foreach (var (name, pattern) in Resolves)
+                    result[name] = Regex.Matches(lines, pattern).Sum(match => double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture)) / frames;
                 (double Opened, double Committed, double Start, double End)[] buffers = [];
                 worker.Ask(() => buffers = [.. gpu.OrderBy(buffer => buffer.Start)]);
                 Gpu(result, buffers, submitted, frames);
