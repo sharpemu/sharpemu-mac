@@ -71,6 +71,9 @@ public sealed unsafe partial class MetalMeshletCacheTests(ITestOutputHelper outp
             return meshlets;
         }
 
+        /// <summary>Leaves every build to the calling thread.</summary>
+        public void EndCrew() => _crew.Dispose();
+
         public void Dispose()
         {
             _crew.Dispose();
