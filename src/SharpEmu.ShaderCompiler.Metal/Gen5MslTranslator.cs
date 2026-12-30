@@ -1981,7 +1981,7 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & Gen5MslPreludes.Bvh) != 0, deviceFallbackCalls);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0, deviceFallbackCalls);
             if (addressRegions)
             {
                 source.Append(AddressRegionPrelude());
@@ -2057,7 +2057,7 @@ public static partial class Gen5MslTranslator
             {
                 source.Append(MslTemplates.Render(
                     "coherent_load_prelude",
-                    ("missing_device_word", MissingDeviceWord((preludes & Gen5MslPreludes.Bvh) != 0)),
+                    ("missing_device_word", MissingDeviceWord((preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0)),
                     ("device_fallbacks", deviceFallbackCalls ? CoherentDeviceFallbackHelpers : string.Empty)));
             }
 
@@ -2076,7 +2076,7 @@ public static partial class Gen5MslTranslator
                 source.Append(MslTemplates.Render("float64_prelude"));
             }
 
-            if ((preludes & Gen5MslPreludes.Bvh) != 0)
+            if ((preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0)
             {
                 if (!floatBvhBoxes)
                 {

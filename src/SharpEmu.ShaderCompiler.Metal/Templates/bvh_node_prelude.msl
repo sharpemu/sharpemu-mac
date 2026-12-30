@@ -89,12 +89,14 @@ static inline float4 sharpemu_bvh4_component(device const uint4* unit, device co
 {
     if (wide)
     {
-        device const float* low = (device const float*)(unit + 1) + component;
-        device const float* high = (device const float*)next + component;
-        return float4(low[0], low[6], high[0], high[6]);
+        device const uint* low = (device const uint*)(unit + 1) + component;
+        device const uint* high = (device const uint*)next + component;
+        return as_type<float4>(uint4(low[0], low[6], high[0], high[6]));
     }
-    device const half* bound = (device const half*)(unit + 1) + component;
-    return float4(half4(bound[0], bound[6], bound[12], bound[18]));
+    // Dwords, not halves: the compiler moves a half's load past the store of a dword at the same place.
+    device const uint* pair = (device const uint*)(unit + 1) + component / 2u;
+    uint4 bound = uint4(pair[0], pair[3], pair[6], pair[9]) >> (component % 2u * 16u);
+    return float4(half4(as_type<half2>(bound.x).x, as_type<half2>(bound.y).x, as_type<half2>(bound.z).x, as_type<half2>(bound.w).x));
 }
 
 // The nodes the rounded planes leave open, for a ray and an extent the rounded planes take. With near and far the plane of an
@@ -168,7 +170,8 @@ static inline Gen5BvhEntries sharpemu_bvh4_exact(device const uint4* unit, devic
         }
         else
         {
-            bits = as_type<uint>(float(((device const half*)(unit + 1))[slot]));
+            uint pair = ((device const uint*)(unit + 1))[slot / 2u] >> (slot % 2u * 16u);
+            bits = as_type<uint>(float(as_type<half2>(pair).x));
         }
         uint plane = sharpemu_bvh_box_plane(bits, origin.x, inv_dir.x);
         // The low bounds of a direction that is not negative are before.

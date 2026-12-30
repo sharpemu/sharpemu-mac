@@ -45,6 +45,12 @@ public sealed class MslPreludeCombinationTests(ITestOutputHelper output)
                 continue;
             }
 
+            // The node test always carries the ray helpers it reads.
+            if ((preludes & Gen5MslPreludes.BvhNode) != 0 && (preludes & Gen5MslPreludes.Bvh) != 0)
+            {
+                continue;
+            }
+
             yield return [bits];
         }
     }
