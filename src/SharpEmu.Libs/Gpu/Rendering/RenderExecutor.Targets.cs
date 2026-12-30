@@ -429,8 +429,8 @@ public sealed partial class RenderExecutor
             return false;
         }
 
-        ResolveShaderPrograms(banks, ref state);
-        var stage = state.Programs.VertexInput.Stage;
+        ResolveShaderPrograms(banks, ref state, DrawTakePath.Stores);
+        var stage = state.Programs.VertexInput.StageRef;
         return stage.Program is { } program && (WritesStorageImage(program) || HasBufferWrites(stage));
     }
 
@@ -475,9 +475,9 @@ public sealed partial class RenderExecutor
 
         state.PixelActive = true;
         state.Programs = null!;
-        ResolveShaderPrograms(banks, ref state);
+        ResolveShaderPrograms(banks, ref state, DrawTakePath.Stores);
         var available = state.Programs.Available;
-        var stage = state.Programs.PixelInput.Stage;
+        var stage = state.Programs.PixelInput.StageRef;
         var writes = available && DrawWritesMemory(stage);
         state.PixelActive = writes;
         // The programs were resolved with the pixel stage on; a draw that does not store resolves them again.

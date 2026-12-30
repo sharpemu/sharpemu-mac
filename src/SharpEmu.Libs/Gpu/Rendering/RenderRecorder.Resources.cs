@@ -126,7 +126,7 @@ internal sealed partial class RenderRecorder
     }
 
     // Notes what a draw whose fragment stores are deferred may write.
-    private void NoteFragmentWrites(ShaderStageResources stage)
+    private void NoteFragmentWrites(in ShaderStageResources stage)
     {
         if (!_fragmentWritesPending || _host.RenderPassSerial != _fragmentWritesPass)
         {
@@ -280,9 +280,9 @@ internal sealed partial class RenderRecorder
     /// This executor has no stream-out; a host that adds it treats such a draw as writing memory.
     /// </summary>
     private bool MayLeaveOutWhileCompiling(
-        ResolvedDraw record, ref DrawState state, ShaderStageResources vertexStage, ShaderStageResources? pixelStage, bool indirectMesh)
+        ResolvedDraw record, ref DrawState state, in ShaderStageResources vertexStage, in ShaderStageResources pixelStage, bool indirectMesh)
     {
-        if (!MayLeaveOutBeforeAcquiring(record, ref state, vertexStage, pixelStage, indirectMesh))
+        if (!MayLeaveOutBeforeAcquiring(record, ref state, in vertexStage, in pixelStage, indirectMesh))
         {
             return false;
         }
@@ -311,7 +311,7 @@ internal sealed partial class RenderRecorder
     // here is false there: acquiring only adds reasons to keep the draw (a clear it consumes, a
     // metadata clear that makes the depth load a write, the host's say on the targets).
     private bool MayLeaveOutBeforeAcquiring(
-        ResolvedDraw record, ref DrawState state, ShaderStageResources vertexStage, ShaderStageResources? pixelStage, bool indirectMesh)
+        ResolvedDraw record, ref DrawState state, in ShaderStageResources vertexStage, in ShaderStageResources pixelStage, bool indirectMesh)
     {
         if (!_host.LeavesOutDrawsWhileCompiling)
         {
@@ -325,13 +325,13 @@ internal sealed partial class RenderRecorder
         }
 
         var mipStatistics = _host.LeavesOutMipStatisticsWhileCompiling;
-        if (RenderExecutor.WriteOutsideTargets(vertexStage, mipStatistics) is { } vertexWrite)
+        if (RenderExecutor.WriteOutsideTargets(in vertexStage, mipStatistics) is { } vertexWrite)
         {
             _host.NoteLeaveOutRefused(vertexWrite);
             return false;
         }
 
-        if (pixelStage is { } pixel && RenderExecutor.WriteOutsideTargets(pixel, mipStatistics) is { } pixelWrite)
+        if (RenderExecutor.WriteOutsideTargets(in pixelStage, mipStatistics) is { } pixelWrite)
         {
             _host.NoteLeaveOutRefused(pixelWrite);
             return false;

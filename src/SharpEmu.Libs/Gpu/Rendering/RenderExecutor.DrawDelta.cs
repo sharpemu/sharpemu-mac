@@ -43,7 +43,7 @@ public sealed partial class RenderExecutor
         // As ResolveShaderPrograms: read before the take, so a state that moves after it leaves the carry a stale stamp.
         var programState = ProgramState;
         var inputs = _lastResolvedInputs;
-        if (!prefetch.TryTakeGraphics(banks, in inputs, out var programs))
+        if (!prefetch.TryTakeGraphics(banks, in inputs, out var programs, DrawTakePath.Delta))
         {
             refusal = DrawDelta.Refusal.Take;
             return false;
@@ -59,7 +59,7 @@ public sealed partial class RenderExecutor
 
         var pixelActive = inputs.PixelActive || programs.PixelInput.QuadDrop != QuadDrop.None;
         taken = new DeltaPrograms(programs, before, pixelActive,
-            HasBufferWrites(programs.VertexInput.Stage) || (pixelActive && DrawWritesMemory(programs.PixelInput.Stage)));
+            HasBufferWrites(programs.VertexInput.StageRef) || (pixelActive && DrawWritesMemory(programs.PixelInput.StageRef)));
         return true;
     }
 

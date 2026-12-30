@@ -3320,30 +3320,47 @@ internal sealed partial class MetalRenderHost :
     // because the executor cannot bind it.
     public ulong ClampMappedSize(ulong address, ulong size)
     {
+        return TryClampMappedSize(address, size, out var mapped)
+            ? mapped
+            : throw Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.");
+    }
+
+    // ClampMappedSize for a range that may start in unmapped memory: false then, and for a range that is none. The range
+    // is asked about once, whichever answer it gets.
+    private bool TryClampMappedSize(ulong address, ulong size, out ulong mapped)
+    {
         using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.MappedSizeClamp);
-        if (address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1))
+        mapped = 0;
+        if (address == 0 || size == 0 || size > ulong.MaxValue - address)
         {
-            throw Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.");
+            return false;
         }
 
-        if (_memory.CanRead(address, size))
+        if (IsMappedWhole(address, size))
         {
-            return NoteReplayClamp(address, size, size);
+            mapped = NoteReplayClamp(address, size, size);
+            return true;
         }
 
-        return NoteReplayClamp(address, size, MappedPrefix(address, size));
+        if (!_memory.CanRead(address, 1))
+        {
+            return false;
+        }
+
+        mapped = NoteReplayClamp(address, size, MappedPrefix(address, size));
+        return true;
     }
 
     // An index range is asked about before the draw binds anything, so it takes no part in the replay capture, and one that
     // starts in unmapped memory fetches nothing instead of ending the session.
     public ulong ClampMappedIndexSize(ulong address, ulong size)
     {
-        if (address == 0 || size == 0 || size > ulong.MaxValue - address || !_memory.CanRead(address, 1))
+        if (address == 0 || size == 0 || size > ulong.MaxValue - address)
         {
             return 0;
         }
 
-        return _memory.CanRead(address, size) ? size : MappedPrefix(address, size);
+        return IsMappedWhole(address, size) ? size : _memory.CanRead(address, 1) ? MappedPrefix(address, size) : 0;
     }
 
     // The mapped bytes from an address that is mapped, of a range that is not mapped whole.

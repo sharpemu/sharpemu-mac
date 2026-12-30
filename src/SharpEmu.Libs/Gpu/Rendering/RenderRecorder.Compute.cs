@@ -163,9 +163,9 @@ internal sealed partial class RenderRecorder
         }
 
         var input = computeProgram.Input;
-        var program = input.Stage.Program!;
+        var program = input.StageRef.Program!;
         var shader = record.ShaderAddress;
-        if (DiagnosticComputeSkip.Matches(program.Hash, input.Stage.ShaderBase))
+        if (DiagnosticComputeSkip.Matches(program.Hash, input.StageRef.ShaderBase))
         {
             _host.ResetBindings();
             return;
@@ -268,7 +268,7 @@ internal sealed partial class RenderRecorder
             _host.PrepareMaskedHtileDepthClear(pendingHtile.Address, pendingHtile.Size);
         if (program.UsesDeviceAddresses)
         {
-            _host.BeforeDeviceAddressPreparation([input.Stage]);
+            _host.BeforeDeviceAddressPreparation([input.StageRef]);
         }
 
         if (_host.OwesStoresBeforePreparation)
@@ -277,7 +277,7 @@ internal sealed partial class RenderRecorder
             ReadOnlySpan<(ulong, ulong)> arguments = record.IndirectArgumentsAddress != 0
                 ? [(record.IndirectArgumentsAddress, 3 * sizeof(uint))]
                 : [];
-            _host.LandOwedStoresBeforePreparation([input.Stage], arguments);
+            _host.LandOwedStoresBeforePreparation([input.StageRef], arguments);
         }
 
         using (_host.BeginPreparation())
@@ -344,7 +344,7 @@ internal sealed partial class RenderRecorder
 
             if (DispatchCensusOn)
             {
-                NoteDispatchCensus(record, input.Stage);
+                NoteDispatchCensus(record, input.StageRef);
             }
 
             if (!TryReplayDispatch(record, computeProgram, input, in pipeline))
@@ -378,13 +378,13 @@ internal sealed partial class RenderRecorder
         in PipelineHandle pipeline, (uint X, uint Y, uint Z) spillGroups, uint spillSlots)
     {
         _dispatchReplayValid = false;
-        _host.TraceComputeInputs(input.Stage, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
+        _host.TraceComputeInputs(input.StageRef, record.IndirectArgumentsAddress, record.GroupsX, record.GroupsY, record.GroupsZ);
         {
             // The indirect arguments are registered before the resources bind, so acquiring them merges no owner the
             // dispatch already bound.
             using var arguments = record.FetchedArguments is { } fetched ? _host.PrepareFetchedDispatchArguments(fetched)
                 : record.IndirectArgumentsAddress != 0 ? _host.PrepareIndirectDispatchArguments(record.IndirectArgumentsAddress) : null;
-            var bindings = PrepareBindings(input.Stage);
+            var bindings = PrepareBindings(input.StageRef);
             if (program.UsesDeviceAddresses)
             {
                 _host.PrepareDeviceAddresses();
@@ -438,7 +438,7 @@ internal sealed partial class RenderRecorder
 
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(GpuBindPoint.Compute, in pipeline, stages);
-            var stage = input.Stage;
+            ref readonly var stage = ref input.StageRef;
             // Every earlier read of the written resources completes before this dispatch writes,
             // unless the host deferred the last dispatches' barriers and none of them touched them.
             // A host that does not guard hands the guest's own arguments back, and the dispatch reads those.
@@ -454,7 +454,7 @@ internal sealed partial class RenderRecorder
             RenderExecutor.TraceFrameDispatch(_host, record.HasStorageWrites ? "dispatched-writes" : "dispatched", shader, program.Hash,
                 record.GroupsX, record.GroupsY, record.GroupsZ, record.IndirectArgumentsAddress);
             FrameAccessTrace.Dispatch(_host, in stage, record.MayOverlap);
-            TraceRangeWriters(input.Stage, program.Hash, record.GroupsX, record.GroupsY, record.GroupsZ);
+            TraceRangeWriters(input.StageRef, program.Hash, record.GroupsX, record.GroupsY, record.GroupsZ);
             _host.BeginCheckedDispatch();
             _host.BindPipeline(GpuBindPoint.Compute, in pipeline);
             var dispatched = false;
@@ -589,7 +589,7 @@ internal sealed partial class RenderRecorder
 
         _dispatchReplayValid = false;
         if (!DispatchReplayEnabled || record.IndirectArgumentsAddress != 0 || record.GpuThreadCounts || record.ThreadsOnGpu || MeshDrawTrace.Active ||
-            RenderExecutor.SkipsComputeProgram(input.Stage.Program!.Hash))
+            RenderExecutor.SkipsComputeProgram(input.StageRef.Program!.Hash))
         {
             return false;
         }
@@ -605,7 +605,7 @@ internal sealed partial class RenderRecorder
             return DispatchMiss(1);
         }
 
-        var stage = input.Stage;
+        ref readonly var stage = ref input.StageRef;
         if (stage.GpuThreadLimits || _dispatchReplayStage.GpuThreadLimits)
         {
             return DispatchMiss(7);
@@ -826,7 +826,7 @@ internal sealed partial class RenderRecorder
             return true;
         }
 
-        if (record.ImageFill is { } imageFill && _host.TryClearImageFromImageFill(record.Program.Input.Stage, in imageFill))
+        if (record.ImageFill is { } imageFill && _host.TryClearImageFromImageFill(record.Program.Input.StageRef, in imageFill))
         {
             disposition = "image-fill";
             effect = DispatchEffectKind.KernelFill;
@@ -981,8 +981,8 @@ internal sealed partial class RenderRecorder
     // material draw failed its depth-equal test (Black Myth: Wukong's tree trunks).
     private void NoteHtileStores(ComputeInputInfo input)
     {
-        var program = input.Stage.Program!;
-        var resources = input.Stage.Resources;
+        var program = input.StageRef.Program!;
+        var resources = input.StageRef.Resources;
         if (resources.Buffers.Length != program.Buffers.Length)
         {
             return;
@@ -1055,7 +1055,7 @@ internal sealed partial class RenderRecorder
     private readonly HashSet<ulong> _tracedDeviceWriters = [];
 
     // The draws whose colour or depth targets start inside the traced range (SHARPEMU_TRACE_WRITERS).
-    private void TraceTargetWriters(ref DrawState state, ulong pixelHash, ShaderStageResources vertexStage)
+    private void TraceTargetWriters(ref DrawState state, ulong pixelHash, in ShaderStageResources vertexStage)
     {
         TraceStencilState(ref state, pixelHash);
         if (TracedWriterRange.High == 0 || _tracedWriters > TracedWriterLimit)

@@ -14,13 +14,13 @@ public sealed partial class RenderExecutor
     // buffer to a texture with one), and a wait for the value would stall the frame at every such dispatch.
     private ImageFillCandidate? DecodeImageFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
-        var program = input.Stage.Program!;
+        var program = input.StageRef.Program!;
         if (program.ImageFill is not { } fill || !_host.TakesImageFills)
         {
             return null;
         }
 
-        var resources = input.Stage.Resources;
+        var resources = input.StageRef.Resources;
         if (program.UserDataBase != 0 || program.UsesDeviceAddresses || program.WritesAnyBuffer || program.Images.Length != 1 || resources.Images.Length != 1 ||
             program.Images[0] is not { Class: ImageResourceClass.Storage, Written: true } || groupsX == 0 || groupsY == 0 || groupsZ == 0)
         {

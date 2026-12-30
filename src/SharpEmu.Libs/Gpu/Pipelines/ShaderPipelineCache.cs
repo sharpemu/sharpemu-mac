@@ -472,13 +472,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ComputeRebind,  // a kept program's rebinding that the shared tier has to make (rebind_shared_by=)
         ComputeWorker,  // a dispatch resolved where the kernel may be predicted (the worker with predictions on)
         ComputeRetry,   // a dispatch that may suspend on its pipeline (ComputeProgramRetry)
-        Delta,          // the vertex table registers of a draw another is a delta of (ResolveDelta)
         Other,          // tessellation, mesh and register-form resolutions, frontend fallback compiles
         Count,
     }
 
     private static readonly string[] SharedReasonNames =
-        ["draw_new", "draw_miss", "draw_unsharded", "nested", "verify", "compute_resolve", "compute_rebind", "compute_worker", "compute_retry", "delta", "other"];
+        ["draw_new", "draw_miss", "draw_unsharded", "nested", "verify", "compute_resolve", "compute_rebind", "compute_worker", "compute_retry", "other"];
 
     private static readonly ThreadCounter[] _sharedTakesBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _sharedWaitTicksBy = Enumerable.Range(0, (int)SharedReason.Count).Select(_ => new ThreadCounter()).ToArray();

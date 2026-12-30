@@ -405,7 +405,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public Func<ShaderStageResources, Exception?>? PreparationFailure { get; set; }
 
-    public IPreparedBindings PrepareBindings(ShaderStageResources stage)
+    public IPreparedBindings PrepareBindings(in ShaderStageResources stage)
     {
         Assert.NotEqual(0, PreparationDepth);
         if (PreparationFailure?.Invoke(stage) is { } failure)
@@ -1373,7 +1373,7 @@ internal sealed class InputsCheckingPrefetch(IRenderHost host) : IProgramPrefetc
 
     public int Checks { get; private set; }
 
-    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
+    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other)
     {
         Checks++;
         var expected = RenderExecutor.ProgramInputsOf(banks, host.FormatSupport, host.Fatal, inputs.Indexed, inputs.StartInstanceUserData);

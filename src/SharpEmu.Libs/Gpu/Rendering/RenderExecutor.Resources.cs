@@ -13,7 +13,7 @@ public sealed partial class RenderExecutor
     // Only a store or an atomic through the device-address page table counts: a program that
     // merely reads through it writes nothing, and ending the pass after it would store and
     // reload every attachment on a tile-based GPU for no reason.
-    private bool DrawWritesMemory(ShaderStageResources stage) =>
+    private bool DrawWritesMemory(in ShaderStageResources stage) =>
         stage.Program is { } program &&
         (program.WritesDeviceAddresses || WritesStorageImage(program) || HasBufferWrites(stage));
 
@@ -24,7 +24,7 @@ public sealed partial class RenderExecutor
     private static bool StoresToNonBufferMemory(ShaderProgramInfo program) =>
         program.WritesDeviceAddresses || program.CallRecordCallees.Count != 0 || WritesStorageImage(program);
 
-    private bool HasBufferWrites(ShaderStageResources stage)
+    private bool HasBufferWrites(in ShaderStageResources stage)
     {
         var program = stage.Program ?? throw _host.Fatal("A shader stage has no program.");
         var descriptors = stage.Resources.Buffers;
@@ -65,11 +65,11 @@ public sealed partial class RenderExecutor
     // Any write a draw makes other than through its attachments, as the conservative reading of
     // the program's resource use: a written or atomic buffer whatever its descriptor holds, any
     // storage image, the GDS, mip statistics and device-address stores.
-    internal static bool WritesOutsideTargets(ShaderStageResources stage) => WriteOutsideTargets(stage) is not null;
+    internal static bool WritesOutsideTargets(in ShaderStageResources stage) => WriteOutsideTargets(stage) is not null;
 
     // What WritesOutsideTargets found, as a literal for the leave-out diagnostics; null for nothing.
     // Mip statistics are left out of the count when the host says so (IRenderHost.LeavesOutMipStatisticsWhileCompiling).
-    internal static string? WriteOutsideTargets(ShaderStageResources stage, bool mipStatisticsAllowed = false)
+    internal static string? WriteOutsideTargets(in ShaderStageResources stage, bool mipStatisticsAllowed = false)
     {
         if (stage.Program is not { } program)
         {

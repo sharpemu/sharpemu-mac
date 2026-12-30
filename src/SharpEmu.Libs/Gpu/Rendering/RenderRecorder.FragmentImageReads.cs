@@ -236,8 +236,9 @@ internal sealed partial class RenderRecorder
         return ImageBytes.Resolved;
     }
 
-    // Ends the pass before a draw that reads an image the deferred fragment stores of the pass wrote.
-    private void ReleaseFragmentWritesForImageReads(in ShaderStageResources vertex, in ShaderStageResources? pixel)
+    // Ends the pass before a draw that reads an image the deferred fragment stores of the pass wrote. pixel: the empty stage
+    // when the draw has no active pixel stage.
+    private void ReleaseFragmentWritesForImageReads(in ShaderStageResources vertex, in ShaderStageResources pixel)
     {
         if (!ReleaseForImageReads || !_fragmentWritesPending || _host.RenderPassSerial != _fragmentWritesPass ||
             (_fragmentImageWriteRanges.Count == 0 && !_fragmentImageStoresUnresolved && !_fragmentImageAtomicsUnresolved &&
@@ -252,9 +253,9 @@ internal sealed partial class RenderRecorder
         {
             reader = vertex.Program!.Hash;
         }
-        else if (pixel is { } pixelStage && ReadsFragmentWrites(in pixelStage))
+        else if (ReadsFragmentWrites(in pixel))
         {
-            reader = pixelStage.Program!.Hash;
+            reader = pixel.Program!.Hash;
         }
         else
         {
@@ -271,7 +272,7 @@ internal sealed partial class RenderRecorder
 
         if (TraceImageReadReleases)
         {
-            TraceImageReadRelease(vertex.Program?.Hash ?? 0, pixel?.Program?.Hash ?? 0);
+            TraceImageReadRelease(vertex.Program?.Hash ?? 0, pixel.Program?.Hash ?? 0);
         }
 
         ReleaseFragmentWrites();

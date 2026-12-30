@@ -510,7 +510,7 @@ public interface IRenderHost
     {
     }
 
-    IPreparedBindings PrepareBindings(ShaderStageResources stage);
+    IPreparedBindings PrepareBindings(in ShaderStageResources stage);
 
     void UpdateTessellationData(IPreparedBindings prepared, uint[] data) =>
         throw new NotSupportedException("The render host does not support tessellation runtime data.");
