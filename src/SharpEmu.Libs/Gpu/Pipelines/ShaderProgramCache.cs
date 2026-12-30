@@ -1160,8 +1160,9 @@ internal sealed partial class ShaderProgramCache
     // is the shared tier's: a materialization of its own is what the cache compares its answers with. Anything else is refused (refusal), and the caller makes the lookup under the
     // shared tier, where CompleteProgram does all of it as before. The same inputs, readers, tally and permutation choice
     // as CompleteProgram; the inputs object is this thread's own instead of the shared one.
+    // kept: whether the stage may be revalidated later, for which its materialization records a read proof.
     internal bool TryCompleteProgramUnshared(ProgramSourceEntry entry, ShaderSource source, StageCompileOptions options, ref uint pushDataCursor,
-        out ShaderProgram program, out ShaderStageResources stage, out UnsharedRefusal refusal)
+        out ShaderProgram program, out ShaderStageResources stage, out UnsharedRefusal refusal, bool kept = true)
     {
         program = default;
         stage = default;
@@ -1239,7 +1240,7 @@ internal sealed partial class ShaderProgramCache
                 if (_bindingWritePending is not null) DeviceBindingPlan.LearnPending(plan, inputs, _bindingWritePending);
                 if (fast)
                 {
-                    materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _);
+                    materialized = ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, kept, out _);
                     outcome = ResourceMaterializer.LastFastOutcome;
                 }
                 else

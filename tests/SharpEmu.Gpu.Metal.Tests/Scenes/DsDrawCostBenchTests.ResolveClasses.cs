@@ -137,6 +137,13 @@ public sealed partial class DsDrawCostBenchTests
             new(ResolveClass.Hit, true, true, 1), new(ResolveClass.Words, true, false, 1), new(ResolveClass.Shape, true, false, 1),
         ];
         ResolveArm[] arms = property is null ? classes : [.. classes.Where(arm => arm.Proofs).SelectMany(arm => new[] { new ResolveArm(arm.Class, arm.Mixed, true, 0), arm })];
+        // For a profile of one class: SHARPEMU_DS_DRAW_BENCH_CLASSES=words mixed.
+        if (Environment.GetEnvironmentVariable("SHARPEMU_DS_DRAW_BENCH_CLASSES") is { } named)
+        {
+            arms = [.. arms.Where(arm => arm.Name(null) == named)];
+            Assert.NotEmpty(arms);
+        }
+
         var proofs = ResourceMaterializer.ReadProofs;
         var saved = property?.Value ?? 0;
         Exception? failure = null;

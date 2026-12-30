@@ -269,6 +269,11 @@ public static class LiveSwitches
     // what is kept stays valid either way.
     public static readonly LiveSwitch ResolveShapes = Add(Verified("SHARPEMU_RESOLVE_SHAPES"));
 
+    // A draw answered from the resolve memo or from its registers' shape records no read proof
+    // that nothing will take (ShaderPipelineCache.TryTakeResolveShape, ResourceMaterializer.RecordsRebuild). Read by the GPU
+    // worker and by the resolving threads at each draw; what is kept stays valid either way.
+    public static readonly LiveSwitch ResolveLeanTakes = Add(Verified("SHARPEMU_RESOLVE_LEAN_TAKES"));
+
     // A read-only binding answered from an earlier one does not ask again whether an image owns its pages while no image was
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));

@@ -177,6 +177,25 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
         return true;
     }
 
+    // Off by default: with it (set before the cache is made) evaluations record read proofs, compared with memory as it lies.
+    public bool ComparesGuestWords { get; set; }
+
+    public bool TryCompareGuestWords(ReadOnlySpan<ulong> addresses, ReadOnlySpan<int> lengths, ReadOnlySpan<byte> recorded)
+    {
+        for (var index = 0; index < addresses.Length; index++)
+        {
+            var bytes = new byte[lengths[index]];
+            if (!memory.TryRead(addresses[index], bytes) || !recorded[..bytes.Length].SequenceEqual(bytes))
+            {
+                return false;
+            }
+
+            recorded = recorded[bytes.Length..];
+        }
+
+        return true;
+    }
+
     // Told of each resident read answered, before its caller goes on: what the test stores here lands behind the read.
     public Action<ulong>? ResidentRead { get; set; }
 

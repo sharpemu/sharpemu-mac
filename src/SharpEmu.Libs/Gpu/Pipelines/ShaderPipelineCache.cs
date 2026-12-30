@@ -852,7 +852,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                         t_resolvePath = ResolvePath.DrawHit;
                     }
 
-                    return memo.Mode == ResolveMemoMode.Verify
+                    var leanVerify = LiveSwitches.ResolveLeanTakes.Value == 2;
+                    if (leanVerify && memo.Mode != ResolveMemoMode.Verify)
+                    {
+                        // Only the memo's own verify keeps the fingerprint of what it holds.
+                        fingerprint = GraphicsProgramsComparer.Fingerprint(taken!);
+                    }
+
+                    return leanVerify || memo.Mode == ResolveMemoMode.Verify
                         ? VerifyResolveMemo(memo, entry, taken!, fingerprint, banks, targetExportMapping, flags)
                         : taken!;
                 }
@@ -874,12 +881,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     }
 
                     var shapes = LiveSwitches.ResolveShapes.Value;
-                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, out keepShape, out var shapeSource) is { } shaped)
+                    if (shapes != 0 && TryTakeResolveShape(memo, banks, flags, kept: cacheable, out keepShape, out var shapeSource) is { } shaped)
                     {
                         GraphicsResolveMemo.NoteKeyMiss(ResolveMemoKeyMiss.UserDataOnly);
                         _graphicsShaped.Increment();
                         t_resolvePath = ResolvePath.DrawShaped;
-                        var answer = shapes == 2 || memo.Mode == ResolveMemoMode.Verify
+                        var answer = shapes == 2 || LiveSwitches.ResolveLeanTakes.Value == 2 || memo.Mode == ResolveMemoMode.Verify
                             ? VerifyResolveShape(memo, shapeSource, shaped, banks, targetExportMapping, flags)
                             : shaped;
                         // Not what a full resolution answered in its place (verify), nor under another draw's key.
