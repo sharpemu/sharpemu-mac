@@ -20,6 +20,9 @@ SPDX-License-Identifier: GPL-2.0-or-later -->
     <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SharpEmu.Gpu.Metal.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../../src/graphics/SharpEmu.Gpu.Metal/SharpEmu.Gpu.Metal.csproj" />
     <ProjectReference Include="../../src/platforms/macos/SharpEmu.Host.MacOS/SharpEmu.Host.MacOS.csproj" />
     <ProjectReference Include="../../src/platforms/macos/SharpEmu.Platform.MacOS/SharpEmu.Platform.MacOS.csproj" />

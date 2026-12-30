@@ -40,7 +40,7 @@ internal sealed unsafe partial class FrameReplayer
         var seen = _labelEvents[(address, length)];
         for (var later = seen.BinarySearch(index) + 1; later < seen.Count; later++)
         {
-            accepted.Add(_events.AsSpan(_index[seen[later]].At + sizeof(ulong), length).ToArray());
+            accepted.Add(LabelValue(seen[later], length));
         }
 
         var waited = Stopwatch.StartNew();
@@ -68,9 +68,20 @@ internal sealed unsafe partial class FrameReplayer
                 if (waited.ElapsedMilliseconds >= 3)
                 {
                     // A value stored without any GPU work of its own is there as soon as nothing is under way.
-                    if (_backend.StandsStill() && TakeNote(address, value, ulong.MaxValue))
+                    if (_backend.StandsStill())
                     {
-                        return true;
+                        if (TakeNote(address, value, ulong.MaxValue))
+                        {
+                            return true;
+                        }
+
+                        // The GPU counts here by itself and is through with all it has: past the last value the guest looked at.
+                        if (!_tells.ContainsKey(address) && CountsUp([.. seen.Select(at => LabelValue(at, length))]) &&
+                            IsPast(new ReadOnlySpan<byte>(host, length), value))
+                        {
+                            _passedUntold.Add($"0x{address:X} = {Convert.ToHexString(value)} (event {index})");
+                            return true;
+                        }
                     }
 
                     _ = TryStoreAhead(index);
@@ -83,6 +94,20 @@ internal sealed unsafe partial class FrameReplayer
             // A value some packet gives is told as soon as a stream comes to it; one the GPU finds out itself is there once it is through.
             () => _tells.ContainsKey(address) ? _backend.StreamsStand() && !IsTold(address, value) : _backend.StandsStill());
     }
+
+    private byte[] LabelValue(int index, int length) => _events.AsSpan(_index[index].At + sizeof(ulong), length).ToArray();
+
+    /// <summary>Whether a label is a counter by all the recording saw of it: whole words that only grow, and did.</summary>
+    internal static bool CountsUp(IReadOnlyList<byte[]> values) =>
+        values.Count > 1 && values.All(static value => value.Length is 4 or 8) && values.Zip(values.Skip(1)).All(static pair => !IsPast(pair.First, pair.Second)) &&
+        IsPast(values[^1], values[0]);
+
+    internal static bool IsPast(ReadOnlySpan<byte> held, ReadOnlySpan<byte> value) => held.Length switch
+    {
+        4 => MemoryMarshal.Read<uint>(held) > MemoryMarshal.Read<uint>(value),
+        8 => MemoryMarshal.Read<ulong>(held) > MemoryMarshal.Read<ulong>(value),
+        _ => false,
+    };
 
     private void FindLabelStores()
     {

@@ -17,7 +17,7 @@ def dispatch(program, groups="8x8x1", count=1):
 
 def log(passes, frames=1, warm=1):
     """passes: for each pass its compute encoders of a frame: (us, shaders)."""
-    text, serial = "", 0
+    text, serial = f"[FRAME-REPLAY] /recording: {frames} frames, 32 submissions, 1 MiB of memory in 1 views loaded in 1.0 s\n", 0
     for number, encoders in enumerate(passes):
         for frame in range(number * frames, (number + 1) * frames):
             for us, shaders in encoders:
@@ -54,6 +54,13 @@ class ReplayProgramsTests(unittest.TestCase):
     def test_least_and_median_leave_the_warm_up_out(self):
         text = self.report(log([[(1, dispatch(HEAVY))], [(30, dispatch(HEAVY))], [(10, dispatch(HEAVY))], [(20, dispatch(HEAVY))]]))
         self.assertIn(f"{HEAVY}        1.00           10.0           20.0", text)
+
+    def test_a_run_that_was_ended_counts_with_the_passes_it_finished(self):
+        one, frames = [(10, dispatch(HEAVY))], 2
+        whole = log([one, one, [(90, dispatch(HEAVY))]], frames)
+        ended = whole[:whole.rindex("[METAL-V2][PASS-PROF] f=")]
+        self.assertIn("1 passes of 2 frames", self.report(ended))
+        self.assertIn(f"{HEAVY}        1.00           10.0           10.0", self.report(ended))
 
     def test_an_empty_encoder_is_the_least_dispatch_of_one_group(self):
         one = [(3, dispatch(HEAVY, "1x1x1")), (5, dispatch(LIGHT, "1x1x1")), (1, dispatch(LIGHT))]

@@ -20,6 +20,7 @@ import statistics
 import sys
 
 PASS = re.compile(r"\[FRAME-REPLAY\] pass (\d+)( \(warm-up\))?:")
+FRAMES = re.compile(r"\[FRAME-REPLAY\] .*?\b(\d+) frames, \d+ submissions,")
 PRESENT = re.compile(r"\[PASS-PROF\] present f=(\d+) ")
 ENCODER = re.compile(r"\[PASS-PROF\] f=(\d+) s=(\d+) i=(\d+) k=(\S+) us=(\?|[\d.]+) .*?\bsh=\[(.*?)\]")
 PROGRAM = re.compile(r"\b(?:cs|vs)=0x([0-9A-F]{16})")
@@ -31,13 +32,15 @@ class Log:
 
     def __init__(self, path):
         self.passes, counted, presents, lines = [], [], 0, collections.defaultdict(list)
-        total = 0
+        total, self.frames = 0, 0
         with open(path, errors="replace") as file:
             for line in file:
                 if end := PASS.search(line):
                     total += 1
                     if not end[2]:
                         counted.append(int(end[1]) - 1)
+                elif self.frames == 0 and (said := FRAMES.search(line)):
+                    self.frames = int(said[1])
                 elif shown := PRESENT.search(line):
                     presents = int(shown[1]) + 1
                 elif (made := ENCODER.search(line)) and made[4] == "compute":
@@ -45,9 +48,10 @@ class Log:
                     lines[int(made[1])].append((int(made[2]), int(made[3]), listed, None if made[5] == "?" else float(made[5])))
         if not counted or not lines:
             sys.exit(f"replay-programs: no pass that counts, or no pass profile, in {path}")
-        if presents == 0 or presents % total:
-            sys.exit(f"replay-programs: {presents} pictures in {total} passes: which pass an encoder belongs to cannot be told in {path}")
-        self.frames = presents // total
+        # A run that was ended has the pictures of a pass it did not finish; that pass has no line and does not count.
+        whole = presents == total * self.frames or total * self.frames < presents < (total + 1) * self.frames
+        if self.frames == 0 or not whole:
+            sys.exit(f"replay-programs: {presents} pictures in {total} passes of {self.frames} frames: which pass an encoder belongs to cannot be told in {path}")
         for number in counted:
             self.passes.append([(frame, listed, us) for frame in range(self.frames)
                                 for _, _, listed, us in sorted(lines[number * self.frames + frame], key=lambda made: made[:2])])

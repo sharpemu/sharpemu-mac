@@ -24,7 +24,8 @@ internal sealed class ReplayVideoOut : IVideoOutBackendBridge
     private readonly Dictionary<(int Handle, int Index), FrameDisplayBuffer> _buffers = [];
     private readonly Dictionary<ulong, ulong> _recordedFlips = [];
     private readonly HashSet<ulong> _presented = [];
-    private ulong _nextFlip = 1;
+    private const ulong FirstFlip = 1;
+    private ulong _nextFlip = FirstFlip;
     private ulong _eopOrder;
     private long _unknown;
     private volatile bool _hdr;
@@ -83,6 +84,18 @@ internal sealed class ReplayVideoOut : IVideoOutBackendBridge
         lock (_gate)
         {
             return ++_nextFlip;
+        }
+    }
+
+    /// <summary>The last flip the frames asked for, whether the GPU came to it yet or not; 0: none.</summary>
+    public ulong LastFlip
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _nextFlip == FirstFlip ? 0 : _nextFlip;
+            }
         }
     }
 

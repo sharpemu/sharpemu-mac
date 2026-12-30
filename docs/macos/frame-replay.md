@@ -162,7 +162,8 @@ there instead, and what each queue waits for.
 A label that packets write may be past the recorded value when the replay looks: a later recorded value then says that the GPU went
 by. When nothing had written the earlier one, the log ends with a `WARNING` that names it: this build writes something else there.
 For a label that no packet writes, a counter in a shader for example, this cannot be told: a value missed because the GPU was quick
-looks like one that never came. The log only counts these (`labels that no packet writes held a later value already`).
+looks like one that never came. When all recorded values of such a label only grow, a greater one counts as past it once the GPU has nothing
+left to do. The log only counts these (`labels that no packet writes held a later value already`).
 
 The header (`header.json`) and the log name what is known to be inexact:
 

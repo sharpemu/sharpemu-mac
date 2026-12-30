@@ -83,7 +83,6 @@ internal sealed unsafe partial class FrameReplayer
     private readonly ConcurrentQueue<(long At, ulong Work)> _flips = new();
     private readonly ConcurrentQueue<(ulong Work, double Start, double End)> _gpuTimes = new();
     private readonly ConcurrentQueue<(ulong Work, double Start, double End)> _fillTimes = new();
-    private long _lastFlip;
     private string _doing = "the start";
 
     private readonly record struct Event(FrameEventKind Kind, int At, int Length);
@@ -669,10 +668,9 @@ internal sealed unsafe partial class FrameReplayer
     private readonly HashSet<string> _notes = [];
 
     // On a thread of the GPU side.
-    private void NoteFlip(ulong flip)
+    private void NoteFlip(ulong _)
     {
         _flips.Enqueue((Stopwatch.GetTimestamp(), _backend.FinishedWork));
-        Interlocked.Exchange(ref _lastFlip, (long)flip);
         Interlocked.Increment(ref _progress[(int)FrameProgress.FlipOnGpu]);
     }
 
@@ -698,7 +696,8 @@ internal sealed unsafe partial class FrameReplayer
     // The frame on display, which the presenter shows once more for a capture: once the last flip of the pass got there.
     private void TakePicture(string name)
     {
-        var last = (ulong)Interlocked.Read(ref _lastFlip);
+        // Not the last one the GPU is known to be through with: word of that comes a little behind the GPU, and the picture was one too old.
+        var last = _videoOut.LastFlip;
         if (last == 0)
         {
             Say("no picture: the frames show none");
