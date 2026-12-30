@@ -1594,6 +1594,11 @@ public static partial class Gen5MslTranslator
         private string ApplyDppSource(Gen5DppControl control, string value)
         {
             var stored = Temp("uint", value);
+            if (TryReadRunningLane(control, stored) is { } running)
+            {
+                return running;
+            }
+
             var (targetLane, inRange) = EmitDppSourceLane(control);
             var safeTarget = Temp("uint", $"(({inRange}) ? {targetLane} : sharpemu_lane) & 31u");
             if (HostSubgroupMayBePartial)
@@ -1641,6 +1646,11 @@ public static partial class Gen5MslTranslator
 
         private string EmitDppWriteEnabled(Gen5DppControl control)
         {
+            if (TryRunningLaneWriteEnabled(control) is { } running)
+            {
+                return running;
+            }
+
             var (targetLane, inRange) = EmitDppSourceLane(control);
             // A wave64 in a workgroup wider than one wave runs as 32-wide simdgroups whose
             // lane index is 0..31; the thread's position in the workgroup tells which half

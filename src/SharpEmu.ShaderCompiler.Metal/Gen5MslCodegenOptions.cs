@@ -238,6 +238,13 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_NATIVE_FLOAT_EDGES=0 emits the guest's rules around each.</summary>
     public bool NativeFloatEdges { get; init; } = true;
 
+    /// <summary>A DPP read whose source lane is known to have a thread takes the value, or the zero of an EXEC-clear lane, from
+    /// that lane with one shuffle: quad_perm in a pixel program (a derivative taken by hand), every DPP16 control in a compute
+    /// program whose SIMD-groups are full. A ROW_MASK and BANK_MASK that gate nothing are left out
+    /// (Gen5MslTranslator.QuadSwizzle.cs). The results are the same bits. SHARPEMU_MSL_RUNNING_LANE_SWIZZLES=0 asks the wave for
+    /// every read.</summary>
+    public bool RunningLaneSwizzles { get; init; } = true;
+
     /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
     /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
     /// and the range check of a V# in scalar registers. With ?: and &amp;&amp; in place Metal keeps each as branches. The results
@@ -590,6 +597,7 @@ public sealed record Gen5MslCodegenOptions(
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_BUFFER_WORD_CONSTANT_LIMIT"), out var constantLimit)
                 ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
+        RunningLaneSwizzles = Environment.GetEnvironmentVariable("SHARPEMU_MSL_RUNNING_LANE_SWIZZLES") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
