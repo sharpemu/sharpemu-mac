@@ -291,8 +291,10 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
 
         uint[] operation = [0x5E080501u]; // v_cvt_pkrtz_f16_f32 v4, v1, v2
         var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, new Gen5MslCodegenOptions()), error);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error, new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
+        // The forms without the half step, which has the guest's bits for every value (MslPackHalfTests).
+        var plainOptions = new Gen5MslCodegenOptions { PackHalfStep = false };
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, plainOptions), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error, plainOptions with { NativeFloatEdges = false }), error);
         Assert.Contains("isfinite(", plain.Source.Split("kernel void")[1], StringComparison.Ordinal);
         var state = 0x12345678u;
         for (var run = 0; run < 8; run++)

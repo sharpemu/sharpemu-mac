@@ -229,11 +229,16 @@ public sealed record Gen5MslCodegenOptions(
     /// <item>V_SQRT_F32 as the fast form and one Newton step: exact for squares, within two ulp for all;</item>
     /// <item>V_MIN, V_MAX, V_MIN3, V_MAX3 and V_MED3_F32 with two constants as fmin and fmax, while FLOAT_MODE flushes f32 input
     /// denormals: a NaN still gives the other operand, but either zero may come out of two, and a denormal may stay one;</item>
-    /// <item>V_CVT_PKRTZ_F16_F32 with halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
+    /// <item>V_CVT_PKRTZ_F16_F32 without <see cref="PackHalfStep"/>: halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
     /// <item>an output scale without the positive zero it makes of a negative one.</item>
     /// </list>
     /// SHARPEMU_MSL_NATIVE_FLOAT_EDGES=0 emits the guest's rules around each.</summary>
     public bool NativeFloatEdges { get; init; } = true;
+
+    /// <summary>V_CVT_PKRTZ_F16_F32 as half() and one step back where that rounded away from zero: the guest's bits for every
+    /// input, without a clamp or a test for infinity (Gen5MslTranslator.HalfTowardZero.cs).
+    /// SHARPEMU_MSL_PACK_HALF_STEP=0 keeps the clamp and the bit mask.</summary>
+    public bool PackHalfStep { get; init; } = true;
 
     /// <summary>What a pixel program with host interpolants interpolates lies in as few vectors as hold it
     /// (Gen5InterpolantPacking). Its vertex stage follows the process-wide setting, so only a test sets it here.</summary>
@@ -592,6 +597,7 @@ public sealed record Gen5MslCodegenOptions(
                 ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
+        PackHalfStep = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACK_HALF_STEP") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
         WaveUniformValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_UNIFORM") != "0",

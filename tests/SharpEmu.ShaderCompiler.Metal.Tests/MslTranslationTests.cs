@@ -187,8 +187,10 @@ public sealed class MslTranslationTests
     /// no-op, but one the Metal compiler had to be handed first. V_CVT_PKRTZ_F16_F32
     /// truncates its operands' mantissas before converting, which is where it showed up.
     /// The packed halves still have to come out right: 1.5 is 0x3E00 and 2.0 is 0x4000.</summary>
-    [Fact]
-    public void PackedHalfConversionDoesNotRoundTripItsBitcasts()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PackedHalfConversionDoesNotRoundTripItsBitcasts(bool halfStep)
     {
         var fixture = new Gen5ComputeFixture(
             "pkrtz",
@@ -202,8 +204,8 @@ public sealed class MslTranslationTests
             StoreScalarResourceBase: 8,
             StoreBackingBytes: 16);
 
-        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture);
-        Assert.Contains("& 0xFFFFE000u", shader.Source, StringComparison.Ordinal);
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(fixture, options: new Gen5MslCodegenOptions { PackHalfStep = halfStep });
+        Assert.Equal(!halfStep, shader.Source.Contains("& 0xFFFFE000u", StringComparison.Ordinal));
         Assert.DoesNotContain("as_type<uint>(as_type<float>(", shader.Source, StringComparison.Ordinal);
 
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
