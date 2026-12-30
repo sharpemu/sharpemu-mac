@@ -80,6 +80,8 @@ public sealed class ResolveDeltaBase
 {
     /// <summary>The job (Job.Index), or -1 before the first.</summary>
     public long Index { get; private set; } = -1;
+    /// <summary>The job whose resolution made Programs: Index, unless the base stands for a later job that resolved nothing.</summary>
+    public long Made { get; private set; } = -1;
     /// <summary>Null when the job has none to build on.</summary>
     public GraphicsPrograms? Programs { get; private set; }
     public GraphicsProgramInputs Inputs { get; private set; }
@@ -99,6 +101,7 @@ public sealed class ResolveDeltaBase
     internal void Keep(long index, GraphicsPrograms programs, in GraphicsProgramInputs inputs, ProgramStateStamp state, bool delta)
     {
         Index = index;
+        Made = index;
         Programs = programs.Available ? programs : null;
         Inputs = inputs;
         State = state;
@@ -108,6 +111,7 @@ public sealed class ResolveDeltaBase
     internal void KeepNone(long index)
     {
         Index = index;
+        Made = index;
         Programs = null;
         Described = false;
     }
@@ -117,6 +121,9 @@ public sealed class ResolveDeltaBase
     /// are the base's but for the user data (ParallelProgramPrefetch.KeepBaseOverEmptyDraw).
     /// </summary>
     internal void StandFor(long index) => Index = index;
+
+    /// <summary>For a report: the job that made the programs, and the one they stand for when that is another.</summary>
+    internal string Name => Made == Index ? $"{Index}" : $"{Made} (standing for {Index})";
 }
 
 /// <summary>

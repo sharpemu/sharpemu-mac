@@ -141,7 +141,7 @@ public sealed partial class ParallelProgramPrefetch
             job.Inputs = InputsOf(job);
             if (!job.Inputs.Equals(last.Inputs))
             {
-                throw GpuFatal.VerifyFailed($"[GPU][RESOLVE_DELTA] verify mismatch field=inputs job={job.Index} base={last.Index}.");
+                throw GpuFatal.VerifyFailed($"[GPU][RESOLVE_DELTA] verify mismatch field=inputs job={job.Index} base={last.Name}.");
             }
 
             programs = _executor.VerifyGraphicsDelta(job.Banks, last, programs, in job.Inputs);

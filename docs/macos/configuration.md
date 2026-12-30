@@ -596,7 +596,7 @@ its subscribers reset what depends on it there:
 | `SHARPEMU_RESOLVE_UNSHARED_COMPUTE` | `0`, `1` | None needed: decided at each dispatch; what a kept program was last used with is each thread's own either way. |
 | `SHARPEMU_RESOLVE_SHAPES` | `0`, `1`, `verify` | None needed: decided at each draw; the shapes kept stay valid either way. |
 | `SHARPEMU_RESOLVE_DELTA` | `0`, `1`, `verify` | None needed: decided when a draw is submitted and again when it is resolved. After a switch on, the first draw has no job to build on. |
-| `SHARPEMU_RESOLVE_DELTA_RECORDS` | `0`, `1` | None needed: decided when a draw is submitted and at the job of a draw that draws nothing. A draw marked under the old value is resolved as it was marked. |
+| `SHARPEMU_RESOLVE_DELTA_RECORDS` | `0`, `1` | None needed: decided when a draw is submitted and at the job of a draw that draws nothing. After a change to `0` a draw that was marked the delta of one that draws nothing is resolved in full (`refused_by=(..,unresolved=..)`); the marks made under `0` hold under `1` as they are. |
 | `SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP` | `0`, `1` | None needed: decided per binding; what an entry was last asked at is kept either way. |
 | `SHARPEMU_METAL_V2_ALIAS_RELOADED_RUNS` | `0`, `1` | None needed: read as each run of an image is settled. |
 | `SHARPEMU_METAL_V2_BUFFER_WORD_VARIANTS` | `0`, `1` | None needed: decided per draw and dispatch. Finished variants stay and are used again after a switch back. |

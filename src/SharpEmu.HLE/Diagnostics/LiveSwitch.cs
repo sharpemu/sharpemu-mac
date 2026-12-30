@@ -280,7 +280,8 @@ public static class LiveSwitches
     // A non-indexed indirect draw is the delta of the one before it although each reads its counts from its own record, and
     // a draw whose job found that it draws nothing leaves its base to the draw after it
     // (ParallelProgramPrefetch.ResolveDelta.cs). Read by the command thread when it submits a draw's job and by the resolving
-    // threads at the job of a draw that draws nothing; a chain begun under one value ends as it began.
+    // threads at the job of a draw that draws nothing: after a change to 0 such a job ends the chain although the draw after
+    // it was marked, and that draw is resolved in full; the marks made under 0 hold under 1 as they are.
     public static readonly LiveSwitch ResolveDeltaRecords = Add(Flag("SHARPEMU_RESOLVE_DELTA_RECORDS"));
 
     // Memory the title has given back is cut out of the guest windows that stay wired (MetalGuestMemory.DeadPieces.cs). Read as a
