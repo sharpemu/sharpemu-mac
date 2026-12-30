@@ -536,10 +536,10 @@ public sealed partial class MslPixelSingleLaneTests(ITestOutputHelper output)
     [Fact]
     public void QuadReadsWithOneShuffleDrawTheSamePicture()
     {
-        var asked = new Gen5MslCodegenOptions { RunningLaneSwizzles = false };
+        var asked = SimdLaneBits with { RunningLaneSwizzles = false };
         foreach (var (name, words) in QuadReads())
         {
-            Assert.Contains("quad_", Compile(words).Source.Split("fragment ")[^1], StringComparison.Ordinal);
+            Assert.Contains("quad_", Compile(words, SimdLaneBits).Source.Split("fragment ")[^1], StringComparison.Ordinal);
             Assert.DoesNotContain("quad_shuffle(", Compile(words, asked).Source, StringComparison.Ordinal);
             Assert.DoesNotContain("quad_broadcast(", Compile(words, asked).Source, StringComparison.Ordinal);
             Assert.NotNull(name);
