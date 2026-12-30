@@ -12,11 +12,14 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// Pixel programs that never need another lane run each fragment on its own (Gen5SingleLaneAnalysis,
 /// Gen5MslTranslator.SingleLane.cs). The programs here are drawn in both forms over triangles a pixel or two wide, whose quads
 /// are mostly helpers, and have to leave the same picture and the same memory; every rule of the proof has a program that breaks
-/// it and stays a wave.
+/// it and stays a wave. Programs that do need another lane may still keep the fragment's own bit in their masks
+/// (Gen5MslCodegenOptions.PixelLaneBits); they are drawn against the ballots in the same way.
 /// </summary>
 public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
 {
     private const uint Size = 32;
+
+    private static readonly Gen5MslCodegenOptions Ballots = new() { SinglePixelLanes = false, PixelLaneBits = false };
 
     // SGPRs: s[0:7] the image, s[8:11] the sampler, s[12:15] the buffer, from s16 on free.
     // VGPRs: v0, v1 the position; the prologue makes v2, v3 the pixel, v4, v5 a texture coordinate, v6 its checkerboard bit,
@@ -57,7 +60,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     private static uint Vopc(uint op, uint source0, uint vector1) => 0x7C000000u | (op << 17) | (vector1 << 9) | source0;
 
     private const uint CmpGtF32 = 0x04, CmpEqU32 = 0xC2, CmpLtU32 = 0xC1, CmpxEqU32 = 0xD2;
-    private const uint BranchAlways = 2, Scc0 = 4, Vccz = 6, Execz = 8;
+    private const uint BranchAlways = 2, Scc0 = 4, Vccz = 6, Execz = 8, Execnz = 9;
 
     private static uint F(float value) => BitConverter.SingleToUInt32Bits(value);
 
@@ -241,6 +244,87 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         ["relative-scalar"] = ([Sop1(0x2E, Data, 12), .. ExportAndEnd], "does not describe"),
     };
 
+    // Programs that need other lanes and whose masks hold the lane's bit all the same. How a SIMD-group is packed is up to the
+    // GPU, so what they draw must not depend on it.
+    private static readonly Dictionary<string, uint[]> LaneBits = new(StringComparer.Ordinal)
+    {
+        ["derivative-in-a-branch"] = Refused["derivative-in-a-branch"].Words,
+        ["derivative-in-a-nested-branch"] =
+        [
+            Vopc(CmpEqU32, Zero, 6),
+            AndSaveexecB64(Mask, Vcc),
+            .. Skip(Execz,
+            [
+                Vopc(CmpGtF32, Literal, 4), F(1.2f), AndSaveexecB64(Data, Vcc), .. Skip(Execz, [.. Sample, .. Store]),
+                OrB64(Exec, Exec, Data), Mov(10, 242),
+            ]),
+            OrB64(Exec, Exec, Mask),
+            .. ExportAndEnd,
+        ],
+        ["second-whole-quad"] =
+        [
+            MovB64(Live, Exec), Vopc(CmpEqU32, Zero, 2), Andn2B64(Live, Live, Vcc), Vopc(CmpGtF32, Literal, 4), F(1.7f),
+            AndB64(Live, Live, Vcc), WqmB64(Exec, Live), .. Sample, AndB64(Exec, Exec, Live), .. Store, .. ExportAndEnd,
+        ],
+        ["whole-quad-with-atomics"] = Refused["whole-quad-with-atomics"].Words,
+        ["whole-quad-of-a-checkerboard"] =
+        [
+            MovB64(Live, Exec), Vopc(CmpEqU32, Zero, 6), WqmB64(Exec, Vcc), .. Sample, MovB64(Exec, Live), .. ExportAndEnd,
+        ],
+        ["body-without-exec"] = [.. Sample, .. Refused["body-without-exec"].Words[..^3], Mov(8, V(4)), .. ExportAndEnd],
+        // v8 of the neighbour, where that neighbour is on.
+        ["quad-neighbour"] = [0x7E1002FA, 0xFF00B108, .. ExportAndEnd],
+        ["quad-neighbour-that-may-be-off"] =
+        [
+            MovB64(Live, Exec), Vopc(CmpGtF32, Literal, 4), F(1.7f), AndB64(Exec, Exec, Vcc), 0x7E1002FA, 0xFF00B108, .. Store,
+            MovB64(Exec, Live), .. ExportAndEnd,
+        ],
+        // The lanes with the first one's number go through together, once for each number there is.
+        ["waterfall"] =
+        [
+            MovB64(Live, Exec), Vop2(0x1B, 12, Zero + 3, 2),
+            Vop1(2, Data, V(12)), Vopc(CmpEqU32, Data, 12), AndSaveexecB64(Mask, Vcc), Vop1(6, 10, Data), .. Store,
+            Andn2B64(Exec, Mask, Exec), Sopp(Execnz, -8), MovB64(Exec, Live), .. ExportAndEnd,
+        ],
+        // A branch each lane takes alone beside one the wave takes and the loop above.
+        ["both-kinds-of-branch"] =
+        [
+            Vopc(CmpEqU32, Zero, 6), .. If([Mov(9, 242), .. Store]),
+            Vopc(CmpGtF32, Literal, 4), F(1.7f), .. If(Sample),
+            MovB64(Live, Exec), Vop2(0x1B, 12, Zero + 3, 3),
+            Vop1(2, Data, V(12)), Vopc(CmpEqU32, Data, 12), AndSaveexecB64(Mask, Vcc), Vop1(6, 10, Data),
+            Andn2B64(Exec, Mask, Exec), Sopp(Execnz, -6), MovB64(Exec, Live), .. ExportAndEnd,
+        ],
+        // Whole-wave code turns on every lane, also those that never ran, and ORs the rows; its own bit is in what a lane gets.
+        ["whole-wave-scan"] =
+        [
+            Vopc(CmpEqU32, Zero, 6), AndB64(Live, Exec, Vcc), Vop2(0x1B, 12, Zero + 3, 2), Mov(14, One), Vop2(0x1A, 12, V(12), 14),
+            Sop1(0x28, Mask, Exec), 0xD501000D, Zero | (V(12) << 9) | (Live << 18),
+            Vop2(0x1C, 13, 0xFA, 13), 0xFF01110D, Vop2(0x1C, 13, 0xFA, 13), 0xFF01120D,
+            Vop2(0x1C, 13, 0xFA, 13), 0xFF01140D, Vop2(0x1C, 13, 0xFA, 13), 0xFF01180D,
+            AndB64(Exec, Mask, Live), Vop2(0x1B, 8, V(13), 12), Vop1(6, 8, V(8)), MovB64(Exec, Mask), .. ExportAndEnd,
+        ],
+        // Scratch memory each lane addresses by its number.
+        ["scratch-by-lane"] =
+        [
+            0xB07C0000, 0xDAC00200, 0x00000400, Vopc(CmpEqU32, Zero, 6), .. If(0xDAC40200, 0x08000000), .. ExportAndEnd,
+        ],
+        ["lane-number"] = [0xD7650008, 0x000100C1, Vop2(0x1B, 8, Zero + 3, 8), Vop1(6, 8, V(8)), .. ExportAndEnd],
+    };
+
+    // A branch only the wave can take, on a mask that has bits of lanes that do not run.
+    private static readonly uint[] BranchOnAComplement =
+        [Vopc(CmpEqU32, Zero, 6), NotB64(Mask, Vcc), .. Skip(Scc0, Sample), .. ExportAndEnd];
+
+    // Programs that read a mask as a number, or a number as one.
+    public static TheoryData<string> BallotPrograms =>
+    [
+        "writelane", "mask-to-vgpr", "mask-bit-count", "mask-bit-search", "mask-compare", "mask-with-a-number", "number-as-mask",
+        "exec-from-a-number", "select-by-any-lane", "select-by-a-complement", "relative-scalar",
+    ];
+
+    public static TheoryData<string> LaneBitPrograms => [.. LaneBits.Keys];
+
     public static TheoryData<string> QualifyingPrograms => [.. Qualifying.Keys];
 
     public static TheoryData<string> RefusedPrograms => [.. Refused.Keys];
@@ -254,7 +338,7 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         Assert.Contains("const uint sharpemu_lane = 0u;", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("simd_ballot", shader.Source, StringComparison.Ordinal);
 
-        var wave = Compile(Qualifying[name], new Gen5MslCodegenOptions { SinglePixelLanes = false });
+        var wave = Compile(Qualifying[name], Ballots);
         Assert.False(wave.RunsSingleLanes);
         Assert.Contains("[[thread_index_in_simdgroup]]", wave.Source, StringComparison.Ordinal);
     }
@@ -264,10 +348,48 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
     public void AProgramThatNeedsItsWaveKeepsIt(string name)
     {
         var (words, reason) = Refused[name];
-        var shader = Compile(words);
+        var shader = Compile(words, new Gen5MslCodegenOptions { PixelLaneBits = false });
         Assert.False(shader.RunsSingleLanes, shader.Source);
         Assert.Contains(reason, shader.WaveLanesReason, StringComparison.Ordinal);
-        Assert.Equal(Compile(words, new Gen5MslCodegenOptions { SinglePixelLanes = false }).Source, shader.Source);
+        Assert.Equal(Compile(words, Ballots).Source, shader.Source);
+    }
+
+    [Theory]
+    [MemberData(nameof(LaneBitPrograms))]
+    public void AProgramThatNeedsOtherLanesKeepsItsOwnMaskBits(string name)
+    {
+        var shader = Compile(LaneBits[name]);
+        Assert.False(shader.RunsSingleLanes);
+        Assert.True(shader.MasksHoldLaneBits, shader.WaveLanesReason);
+        Assert.Contains("[[thread_index_in_simdgroup]]", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"s\[\d+\] = sharpemu_ballot\(", shader.Source);
+        Assert.False(Compile(LaneBits[name], new Gen5MslCodegenOptions { PixelLaneBits = false }).MasksHoldLaneBits);
+    }
+
+    [Theory]
+    [MemberData(nameof(BallotPrograms))]
+    public void AMaskReadAsANumberStaysABallot(string name)
+    {
+        var shader = Compile(Refused[name].Words);
+        Assert.False(shader.MasksHoldLaneBits, shader.Source);
+        Assert.Equal(Compile(Refused[name].Words, Ballots).Source, shader.Source);
+    }
+
+    [Fact]
+    public void AWaveBranchNeedsAMaskOfRunningLanes()
+    {
+        var shader = Compile(BranchOnAComplement);
+        Assert.False(shader.MasksHoldLaneBits, shader.Source);
+        Assert.Contains("lanes that do not run", shader.WaveLanesReason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OnlyTheBranchesThatNeedTheWaveAreTakenByIt()
+    {
+        var source = Compile(LaneBits["both-kinds-of-branch"]).Source;
+        // The derivative's and the loop's; the store's branch asks for the lane's bit.
+        Assert.Equal(2, source.Split("simd_any(exec)").Length - 1);
+        Assert.Matches(@"if \(!?\(?!?exec\)?\)", source);
     }
 
     [Fact]
@@ -277,6 +399,12 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         var refused = Gen5MslTranslator.SingleLanesRefused;
         var labelled = new Gen5MslCodegenOptions { LabelledFlow = Gen5MslLabelledFlow.Always };
         Assert.False(Compile(Qualifying["whole-quad-then-exact"], labelled).RunsSingleLanes);
+        // With real lanes the wave takes those branches instead, and the masks still hold lane bits.
+        var laneBitsRefused = Gen5MslTranslator.LaneBitsRefused;
+        var laneBits = Compile(Qualifying["whole-quad-then-exact"], labelled);
+        Assert.True(laneBits.MasksHoldLaneBits);
+        Assert.Contains("simd_any(exec)", laneBits.Source, StringComparison.Ordinal);
+        Assert.Equal(laneBitsRefused, Gen5MslTranslator.LaneBitsRefused);
         Assert.True(Gen5MslTranslator.SingleLanesRefused > refused);
         Assert.True(Compile(Qualifying["stores-under-exec"], labelled).RunsSingleLanes);
         Assert.True(Compile(Qualifying["discard-around-derivative"], labelled).RunsSingleLanes);
@@ -311,7 +439,12 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         Assert.Equal(expected, Ir.Gen5SingleLaneAnalysis.UsesImplicitDerivatives(opcode));
 
     [Fact]
-    public void BothFormsDrawTheSamePicture()
+    public void BothFormsDrawTheSamePicture() => DrawBothForms(Qualifying, static shader => shader.RunsSingleLanes);
+
+    [Fact]
+    public void LaneBitsAndBallotsDrawTheSamePicture() => DrawBothForms(LaneBits, static shader => shader.MasksHoldLaneBits);
+
+    private void DrawBothForms(Dictionary<string, uint[]> programs, Func<Gen5MslShader, bool> isOtherForm)
     {
         if (!MetalNative.IsAvailable)
         {
@@ -326,10 +459,12 @@ public sealed class MslPixelSingleLaneTests(ITestOutputHelper output)
         var sampler = MetalNative.CreatePointSampler();
         var triangles = SmallTriangles();
         var failures = new List<string>();
-        foreach (var (name, words) in Qualifying)
+        foreach (var (name, words) in programs)
         {
-            var single = Draw(Compile(words), triangles, texture, sampler);
-            var wave = Draw(Compile(words, new Gen5MslCodegenOptions { SinglePixelLanes = false }), triangles, texture, sampler);
+            var shader = Compile(words);
+            Assert.True(isOtherForm(shader), name);
+            var single = Draw(shader, triangles, texture, sampler);
+            var wave = Draw(Compile(words, Ballots), triangles, texture, sampler);
             var drawn = Enumerable.Range(0, (int)(Size * Size)).Count(pixel => wave.Texels.AsSpan(pixel * 16, 16).ContainsAnyExcept((byte)0));
             var written = MemoryMarshal.Cast<byte, uint>(wave.Buffer).ToArray().Count(static word => word != 0xCDCDCDCDu);
             output.WriteLine($"{name}: {drawn} pixels drawn, {written} dwords written");

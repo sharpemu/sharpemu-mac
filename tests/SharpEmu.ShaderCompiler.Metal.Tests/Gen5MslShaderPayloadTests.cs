@@ -23,8 +23,8 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
         (typeof(Gen5MslShader),
         [
             "AttributeCount", "ArgumentLayout", "BufferWordConstants", "CannotDiscard", "ColorOutputMask", "ConstantPositions",
-            "EntryPoint", "FetchedPosition", "FlattenedTableMinimumWords", "GroupsWaitForEachOther", "MeshInfo", "PersistentThreads",
-            "RunsSingleLanes", "Source", "Stage", "Tessellation",
+            "EntryPoint", "FetchedPosition", "FlattenedTableMinimumWords", "GroupsWaitForEachOther", "MasksHoldLaneBits", "MeshInfo",
+            "PersistentThreads", "RunsSingleLanes", "Source", "Stage", "Tessellation",
             "ThreadgroupSizeX", "ThreadgroupSizeY", "ThreadgroupSizeZ", "UsesMipStatisticsConstant", "UsesPerVertexInputs",
             "WaveLanesReason", "WritesLayer", "WritesViewportIndex",
         ]),
@@ -137,6 +137,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
                 }),
             CannotDiscard = true,
             RunsSingleLanes = true,
+            MasksHoldLaneBits = true,
             WaveLanesReason = "DPP",
             ColorOutputMask = 0x5,
             PersistentThreads = true,

@@ -1952,7 +1952,7 @@ public static partial class Gen5MslTranslator
                         // A wave32 mask is the single SGPR; the next one is not part of it.
                         // A wave64 mask whose high half has no lanes here is still a pair, so
                         // it takes EmitBallotStore's zeroing instead.
-                        Line($"s[{register}] = sharpemu_ballot({condition});");
+                        Line($"s[{register}] = {MaskOf(condition)};");
                         return;
                     }
 
@@ -2101,7 +2101,7 @@ public static partial class Gen5MslTranslator
             var hiRegister = loRegister + 1;
             if (!IsWave64)
             {
-                Line($"s[{loRegister}] = sharpemu_ballot({condition});");
+                Line($"s[{loRegister}] = {MaskOf(condition)};");
                 if (hiRegister < ScalarRegisterFileCount &&
                     !(loRegister == VccLoRegister && VccIsLowHalfOnly))
                 {
@@ -2486,7 +2486,7 @@ public static partial class Gen5MslTranslator
                 StoreScalar(destination, oldExec);
                 Line($"s[{ExecLoRegister}] = {mask};");
                 Line($"s[{ExecHiRegister}] = 0u;");
-                Line($"exec = (({mask} >> sharpemu_lane) & 1u) != 0u;");
+                Line($"exec = (({mask} >> {MaskLane}) & 1u) != 0u;");
                 Line($"scc = {mask} != 0u;");
                 return true;
             }
@@ -2516,6 +2516,13 @@ public static partial class Gen5MslTranslator
                     // Whole-quad mode adds the lane's quad neighbours, which a single-lane
                     // stage does not have: Metal runs a fragment's helper lanes itself.
                     var result = Temp("uint", left);
+                    StoreScalar(destination, result);
+                    Line($"scc = {ResultIsSet(instruction, result, "0u")};");
+                    return true;
+                }
+                case "SWqmB32" when MasksHoldLaneBits:
+                {
+                    var result = Temp("uint", QuadMask(instruction, left, "u"));
                     StoreScalar(destination, result);
                     Line($"scc = {ResultIsSet(instruction, result, "0u")};");
                     return true;
@@ -2955,7 +2962,7 @@ public static partial class Gen5MslTranslator
                 Line(IsNarrowWave64
                     ? $"s[{ExecHiRegister}] = 0u;"
                     : $"s[{ExecHiRegister}] = (uint)({mask} >> 32);");
-                Line($"exec = (({mask} >> sharpemu_lane) & 1ul) != 0ul;");
+                Line($"exec = (({mask} >> {MaskLane}) & 1ul) != 0ul;");
                 Line($"scc = {mask} != 0ul;");
                 return true;
             }
@@ -2977,6 +2984,9 @@ public static partial class Gen5MslTranslator
                     break;
                 case "SWqmB64" when IsSingleLaneStage:
                     value = left;
+                    break;
+                case "SWqmB64" when MasksHoldLaneBits:
+                    value = QuadMask(instruction, left, "ul");
                     break;
                 case "SWqmB64":
                 {
@@ -3814,7 +3824,7 @@ public static partial class Gen5MslTranslator
             { Kind: Gen5OperandKind.ScalarRegister } scalar =>
                 IsWave64
                     ? $"({LaneBitOfPair(scalar.Value, LaneBit($"s[{scalar.Value}]", $"s[{scalar.Value + 1}]"))})"
-                    : $"(((s[{scalar.Value}] >> sharpemu_lane) & 1u) != 0u)",
+                    : $"(((s[{scalar.Value}] >> {MaskLane}) & 1u) != 0u)",
             _ => throw new NotSupportedException("mask operand must be a scalar register"),
         };
     }

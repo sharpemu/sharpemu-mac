@@ -126,9 +126,10 @@ public static partial class Gen5MslTranslator
         // give up: each round gives up a setting for good or refuses at least one more branch.
         var refusedHalfBranches = new HashSet<uint>();
         var halfBranchRounds = 0;
+        var waveBranches = new HashSet<uint>();
         while (true)
         {
-            var context = new CompilationContext(request, options, sharedCalls, refusedHalfBranches);
+            var context = new CompilationContext(request, options, sharedCalls, refusedHalfBranches, waveBranches);
             if (context.TryCompile(out shader, out error))
             {
                 break;
@@ -140,6 +141,16 @@ public static partial class Gen5MslTranslator
                 Interlocked.Increment(ref _singleLanesRefused);
                 Console.Error.WriteLine($"[MSL][SINGLE-LANE] 0x{request.Hash:X16} retranslated with wave lanes: {error}");
                 options = options with { SinglePixelLanes = false };
+            }
+            else if (context.MasksHoldLaneBits && context.SingleLaneRefusal is not null && !context.BranchesForTheWave.IsSubsetOf(waveBranches))
+            {
+                waveBranches.UnionWith(context.BranchesForTheWave);
+            }
+            else if (context.MasksHoldLaneBits)
+            {
+                Interlocked.Increment(ref _laneBitsRefused);
+                Console.Error.WriteLine($"[MSL][LANE-BITS] 0x{request.Hash:X16} retranslated with ballots: {error}");
+                options = options with { PixelLaneBits = false };
             }
             else if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
             {
@@ -176,6 +187,10 @@ public static partial class Gen5MslTranslator
         if (shader.RunsSingleLanes)
         {
             Interlocked.Increment(ref _singleLanePrograms);
+        }
+        else if (shader.MasksHoldLaneBits)
+        {
+            Interlocked.Increment(ref _laneBitPrograms);
         }
 
         NoteStandInClock(request);
@@ -303,7 +318,8 @@ public static partial class Gen5MslTranslator
         private readonly SharedCallBodies? _sharedCalls;
 
         public CompilationContext(ShaderCompileRequest request, Gen5MslCodegenOptions options, SharedCallBodies? sharedCalls,
-            IReadOnlySet<uint> refusedHalfBranches)
+            IReadOnlySet<uint> refusedHalfBranches,
+            IReadOnlySet<uint> waveBranches)
         {
             _refusedHalfBranches = refusedHalfBranches;
             _request = request;
@@ -381,6 +397,7 @@ public static partial class Gen5MslTranslator
             }
 
             _singleLanes = PlanSingleLanes(out _waveLanesReason);
+            _laneBits = _singleLanes is null ? PlanLaneBits(waveBranches, out _laneBitsReason) : null;
         }
 
         // ---- declarations ----

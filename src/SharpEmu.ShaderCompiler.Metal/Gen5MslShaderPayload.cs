@@ -22,7 +22,7 @@ public static class Gen5MslShaderPayload
 {
     /// <summary>The layout version; part of the translation cache's stamp.</summary>
     /// <remarks>Version 2: argument layouts may hold the linked-call field kinds (call records, call marks, call faults).</remarks>
-    public const int FormatVersion = 5;
+    public const int FormatVersion = 6;
 
     // "MSLC", little-endian.
     private const uint Magic = 0x434C534D;
@@ -74,6 +74,7 @@ public static class Gen5MslShaderPayload
             WriteFetchedPosition(writer, shader.FetchedPosition);
             writer.Write(shader.CannotDiscard);
             writer.Write(shader.RunsSingleLanes);
+            writer.Write(shader.MasksHoldLaneBits);
             writer.Write(shader.WaveLanesReason is not null);
             if (shader.WaveLanesReason is { } waveLanesReason) writer.Write(waveLanesReason);
             writer.Write(shader.ColorOutputMask);
@@ -147,6 +148,7 @@ public static class Gen5MslShaderPayload
             var fetchedPosition = ReadFetchedPosition(reader);
             var cannotDiscard = reader.ReadBoolean();
             var runsSingleLanes = reader.ReadBoolean();
+            var masksHoldLaneBits = reader.ReadBoolean();
             var waveLanesReason = reader.ReadBoolean() ? reader.ReadString() : null;
             var colorOutputMask = reader.ReadUInt32();
             var persistentThreads = reader.ReadBoolean();
@@ -169,6 +171,7 @@ public static class Gen5MslShaderPayload
                 FetchedPosition = fetchedPosition,
                 CannotDiscard = cannotDiscard,
                 RunsSingleLanes = runsSingleLanes,
+                MasksHoldLaneBits = masksHoldLaneBits,
                 WaveLanesReason = waveLanesReason,
                 ColorOutputMask = colorOutputMask,
                 PersistentThreads = persistentThreads,

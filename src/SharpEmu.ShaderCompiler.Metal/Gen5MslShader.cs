@@ -251,6 +251,9 @@ public sealed partial record Gen5MslShader(
     /// <summary>A pixel program written so that each fragment runs on its own (Gen5MslTranslator.SingleLane.cs).</summary>
     public bool RunsSingleLanes { get; init; }
 
+    /// <summary>A pixel program with real wave lanes whose mask registers hold the fragment's own bit alone.</summary>
+    public bool MasksHoldLaneBits { get; init; }
+
     /// <summary>Why a pixel program has to run as a wave: what Gen5SingleLaneAnalysis could not prove. Null when it need not,
     /// or when nobody asked.</summary>
     public string? WaveLanesReason { get; init; }

@@ -78,26 +78,29 @@ public sealed class Gen5MslWave32VccTests(ITestOutputHelper output)
         Assert.Equal(Gen5MslStage.Mesh, meshShader.Stage);
         Assert.Equal(wave64, ClearsVccHi(meshShader.Source));
 
-        var pixelShader = CompileGraphics(
-            Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-vcc-hi", Words, 0, 0)),
-            ShaderStage.Pixel,
-            pixelGuestWave32: !wave64);
+        var pixel = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("pixel-vcc-hi", Words, 0, 0));
+        // Whichever form keeps the masks: the wave's ballots, or the lane's own bits.
+        var laneShader = CompileGraphics(pixel, ShaderStage.Pixel, pixelGuestWave32: !wave64);
+        Assert.Equal(wave64, ClearsVccHi(laneShader.Source));
+        var pixelShader = CompileGraphics(pixel, ShaderStage.Pixel, pixelGuestWave32: !wave64,
+            options: new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false });
+        Assert.Contains("s106 = sharpemu_ballot(vcc);", pixelShader.Source);
         Assert.Equal(wave64, ClearsVccHi(pixelShader.Source));
         // S_CBRANCH_VCCZ reads VCC_LO alone in wave32.
         Assert.Equal(wave64, pixelShader.Source.Contains("(s106 | s107) == 0u", StringComparison.Ordinal));
     }
 
-    // The VCC ballot store and a VCC_HI clear right after it (the entry's register
+    // The VCC store (a ballot, or the lane's own bit) and a VCC_HI clear right after it (the entry's register
     // initialization also zeroes s107, so a bare match would not tell).
     private static bool ClearsVccHi(string source) =>
-        System.Text.RegularExpressions.Regex.IsMatch(source, @"s106 = sharpemu_ballot\(vcc\);\s*s107 = 0u;");
+        System.Text.RegularExpressions.Regex.IsMatch(source, @"s106 = (?:sharpemu_ballot\(vcc\)|\(vcc\) \? 1u : 0u);\s*s107 = 0u;");
 
     private static Gen5MslShader CompileGraphics(Gen5ShaderProgram program, ShaderStage stage,
-        Gen5NggStageInfo? primitiveShader = null, bool pixelGuestWave32 = false)
+        Gen5NggStageInfo? primitiveShader = null, bool pixelGuestWave32 = false, Gen5MslCodegenOptions? options = null)
     {
         var request = Gen5ComputeFixtures.RequestOrThrow(program, stage, primitiveShader: primitiveShader,
             pixelGuestWave32: pixelGuestWave32);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
         return shader!;
     }
 

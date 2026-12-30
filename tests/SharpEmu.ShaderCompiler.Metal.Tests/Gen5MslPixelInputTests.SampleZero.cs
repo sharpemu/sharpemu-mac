@@ -200,7 +200,7 @@ public sealed partial class Gen5MslPixelInputTests
     public void WithoutState_SourceIsByteIdentical(string program, string expectedDigest)
     {
         // The digests are of the wave form, which none of these programs needs (Gen5SingleLaneAnalysis).
-        var ballots = new Gen5MslCodegenOptions { SinglePixelLanes = false };
+        var ballots = new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false };
         var shader = program switch
         {
             "persp-sample" => Compile(InterpolateAttributeZero, PerspSample, cntl: [0], supportsPerVertex: false, options: ballots),

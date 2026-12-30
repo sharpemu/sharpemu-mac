@@ -9,10 +9,15 @@ namespace SharpEmu.ShaderCompiler.Ir;
 /// <param name="LaneVccBranches">The PCs of the S_CBRANCH_VCCZ/VCCNZ that test a lane mask, not data parked in VCC.</param>
 /// <param name="LaneBranches">The PCs of the branches lanes may take differently: they test a lane mask the running lanes need
 /// not agree in.</param>
+/// <param name="WaveBranches">The PCs of the branches on such a mask that the whole wave takes, for the lane whose bit is set:
+/// something behind them needs the other lanes. Only with <see cref="Gen5SingleLaneAnalysis.MaskLayout.CrossLanes"/>.</param>
+/// <param name="QuadMasks">The PCs of the S_WQM whose mask the lanes of a quad need not agree in. Only with CrossLanes.</param>
 public sealed record Gen5SingleLanePlan(
     IReadOnlySet<uint> LaneScc,
     IReadOnlySet<uint> LaneVccBranches,
-    IReadOnlySet<uint> LaneBranches);
+    IReadOnlySet<uint> LaneBranches,
+    IReadOnlySet<uint> WaveBranches,
+    IReadOnlySet<uint> QuadMasks);
 
 /// <summary>
 /// Proves that every lane of a pixel wave computes the same on its own as it does in the wave, so that a mask register can
@@ -29,6 +34,11 @@ public sealed record Gen5SingleLanePlan(
 /// run symbolically next to the lane's own, up to where they meet: along both the lane has to be off in EXEC before any vector
 /// instruction, export or memory access, and every scalar still read behind the meeting point has to hold the same. No
 /// implicit derivative may lie on either way, since the four lanes of a quad would not be there together.
+/// </para>
+/// <para>
+/// With <see cref="MaskLayout.CrossLanes"/> the program keeps real lanes and only its masks hold a lane's bit alone. Reads of
+/// other lanes are then allowed, S_WQM asks the quad, and a branch that fails the second proof is taken by the whole wave, as
+/// it was: by whether any lane has its bit set, which needs a mask without bits of lanes that do not run.
 /// </para>
 /// </summary>
 public static class Gen5SingleLaneAnalysis
@@ -48,10 +58,12 @@ public static class Gen5SingleLaneAnalysis
     /// <param name="SingleMasks">A mask a vector instruction writes to an SGPR is that one register; the next is left alone.</param>
     /// <param name="VccIsLowHalf">The same for VCC, whose high half is then an ordinary SGPR and no part of VCCZ.</param>
     /// <param name="EntryExecIsFull">Every running lane, helpers included, starts with its EXEC bit set.</param>
-    public readonly record struct MaskLayout(bool SingleMasks, bool VccIsLowHalf, bool EntryExecIsFull);
+    /// <param name="CrossLanes">The lanes stay real: an instruction may read another one.</param>
+    public readonly record struct MaskLayout(bool SingleMasks, bool VccIsLowHalf, bool EntryExecIsFull, bool CrossLanes = false);
 
     /// <summary>What a slot holds. <see cref="Zero"/>, <see cref="Ones"/> and <see cref="Splat"/> are data every bit of
-    /// which is the same, so they serve as masks too. The other masks: <see cref="Mask"/> is any; the running lanes all have the
+    /// which is the same, so they serve as masks too. The other masks: <see cref="Mask"/> is any; <see cref="Clean"/> has no bit
+    /// set that is no running lane; the running lanes all have the
     /// same bit in <see cref="Agree"/>, and <see cref="Even"/> has no other bit set either, so that it is 0 for the wave when it
     /// is for the lane; every running lane is set in <see cref="Full"/>, and nothing else in <see cref="Running"/>.</summary>
     private enum Holds : byte
@@ -62,6 +74,7 @@ public static class Gen5SingleLaneAnalysis
         Splat,
         Data,
         Mask,
+        Clean,
         Agree,
         Even,
         Full,
@@ -79,12 +92,13 @@ public static class Gen5SingleLaneAnalysis
             Holds.Splat or Holds.Agree => new(true, false, false),
             Holds.Even => new(true, false, true),
             Holds.Running => new(true, true, true),
+            Holds.Clean => new(false, false, true),
             _ => default,
         };
 
         public Holds Holds => this switch
         {
-            { Agrees: false } => Holds.Mask,
+            { Agrees: false } => IsClean ? Holds.Clean : Holds.Mask,
             { IsFull: true, IsClean: true } => Holds.Running,
             { IsFull: true } => Holds.Full,
             { IsClean: true } => Holds.Even,
@@ -173,7 +187,10 @@ public static class Gen5SingleLaneAnalysis
     private sealed class RefusedException(string reason) : Exception(reason);
 
     /// <summary>The plan, or null and why the program has to run as a wave.</summary>
-    public static Gen5SingleLanePlan? Analyze(Gen5ShaderProgram program, MaskLayout layout, out string reason)
+    /// <param name="waveBranches">With CrossLanes, the PCs of branches the wave has to take whatever the proof says: the
+    /// backend found that the lanes must stay together there.</param>
+    public static Gen5SingleLanePlan? Analyze(
+        Gen5ShaderProgram program, MaskLayout layout, out string reason, IReadOnlySet<uint>? waveBranches = null)
     {
         reason = string.Empty;
         if (program.Instructions.Count == 0)
@@ -184,7 +201,7 @@ public static class Gen5SingleLaneAnalysis
 
         try
         {
-            return new Analysis(program.Instructions, layout).Run();
+            return new Analysis(program.Instructions, layout, waveBranches).Run();
         }
         catch (RefusedException refused)
         {
@@ -222,12 +239,17 @@ public static class Gen5SingleLaneAnalysis
         return !modifiers.StartsWith("D", StringComparison.Ordinal) && !modifiers.StartsWith("L", StringComparison.Ordinal);
     }
 
-    private sealed class Analysis(IReadOnlyList<Gen5ShaderInstruction> instructions, MaskLayout layout)
+    private sealed class Analysis(
+        IReadOnlyList<Gen5ShaderInstruction> instructions, MaskLayout layout, IReadOnlySet<uint>? namedWaveBranches)
     {
         private readonly List<Block> _blocks = [];
         private readonly HashSet<uint> _laneScc = [];
         private readonly HashSet<uint> _laneVcc = [];
         private readonly HashSet<uint> _laneBranches = [];
+        private readonly HashSet<uint> _waveBranches = [];
+        private readonly HashSet<uint> _quadMasks = [];
+        // The lane branches whose mask is 0 for the wave exactly when no running lane is set in it.
+        private readonly HashSet<uint> _cleanBranches = [];
         private readonly bool _exportsValidMask =
             instructions.Any(KeepsPixel);
 
@@ -239,7 +261,8 @@ public static class Gen5SingleLaneAnalysis
             var inputs = FollowHoldings();
             FindLive();
             CheckLaneBranches(inputs);
-            return new Gen5SingleLanePlan(_laneScc, _laneVcc, _laneBranches);
+            _laneBranches.ExceptWith(_waveBranches);
+            return new Gen5SingleLanePlan(_laneScc, _laneVcc, _laneBranches, _waveBranches, _quadMasks);
         }
 
         private static RefusedException Refuse(Gen5ShaderInstruction instruction, string why) =>
@@ -336,7 +359,7 @@ public static class Gen5SingleLaneAnalysis
             var entry = new Holds[SlotCount];
             Array.Fill(entry, Holds.Data);
             entry[VccLo] = entry[VccHi] = entry[ExecHi] = entry[Null] = Holds.Zero;
-            entry[ExecLo] = layout.EntryExecIsFull ? Holds.Running : Holds.Mask;
+            entry[ExecLo] = layout.EntryExecIsFull ? Holds.Running : Holds.Clean;
             inputs[0] = entry;
             var pending = new Queue<int>([0]);
             var queued = new bool[_blocks.Count + 1];
@@ -399,7 +422,7 @@ public static class Gen5SingleLaneAnalysis
 
         private static bool IsData(Holds holds) => holds is Holds.Zero or Holds.Ones or Holds.Splat or Holds.Data;
 
-        private static bool IsLaneMask(Holds holds) => holds is Holds.Mask or Holds.Agree or Holds.Even or Holds.Full or Holds.Running;
+        private static bool IsLaneMask(Holds holds) => holds is Holds.Mask or Holds.Clean or Holds.Agree or Holds.Even or Holds.Full or Holds.Running;
 
         private static bool IsMask(Holds holds) => IsLaneMask(holds) || holds is Holds.Zero or Holds.Ones or Holds.Splat;
 
@@ -441,6 +464,7 @@ public static class Gen5SingleLaneAnalysis
             Holds.Zero => Holds.Ones,
             Holds.Ones => Holds.Zero,
             Holds.Agree or Holds.Even or Holds.Full or Holds.Running => Holds.Agree,
+            Holds.Clean => Holds.Mask,
             _ => value,
         };
 
@@ -544,11 +568,17 @@ public static class Gen5SingleLaneAnalysis
 
             if (MaskWritten(instruction) is { } mask)
             {
-                state[mask] = IsUniformCompare(instruction, state) ? Holds.Even : Holds.Mask;
+                state[mask] = IsUniformCompare(instruction, state) ? Holds.Even : Holds.Clean;
                 if (ClearsNext(mask))
                 {
                     state[mask + 1] = Holds.Zero;
                 }
+            }
+
+            // The same number for every lane, and in both forms: both read the VGPR of the same lane.
+            if (LaneRead(instruction) is { } read)
+            {
+                Write(instruction, read, Holds.Data, state, check);
             }
         }
 
@@ -561,6 +591,16 @@ public static class Gen5SingleLaneAnalysis
                 : instruction.Sources.Count > 1 ? Operand(instruction.Sources[1], state)
                 : (Holds.Zero, Holds.Zero);
             var low = Combine(operation.Logic, aLow, bLow);
+            if (operation.Logic == Logic.WholeQuad && layout.CrossLanes && low == Holds.Neither && IsLaneMask(aLow))
+            {
+                // The quad is asked. A lane of it that does not run may get its bit.
+                low = Holds.Mask;
+                if (check)
+                {
+                    _quadMasks.Add(instruction.Pc);
+                }
+            }
+
             var high = operation.Wide ? Combine(operation.Logic, aHigh, bHigh) : Holds.Zero;
             if (operation.Logic is Logic.Select or Logic.ConditionalMove && state[Scc] != Holds.Data)
             {
@@ -595,6 +635,7 @@ public static class Gen5SingleLaneAnalysis
                 // SCC of a mask is a number, the same for all, when no lane can find it otherwise than the wave.
                 state[Scc] = !IsData(above) || !(IsData(tested) || IsMask(tested)) ? Holds.Neither
                     : IsData(tested) || (above == Holds.Zero && IsZeroForAll(tested)) ? Holds.Data
+                    : above == Holds.Zero && Shape.Of(tested).IsClean ? Holds.Clean
                     : Holds.Mask;
                 if (check && IsLaneMask(tested))
                 {
@@ -708,9 +749,9 @@ public static class Gen5SingleLaneAnalysis
             {
                 case "SCbranchExecz" or "SCbranchExecnz":
                     // When all lanes agree each goes where the wave goes.
-                    if (state[ExecLo] == Holds.Mask)
+                    if (!IsZeroForAll(state[ExecLo]))
                     {
-                        _laneBranches.Add(instruction.Pc);
+                        NoteLaneBranch(instruction, isClean: Shape.Of(state[ExecLo]).IsClean);
                     }
 
                     return;
@@ -725,7 +766,8 @@ public static class Gen5SingleLaneAnalysis
                         _laneVcc.Add(instruction.Pc);
                         if (!IsZeroForAll(state[VccLo]) || (!layout.VccIsLowHalf && state[VccHi] != Holds.Zero))
                         {
-                            _laneBranches.Add(instruction.Pc);
+                            NoteLaneBranch(
+                                instruction, Shape.Of(state[VccLo]).IsClean && (layout.VccIsLowHalf || state[VccHi] == Holds.Zero));
                         }
                     }
                     else if (!IsData(state[VccLo]))
@@ -735,9 +777,9 @@ public static class Gen5SingleLaneAnalysis
 
                     return;
                 case "SCbranchScc0" or "SCbranchScc1":
-                    if (state[Scc] == Holds.Mask)
+                    if (IsLaneMask(state[Scc]))
                     {
-                        _laneBranches.Add(instruction.Pc);
+                        NoteLaneBranch(instruction, isClean: state[Scc] == Holds.Clean);
                     }
                     else if (state[Scc] != Holds.Data)
                     {
@@ -753,25 +795,53 @@ public static class Gen5SingleLaneAnalysis
             }
         }
 
+        private void NoteLaneBranch(Gen5ShaderInstruction instruction, bool isClean)
+        {
+            _laneBranches.Add(instruction.Pc);
+            if (isClean)
+            {
+                _cleanBranches.Add(instruction.Pc);
+            }
+        }
+
+        /// <summary>Whether the instruction reads the VGPRs of another lane.</summary>
+        private static bool ReadsOtherLane(Gen5ShaderInstruction instruction) =>
+            instruction.Control is Gen5DppControl or Gen5Dpp8Control ||
+            instruction.Opcode.StartsWith("VReadlane", StringComparison.Ordinal) ||
+            instruction.Opcode.StartsWith("VReadfirstlane", StringComparison.Ordinal) ||
+            instruction.Opcode.StartsWith("VPermlane", StringComparison.Ordinal);
+
+        /// <summary>The scalar register V_READLANE and V_READFIRSTLANE write.</summary>
+        private static int? LaneRead(Gen5ShaderInstruction instruction) =>
+            instruction.Destinations is [{ Kind: Gen5OperandKind.ScalarRegister, Value: < Scc } destination, ..] &&
+            (instruction.Opcode.StartsWith("VReadlane", StringComparison.Ordinal) ||
+             instruction.Opcode.StartsWith("VReadfirstlane", StringComparison.Ordinal))
+                ? (int)destination.Value
+                : null;
+
+        // LDS of a pixel program is the lane's own; ADDTID only adds the lane's number to the address.
+        private static bool AddsLaneNumber(Gen5ShaderInstruction instruction) =>
+            instruction.Opcode is "DsWriteAddtidB32" or "DsReadAddtidB32" ||
+            instruction.Control is Gen5GlobalMemoryControl { AddThreadId: true };
+
         private void CheckVector(Gen5ShaderInstruction instruction, Holds[] state)
         {
             var opcode = instruction.Opcode;
-            if (instruction.Control is Gen5DppControl or Gen5Dpp8Control)
+            if (!layout.CrossLanes && instruction.Control is (Gen5DppControl or Gen5Dpp8Control))
             {
                 throw Refuse(instruction, "DPP");
             }
 
-            if (opcode.StartsWith("VReadlane", StringComparison.Ordinal) || opcode.StartsWith("VReadfirstlane", StringComparison.Ordinal) ||
-                opcode.StartsWith("VWritelane", StringComparison.Ordinal) || opcode.StartsWith("VPermlane", StringComparison.Ordinal) ||
-                opcode.StartsWith("VMbcnt", StringComparison.Ordinal))
+            if (opcode.StartsWith("VWritelane", StringComparison.Ordinal) ||
+                (!layout.CrossLanes && (ReadsOtherLane(instruction) || opcode.StartsWith("VMbcnt", StringComparison.Ordinal))))
             {
                 throw Refuse(instruction, "a read or write of another lane");
             }
 
-            if (instruction.Encoding is not (Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
+            if (!(layout.CrossLanes && AddsLaneNumber(instruction)) && (instruction.Encoding is not (Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
                     Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc or Gen5ShaderEncoding.Vintrp or Gen5ShaderEncoding.Mubuf or
                     Gen5ShaderEncoding.Mtbuf or Gen5ShaderEncoding.Mimg or Gen5ShaderEncoding.Flat or Gen5ShaderEncoding.Exp) ||
-                instruction.Control is Gen5GlobalMemoryControl { AddThreadId: true } || opcode.Contains("Raw", StringComparison.Ordinal))
+                instruction.Control is Gen5GlobalMemoryControl { AddThreadId: true } || opcode.Contains("Raw", StringComparison.Ordinal)))
             {
                 throw Refuse(instruction, "a vector instruction the analysis does not describe");
             }
@@ -919,7 +989,9 @@ public static class Gen5SingleLaneAnalysis
                     slots.Add(Scc);
                 }
 
-                AddRange(slots, instruction.Sources[index], Gen5SourceOperands.Width(instruction, index));
+                // The one scalar a data share instruction names is M0.
+                var width = instruction.Encoding == Gen5ShaderEncoding.Ds ? 1u : Gen5SourceOperands.Width(instruction, index);
+                AddRange(slots, instruction.Sources[index], width);
             }
 
             if (instruction.Control is Gen5GlobalMemoryControl global)
@@ -1070,6 +1142,11 @@ public static class Gen5SingleLaneAnalysis
                     }
                 }
 
+                if (LaneRead(instruction) is { } read)
+                {
+                    writes.Add(read);
+                }
+
                 if (KeepsPixel(instruction))
                 {
                     writes.Add(Valid);
@@ -1211,44 +1288,80 @@ public static class Gen5SingleLaneAnalysis
             }
 
             var after = PostDominators();
-            for (var number = 0; number < _blocks.Count; number++)
+            // A branch the wave takes needs all of it, so the branches around it are the wave's too.
+            for (var changed = true; changed;)
             {
-                var block = _blocks[number];
-                var branch = instructions[block.End - 1];
-                if (inputs[number] is null || !_laneBranches.Contains(branch.Pc) || block.Taken == block.Fallen)
+                changed = false;
+                for (var number = 0; number < _blocks.Count; number++)
                 {
-                    continue;
-                }
-
-                var takenWhenClear = branch.Opcode is "SCbranchExecz" or "SCbranchVccz" or "SCbranchScc0";
-                var laneWay = takenWhenClear ? block.Taken : block.Fallen;
-                var waveWay = takenWhenClear ? block.Fallen : block.Taken;
-                var meeting = Enumerable.Range(0, Exit + 1).FirstOrDefault(
-                    candidate => candidate != number && after[number][candidate] &&
-                        Enumerable.Range(0, Exit + 1).All(other => other == number || !after[number][other] || after[candidate][other]), -1);
-                if (meeting < 0)
-                {
-                    throw Refuse(branch, "a lane branch with no way out");
-                }
-
-                var clear = ClearAt(block, branch);
-                var lane = FollowOff(laneWay, meeting, clear, branch, alone: true, out var laneWrites);
-                var wave = FollowOff(waveWay, meeting, clear, branch, alone: false, out var waveWrites);
-                var live = meeting == Exit ? LiveAtExit() : _blocks[meeting].LiveIn;
-                for (var slot = 0; slot < SlotCount; slot++)
-                {
-                    // EXEC_HI is 0 in a pixel wave, whoever wrote it.
-                    if (slot == ExecHi || !live.Contains(slot) || (!laneWrites.Contains(slot) && !waveWrites.Contains(slot)))
+                    var block = _blocks[number];
+                    var branch = instructions[block.End - 1];
+                    if (inputs[number] is null || !_laneBranches.Contains(branch.Pc) || _waveBranches.Contains(branch.Pc) ||
+                        block.Taken == block.Fallen)
                     {
                         continue;
                     }
 
-                    // A number has to be the same whole, a mask only in the lane's bit.
-                    var isMask = slot is ExecLo or Valid || (meeting != Exit && inputs[meeting] is { } holds && IsLaneMask(holds[slot]));
-                    if (!isMask || lane[slot] == UnknownBit || lane[slot] != wave[slot])
+                    try
                     {
-                        throw Refuse(branch, $"{Name(slot)} depends on the other lanes behind a lane branch");
+                        if (namedWaveBranches?.Contains(branch.Pc) == true)
+                        {
+                            throw Refuse(branch, "a branch the wave has to take");
+                        }
+
+                        CheckLaneBranch(number, branch, after, inputs);
                     }
+                    catch (RefusedException) when (layout.CrossLanes)
+                    {
+                        if (!_cleanBranches.Contains(branch.Pc))
+                        {
+                            throw Refuse(branch, "a branch of the wave on a mask with bits of lanes that do not run");
+                        }
+
+                        _waveBranches.Add(branch.Pc);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        private void CheckLaneBranch(int number, Gen5ShaderInstruction branch, bool[][] after, Holds[][] inputs)
+        {
+            var block = _blocks[number];
+            var takenWhenClear = branch.Opcode is "SCbranchExecz" or "SCbranchVccz" or "SCbranchScc0";
+            var laneWay = takenWhenClear ? block.Taken : block.Fallen;
+            var waveWay = takenWhenClear ? block.Fallen : block.Taken;
+            var meeting = Enumerable.Range(0, Exit + 1).FirstOrDefault(
+                candidate => candidate != number && after[number][candidate] &&
+                    Enumerable.Range(0, Exit + 1).All(other => other == number || !after[number][other] || after[candidate][other]), -1);
+            if (meeting < 0)
+            {
+                throw Refuse(branch, "a lane branch with no way out");
+            }
+
+            if (layout.CrossLanes && !_cleanBranches.Contains(branch.Pc))
+            {
+                throw Refuse(branch, "a lane branch on a mask with bits of lanes that do not run");
+            }
+
+            var clear = ClearAt(block, branch);
+            var clean = layout.CrossLanes ? CleanAt(block, inputs[number]) : default;
+            var lane = FollowOff(laneWay, meeting, clear, clean, branch, alone: true, out var laneWrites);
+            var wave = FollowOff(waveWay, meeting, clear, clean, branch, alone: false, out var waveWrites);
+            var live = meeting == Exit ? LiveAtExit() : _blocks[meeting].LiveIn;
+            for (var slot = 0; slot < SlotCount; slot++)
+            {
+                // EXEC_HI is 0 in a pixel wave, whoever wrote it.
+                if (slot == ExecHi || !live.Contains(slot) || (!laneWrites.Contains(slot) && !waveWrites.Contains(slot)))
+                {
+                    continue;
+                }
+
+                // A number has to be the same whole, a mask only in the lane's bit.
+                var isMask = slot is ExecLo or Valid || (meeting != Exit && inputs[meeting] is { } holds && IsLaneMask(holds[slot]));
+                if (!isMask || lane[slot] == UnknownBit || lane[slot] != wave[slot])
+                {
+                    throw Refuse(branch, $"{Name(slot)} depends on the other lanes behind a lane branch");
                 }
             }
         }
@@ -1330,6 +1443,11 @@ public static class Gen5SingleLaneAnalysis
                         }
                     }
 
+                    if (LaneRead(instruction) is { } read)
+                    {
+                        numbers[read] = Fresh();
+                    }
+
                     continue;
                 }
 
@@ -1398,9 +1516,31 @@ public static class Gen5SingleLaneAnalysis
             return clear;
         }
 
+        /// <summary>The masks at the end of a block without bits of lanes that do not run.</summary>
+        private SlotSet CleanAt(Block block, Holds[] input)
+        {
+            var state = (Holds[])input.Clone();
+            for (var index = block.Start; index < block.End; index++)
+            {
+                Transfer(instructions[index], state, check: false);
+            }
+
+            SlotSet clean = default;
+            for (var slot = 0; slot < SlotCount; slot++)
+            {
+                if (Shape.Of(state[slot]).IsClean)
+                {
+                    clean.Add(slot);
+                }
+            }
+
+            return clean;
+        }
+
         /// <summary>Runs a lane whose bit of the branch condition is clear from <paramref name="start"/> to
         /// <paramref name="meeting"/> over every way the program has, and returns its bit of each slot there.</summary>
-        private int[] FollowOff(int start, int meeting, in SlotSet clear, Gen5ShaderInstruction branch, bool alone, out SlotSet writes)
+        private int[] FollowOff(
+            int start, int meeting, in SlotSet clear, SlotSet clean, Gen5ShaderInstruction branch, bool alone, out SlotSet writes)
         {
             writes = default;
             var entry = new int[SlotCount];
@@ -1422,7 +1562,7 @@ public static class Gen5SingleLaneAnalysis
                 var bits = (int[])inputs[number].Clone();
                 for (var index = _blocks[number].Start; index < _blocks[number].End; index++)
                 {
-                    FollowOff(instructions[index], bits, branch, ref writes);
+                    FollowOff(instructions[index], bits, clean, branch, ref writes);
                 }
 
                 foreach (var successor in _blocks[number].Successors)
@@ -1461,8 +1601,13 @@ public static class Gen5SingleLaneAnalysis
             return inputs[meeting] ?? throw Refuse(branch, "a lane branch with no way out");
         }
 
-        private void FollowOff(Gen5ShaderInstruction instruction, int[] bits, Gen5ShaderInstruction branch, ref SlotSet writes)
+        private void FollowOff(Gen5ShaderInstruction instruction, int[] bits, SlotSet clean, Gen5ShaderInstruction branch, ref SlotSet writes)
         {
+            if (_waveBranches.Contains(instruction.Pc) || _quadMasks.Contains(instruction.Pc) || ReadsOtherLane(instruction))
+            {
+                throw Refuse(branch, "a use of the other lanes behind a lane branch");
+            }
+
             if (!IsScalar(instruction))
             {
                 if (UsesImplicitDerivatives(instruction.Opcode))
@@ -1503,7 +1648,10 @@ public static class Gen5SingleLaneAnalysis
                 var high = CombineBits(operation.Logic, Bit(instruction, 0, 1, bits), exec ? bits[ExecHi] : Bit(instruction, 1, 1, bits));
                 void Set(int slot, int bit, ref SlotSet written)
                 {
-                    bits[slot] = slot == ExecHi ? ClearBit : bit;
+                    // With real lanes the bit of a lane that never ran is followed too, as whole-wave code turns such lanes on.
+                    // EXEC never has it, so only a mask that has not either reads back as it was.
+                    var isWhole = !layout.CrossLanes || bit == ClearBit || (bit >= 0 && clean.Contains(bit));
+                    bits[slot] = slot == ExecHi ? ClearBit : slot == ExecLo && !isWhole ? UnknownBit : bit;
                     written.Add(slot);
                 }
 

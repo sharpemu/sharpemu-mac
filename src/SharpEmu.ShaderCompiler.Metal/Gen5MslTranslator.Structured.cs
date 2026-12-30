@@ -329,8 +329,7 @@ public static partial class Gen5MslTranslator
             _structuredUsesSteps = false;
             _chargedLoops.Clear();
             _openLoops.Clear();
-            _laneConstructs = 0;
-            SingleLaneRefusal = null;
+            ResetLaneConstructs();
 
             var text = new StringBuilder();
             if (_stage == Gen5MslStage.Compute)
@@ -546,8 +545,7 @@ public static partial class Gen5MslTranslator
                 // Both arms are written straight into the body: a conditional whose arms
                 // came out empty is cut back off, and an empty taken arm swaps to the
                 // negated form, so the text matches what separate buffers would give.
-                var laneBranch = IsLaneBranch(node) ? 1 : 0;
-                _laneConstructs += laneBranch;
+                var laneDepth = EnterLaneBranch(node);
                 var start = text.Length;
                 AppendIndented(text, $"if ({terminator.Condition})", indent);
                 AppendIndented(text, "{", indent);
@@ -604,7 +602,7 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
-                _laneConstructs -= laneBranch;
+                LeaveLaneConstruct(laneDepth);
                 if (join == follow)
                 {
                     return takenFell || fallenFell;
@@ -632,11 +630,10 @@ public static partial class Gen5MslTranslator
             AppendIndented(text, "while (true)", indent);
             AppendIndented(text, "{", indent);
             _openLoops.Add(loop);
-            var laneLoop = HoldsLaneBranch(loop.Body) ? 1 : 0;
-            _laneConstructs += laneLoop;
+            var laneDepth = EnterLoop(loop.Body);
             var fell = EmitRegion(text, loop.Header, loop.Follow, indent + 1, allowLoopHeader: true);
             _openLoops.RemoveAt(_openLoops.Count - 1);
-            _laneConstructs -= laneLoop;
+            LeaveLaneConstruct(laneDepth);
             if (_structureFailed)
             {
                 return false;

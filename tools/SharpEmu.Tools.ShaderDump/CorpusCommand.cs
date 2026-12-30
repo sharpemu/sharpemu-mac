@@ -275,7 +275,7 @@ internal static partial class CorpusCommand
             if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LANES") == "1" && request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel)
             {
                 Console.WriteLine($"lanes {Path.GetFileNameWithoutExtension(file)} 0x{request.Hash:X16}: " +
-                    (shader.RunsSingleLanes ? "single" : $"wave: {shader.WaveLanesReason ?? "not analysed"}"));
+                    (shader.RunsSingleLanes ? "single" : shader.MasksHoldLaneBits ? "bits" : $"wave: {shader.WaveLanesReason ?? "not analysed"}"));
             }
 
             // SHARPEMU_CORPUS_MSL_OUT=<dir>: each record's translated MSL, for reading a program's code.

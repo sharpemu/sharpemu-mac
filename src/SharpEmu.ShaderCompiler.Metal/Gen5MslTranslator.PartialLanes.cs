@@ -56,7 +56,7 @@ public static partial class Gen5MslTranslator
         {
             if (TracksGuestExec)
             {
-                Line($"{GuestExecName} = ({GuestExecName} & 0xFFFFFFFF00000000ul) | (ulong)({unclamped});");
+                Line($"{GuestExecName} = ({GuestExecName} & 0xFFFFFFFF00000000ul) | (ulong)({AbsentLanes(unclamped)});");
             }
         }
 
@@ -72,6 +72,12 @@ public static partial class Gen5MslTranslator
         {
             if (TracksGuestExec)
             {
+                if (MasksHoldLaneBits)
+                {
+                    var low = Temp("ulong", unclamped);
+                    unclamped = $"({low} & 0xFFFFFFFF00000000ul) | (ulong){AbsentLanes($"(uint){low}")}";
+                }
+
                 Line($"{GuestExecName} = {unclamped};");
             }
         }
