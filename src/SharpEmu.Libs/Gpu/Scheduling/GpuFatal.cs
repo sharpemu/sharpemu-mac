@@ -15,7 +15,7 @@ public sealed class GpuFatalException(string message, Exception? innerException 
 /// </summary>
 public static class GpuFatal
 {
-    internal static Action<string> OnFatal = message => Environment.FailFast(message);
+    internal static Action<string> OnFatal = message => SharpEmu.Logging.ConsoleFileMirror.FailFast(message);
 
     // Set on a thread that does work ahead of the render thread: there a fatal condition only
     // abandons that work, which the render thread then does itself and fails on if it is real.

@@ -174,7 +174,8 @@ public sealed class Gen5MslAluParityTests(ITestOutputHelper output)
     [InlineData(1.00097656f, -2.99f)]
     public void PackToHalfRoundsTowardZeroWithoutOverflowingToInfinity(float low, float high)
     {
-        var shader = Compile("VCvtPkrtzF16F32", Bits(low), Bits(high), 0u, 0u, 0u, 0u, 0u, 0u, false);
+        var shader = Compile("VCvtPkrtzF16F32", Bits(low), Bits(high), 0u, 0u, 0u, 0u, 0u, 0u, false,
+            options: new Gen5MslCodegenOptions { NativeFloatEdges = false });
         if (!RequireDevice()) return;
         Assert.Equal(HalfTowardZero(low) | HalfTowardZero(high) << 16, Execute(shader));
     }
@@ -408,7 +409,7 @@ public sealed class Gen5MslAluParityTests(ITestOutputHelper output)
 
     private static Gen5MslShader Compile(string opcode, uint a, uint b, uint c, uint old,
         uint select, uint high, uint neg, uint abs, bool clamp, Gen5Operand? firstSource = null,
-        Gen5InstructionControl? control = null)
+        Gen5InstructionControl? control = null, Gen5MslCodegenOptions? options = null)
     {
         // Actual decoded register initialization and store, with a direct IR opcode
         // insertion so each semantic case can exercise the control masks independently.
@@ -426,7 +427,7 @@ public sealed class Gen5MslAluParityTests(ITestOutputHelper output)
             [Gen5Operand.Vector(3)], control));
         program = program with { Instructions = instructions };
         var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Compute);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
         return shader;
     }
 }

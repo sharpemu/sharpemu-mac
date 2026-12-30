@@ -74,13 +74,13 @@ public static partial class Gen5MslTranslator
                     // the first host-active invocation, which may be a lane the
                     // guest has masked off.
                     var value = RawSource(instruction, 0);
-                    if (IsSingleLaneStage)
+                    if (IsSingleLaneStage || IsAlikeFirstLane(instruction))
                     {
                         StoreScalar(instruction.Destinations[0].Value, Temp("uint", value));
                         return true;
                     }
 
-                    if (IsWave64)
+                    if (IsWave64 && !IsHalfFirstLane(instruction))
                     {
                         StoreScalar(
                             instruction.Destinations[0].Value,
@@ -314,6 +314,7 @@ public static partial class Gen5MslTranslator
                 "VFractF32" => EmitFractF32(instruction),
                 // fast::sqrt exceeded the one-ULP budget on input 0x5E606496. Keep
                 // square root precise even when the reciprocal fast paths are enabled.
+                "VSqrtF32" when _options.NativeFloatEdges && TradesExactFloats => FloatResult(instruction, EmitRefinedSquareRoot(F(instruction, 0))),
                 "VSqrtF32" => InvalidNanF32Result(instruction, "sqrt"),
                 "VRsqF32" => InvalidNanF32Result(instruction, _options.FastReciprocals ? "fast::rsqrt" : "rsqrt"),
                 "VRcpF16" => Float16Reciprocal(instruction, destination),
@@ -340,15 +341,22 @@ public static partial class Gen5MslTranslator
                     : FeedsRounding(instruction)
                         ? EmitIntegerReciprocal($"sharpemu_flush_f32_denorm({F(instruction, 0)})")
                     : _options.FastReciprocals
-                        ? $"fast::divide(1.0f, sharpemu_flush_f32_denorm({F(instruction, 0)}))"
+                        ? _options.NativeFloatEdges
+                            ? $"fast::divide(1.0f, {F(instruction, 0)})"
+                            : $"fast::divide(1.0f, sharpemu_flush_f32_denorm({F(instruction, 0)}))"
                         : $"(1.0f / sharpemu_flush_f32_denorm({F(instruction, 0)}))"),
                 "VRcpIflagF32" => FloatResult(instruction, EmitIntegerReciprocal(F(instruction, 0))),
-                "VLogF32" => FloatResult(instruction, $"sharpemu_log2_f32({F(instruction, 0)})"),
+                "VLogF32" => FloatResult(instruction, _options.NativeFloatEdges && TradesExactFloats
+                    ? $"fast::log2({F(instruction, 0)})"
+                    : $"sharpemu_log2_f32({F(instruction, 0)})"),
                 // The exp unit makes no denormal: a result below 2^-126 is a zero of its sign in every
-                // FLOAT_MODE (upstream flushes it the same way), so exp2(-127) is +0, not 2^-127.
+                // FLOAT_MODE (upstream flushes it the same way), so exp2(-127) is +0, not 2^-127. So does the GPU's own.
+                "VExpF32" when _options.NativeFloatEdges => FloatResult(instruction, $"fast::exp2({F(instruction, 0)})"),
                 "VExpF32" => FloatResult(instruction, FlushToSignedZeroF32($"fast::exp2(sharpemu_flush_f32_denorm({F(instruction, 0)}))")),
                 // GCN sin/cos take revolutions; reduce to turns first (sharpemu_trig_turns_f32), then
                 // mirror the SPIR-V Tau prescale. Only sine keeps the sign of a zero input.
+                "VSinF32" when TakesHalfTurnTrig => HalfTurnTrig(instruction, "sinpi"),
+                "VCosF32" when TakesHalfTurnTrig => HalfTurnTrig(instruction, "cospi"),
                 "VSinF32" => InvalidNanF32Result(instruction, "sin", cycle: "false"),
                 "VCosF32" => InvalidNanF32Result(instruction, "cos", cycle: "true"),
                 "VLdexpF32" =>
@@ -367,6 +375,7 @@ public static partial class Gen5MslTranslator
                 // ---- conversions ----
                 "VCvtF32I32" => FloatResult(instruction, $"(float)as_type<int>({RawSource(instruction, 0)})"),
                 "VCvtF32U32" => FloatResult(instruction, $"(float)({RawSource(instruction, 0)})"),
+                "VCvtU32F32" when ConvertsPixelPosition(instruction) => $"(uint){F(instruction, 0)}",
                 "VCvtU32F32" => SaturatedFloatToUint(Temp("float", F(instruction, 0))),
                 // gfx10 16-bit results keep the other half of the VGPR (LLVM zeroesHigh16BitsOfDest).
                 "VCvtU16F16" => Int16Result(
@@ -817,8 +826,12 @@ public static partial class Gen5MslTranslator
 
         // D.u = (unsigned)S0.f: out-of-range values (infinity included) saturate and NaN
         // is 0 (ISA 12.8, V_CVT_U32_F32). A bare MSL float-to-uint cast is undefined there.
+        // The bare cast gives the same on the GPU, but not for a value the compiler can see to be out of range: it drops
+        // what depends on it. max makes a NaN and a negative number 0, so only the upper end is left to choose.
         private string SaturatedFloatToUint(string x) =>
-            Pick($"{x} >= 4294967296.0f", "0xFFFFFFFFu", $"(uint)clamp({Number(x)}, 0.0f, 4294967040.0f)");
+            Pick($"{x} >= 4294967296.0f", "0xFFFFFFFFu", _options.NativeFloatEdges
+                ? $"(uint)max({x}, 0.0f)"
+                : $"(uint)clamp({Number(x)}, 0.0f, 4294967040.0f)");
 
         // V_CVT_I32_F32 and the rounding variants: saturate to INT_MIN..INT_MAX, NaN is 0.
         // floor(x + 0.5) of the exact sum. The sum in f32 rounds up to the next integer just below a half
@@ -1185,6 +1198,12 @@ public static partial class Gen5MslTranslator
         {
             var value = Temp("float", source);
             var normal = $"as_type<float>(as_type<uint>(clamp({value}, -65504.0f, 65504.0f)) & 0xFFFFE000u)";
+            if (_options.NativeFloatEdges && TradesExactFloats)
+            {
+                // half() rounds what is left of a subnormal to the nearest of its 2^-24 steps.
+                return Temp("float", $"fabs({value}) < INFINITY ? {normal} : {value}");
+            }
+
             var subnormal = $"(trunc({value} * 16777216.0f) * 5.9604644775390625e-08f)";
             var finite = $"(fabs({value}) < 6.103515625e-05f ? {subnormal} : {normal})";
             return Temp("float", $"(isnan({value}) || isinf({value})) ? {value} : {finite}");
@@ -1577,6 +1596,11 @@ public static partial class Gen5MslTranslator
         private string ApplyDppSource(Gen5DppControl control, string value)
         {
             var stored = Temp("uint", value);
+            if (TryReadRunningLane(control, stored) is { } running)
+            {
+                return running;
+            }
+
             var (targetLane, inRange) = EmitDppSourceLane(control);
             var safeTarget = Temp("uint", $"(({inRange}) ? {targetLane} : sharpemu_lane) & 31u");
             if (HostSubgroupMayBePartial)
@@ -1624,6 +1648,11 @@ public static partial class Gen5MslTranslator
 
         private string EmitDppWriteEnabled(Gen5DppControl control)
         {
+            if (TryRunningLaneWriteEnabled(control) is { } running)
+            {
+                return running;
+            }
+
             var (targetLane, inRange) = EmitDppSourceLane(control);
             // A wave64 in a workgroup wider than one wave runs as 32-wide simdgroups whose
             // lane index is 0..31; the thread's position in the workgroup tells which half
@@ -1952,7 +1981,7 @@ public static partial class Gen5MslTranslator
                         // A wave32 mask is the single SGPR; the next one is not part of it.
                         // A wave64 mask whose high half has no lanes here is still a pair, so
                         // it takes EmitBallotStore's zeroing instead.
-                        Line($"s[{register}] = sharpemu_ballot({condition});");
+                        Line($"s[{register}] = {MaskOf(condition)};");
                         return;
                     }
 
@@ -2010,7 +2039,8 @@ public static partial class Gen5MslTranslator
         {
             if (!_options.FusedLaneReads || !IsWave64 || IsSingleLaneStage ||
                 first.Opcode != "VReadlaneB32" || second.Opcode != "VReadlaneB32" ||
-                !IsPlainConstantLaneRead(first) || !IsPlainConstantLaneRead(second))
+                !IsPlainConstantLaneRead(first) || !IsPlainConstantLaneRead(second) ||
+                IsWaveScanInstruction(first) || IsWaveScanInstruction(second))
             {
                 return false;
             }
@@ -2101,7 +2131,7 @@ public static partial class Gen5MslTranslator
             var hiRegister = loRegister + 1;
             if (!IsWave64)
             {
-                Line($"s[{loRegister}] = sharpemu_ballot({condition});");
+                Line($"s[{loRegister}] = {MaskOf(condition)};");
                 if (hiRegister < ScalarRegisterFileCount &&
                     !(loRegister == VccLoRegister && VccIsLowHalfOnly))
                 {
@@ -2223,10 +2253,14 @@ public static partial class Gen5MslTranslator
             Gen5ShaderInstruction instruction,
             CubeCoordinate coordinate)
         {
-            // The coordinates are f32 operands, so a denormal is a zero of its sign.
-            var x = Temp("float", $"sharpemu_flush_f32_denorm({F(instruction, 0)})");
-            var y = Temp("float", $"sharpemu_flush_f32_denorm({F(instruction, 1)})");
-            var z = Temp("float", $"sharpemu_flush_f32_denorm({F(instruction, 2)})");
+            // The coordinates are f32 operands, so a denormal is a zero of its sign. The GPU compares and doubles it as one by
+            // itself; only V_CUBESC and V_CUBETC can hand one on, to the arithmetic that reads it as that zero.
+            var flush = !_options.NativeFloatEdges ||
+                (coordinate is CubeCoordinate.Sc or CubeCoordinate.Tc && !TradesExactFloats);
+            string Coordinate(int index) => Temp("float", flush ? $"sharpemu_flush_f32_denorm({F(instruction, index)})" : F(instruction, index));
+            var x = Coordinate(0);
+            var y = Coordinate(1);
+            var z = Coordinate(2);
             // The conditions are the ISA's pseudo-code, ordered compares included: with a NaN
             // coordinate they are false, where fmax would skip the NaN.
             var isZMax = Temp("bool", $"fabs({z}) >= fabs({x}) && fabs({z}) >= fabs({y})");
@@ -2486,7 +2520,7 @@ public static partial class Gen5MslTranslator
                 StoreScalar(destination, oldExec);
                 Line($"s[{ExecLoRegister}] = {mask};");
                 Line($"s[{ExecHiRegister}] = 0u;");
-                Line($"exec = (({mask} >> sharpemu_lane) & 1u) != 0u;");
+                Line($"exec = (({mask} >> {MaskLane}) & 1u) != 0u;");
                 Line($"scc = {mask} != 0u;");
                 return true;
             }
@@ -2500,7 +2534,7 @@ public static partial class Gen5MslTranslator
                 {
                     var result = Temp("uint", $"~{left}");
                     StoreScalar(destination, result);
-                    Line($"scc = {result} != 0u;");
+                    Line($"scc = {ResultIsSet(instruction, result, "0u")};");
                     return true;
                 }
                 case "SAbsI32":
@@ -2517,7 +2551,14 @@ public static partial class Gen5MslTranslator
                     // stage does not have: Metal runs a fragment's helper lanes itself.
                     var result = Temp("uint", left);
                     StoreScalar(destination, result);
-                    Line($"scc = {result} != 0u;");
+                    Line($"scc = {ResultIsSet(instruction, result, "0u")};");
+                    return true;
+                }
+                case "SWqmB32" when MasksHoldLaneBits:
+                {
+                    var result = Temp("uint", QuadMask(instruction, left, "u"));
+                    StoreScalar(destination, result);
+                    Line($"scc = {ResultIsSet(instruction, result, "0u")};");
                     return true;
                 }
                 case "SWqmB32":
@@ -2781,7 +2822,7 @@ public static partial class Gen5MslTranslator
             StoreScalar(destination, value2);
             if (sccStatement == "NONZERO")
             {
-                Line($"scc = {value2} != 0u;");
+                Line($"scc = {ResultIsSet(instruction, value2, "0u")};");
             }
             else if (sccStatement.Length != 0)
             {
@@ -2955,7 +2996,7 @@ public static partial class Gen5MslTranslator
                 Line(IsNarrowWave64
                     ? $"s[{ExecHiRegister}] = 0u;"
                     : $"s[{ExecHiRegister}] = (uint)({mask} >> 32);");
-                Line($"exec = (({mask} >> sharpemu_lane) & 1ul) != 0ul;");
+                Line($"exec = (({mask} >> {MaskLane}) & 1ul) != 0ul;");
                 Line($"scc = {mask} != 0ul;");
                 return true;
             }
@@ -2977,6 +3018,9 @@ public static partial class Gen5MslTranslator
                     break;
                 case "SWqmB64" when IsSingleLaneStage:
                     value = left;
+                    break;
+                case "SWqmB64" when MasksHoldLaneBits:
+                    value = QuadMask(instruction, left, "ul");
                     break;
                 case "SWqmB64":
                 {
@@ -3069,7 +3113,7 @@ public static partial class Gen5MslTranslator
             StoreScalar64(destination, stored);
             if (setsScc)
             {
-                Line($"scc = {stored} != 0ul;");
+                Line($"scc = {ResultIsSet(instruction, stored, "0ul")};");
             }
 
             return true;
@@ -3214,8 +3258,24 @@ public static partial class Gen5MslTranslator
         /// infinity) is 0xFFC00000, which RDNA2 ISA 12.8 gives in its functional examples
         /// (V_SQRT_F32(0xff800000) => 0xffc00000, likewise V_RSQ, V_LOG, V_SIN, V_COS); Metal's NaN
         /// is positive. A NaN operand passes through. Sin and cos reduce the operand to one cycle first.</summary>
+        private bool TakesHalfTurnTrig => _options.HalfTurnTrig && _options.NativeFloatEdges && TradesExactFloats;
+
+        // The Metal functions take half turns and reduce them. The whole turns go first all the same: twice a number of 2^127 or
+        // more is an infinity, whose sine is a NaN. The difference is exact, 0 for a number without a fraction, NaN for an
+        // infinity.
+        private string HalfTurnTrig(Gen5ShaderInstruction instruction, string function)
+        {
+            var turns = Temp("float", F(instruction, 0));
+            return FloatResult(instruction, $"{function}(2.0f * ({turns} - rint({turns})))");
+        }
+
         private string InvalidNanF32Result(Gen5ShaderInstruction instruction, string function, string? cycle = null)
         {
+            if (cycle is null && _options.NativeFloatEdges)
+            {
+                return FloatResult(instruction, $"{function}({F(instruction, 0)})");
+            }
+
             var operand = Temp("float", F(instruction, 0));
             if (cycle is null && _options.CheapFloatWrappers)
             {
@@ -3242,7 +3302,25 @@ public static partial class Gen5MslTranslator
         private string EmitFractF32(Gen5ShaderInstruction instruction)
         {
             var operand = Temp("float", F(instruction, 0));
+            if (_options.NativeFloatEdges)
+            {
+                // Metal's fract is this and tests for an infinity, which gives the guest's NaN here by itself.
+                var fraction = Temp("float", $"{operand} - floor({operand})");
+                return FloatResult(instruction, $"({fraction} >= 1.0f ? 0.99999994f : {fraction})");
+            }
+
             return FloatResult(instruction, Pick($"isinf({operand})", "as_type<float>(0xFFC00000u)", $"fract({operand})"));
+        }
+
+        // fast::sqrt is up to two ulp off and gives 1.9999999 for 4 (762 of the first 4096 squares). One Newton step makes every
+        // square exact and leaves 1.3 % of all inputs one ulp off, 0.0006 % two. It has no number for 0, an infinity and a NaN,
+        // which fast::sqrt has.
+        private string EmitRefinedSquareRoot(string source)
+        {
+            var x = Temp("float", source);
+            var root = Temp("float", $"fast::sqrt({x})");
+            var refined = Temp("float", $"fma(fma(-{root}, {root}, {x}), 0.5f * fast::rsqrt({x}), {root})");
+            return $"(isnan({refined}) ? {root} : {refined})";
         }
 
         /// <summary>V_FRACT_F16: S0 + -floor(S0) rounded once to f16 (upstream EmitFraction(half: true)). The
@@ -3269,6 +3347,11 @@ public static partial class Gen5MslTranslator
             {
                 var scale = outputModifier switch { 1 => "2.0f", 2 => "4.0f", _ => "0.5f" };
                 var scaled = Temp("float", $"({expression}) * {scale}");
+                if (!half && _options.NativeFloatEdges && TradesExactFloats)
+                {
+                    return clamp ? ClampFloatToUnitInterval(scaled) : scaled;
+                }
+
                 // For f16 the zero test runs after rounding to half, so a result that rounds
                 // to an f16 denormal is flushed as well.
                 var zero = half
@@ -3343,6 +3426,11 @@ public static partial class Gen5MslTranslator
         {
             var ieee = _request.IeeeMode ? "true" : "false";
             string Bits(int index) => FlushInputDenormalF32(AsUInt(F(instruction, index)));
+            if (_options.NativeFloatEdges && TradesExactFloats && !_request.IeeeMode && TryPlainMinMaxF32(instruction) is { } plain)
+            {
+                return FloatResult(instruction, plain);
+            }
+
             if (_options.NativeFloatMinMax && !_request.IeeeMode && TryNativeMinMaxF32(instruction, Bits) is { } native)
             {
                 var nativeResult = Temp("uint", native);
@@ -3359,6 +3447,56 @@ public static partial class Gen5MslTranslator
             };
             var result = Temp("uint", bits);
             return HasFloatOutputModifiers(instruction) ? FloatResult(instruction, AsFloat(result)) : result;
+        }
+
+        /// <summary>V_MIN/MAX/MIN3/MAX3_F32, and V_MED3_F32 with two constants, as fmin and fmax alone (see
+        /// <see cref="Gen5MslCodegenOptions.NativeFloatEdges"/>), or null. Not while the program keeps f32 denormals: integers
+        /// smaller than 2^23 are denormals, and fmin takes any two of them for equal.</summary>
+        private string? TryPlainMinMaxF32(Gen5ShaderInstruction instruction)
+        {
+            var count = instruction.Opcode is "VMinF32" or "VMaxF32" ? 2 : 3;
+            if ((_request.FloatMode & 0x10u) != 0 || instruction.Sources.Count < count)
+            {
+                return null;
+            }
+
+            switch (instruction.Opcode)
+            {
+                case "VMinF32":
+                    return $"fmin({F(instruction, 0)}, {F(instruction, 1)})";
+                case "VMaxF32":
+                    return $"fmax({F(instruction, 0)}, {F(instruction, 1)})";
+                case "VMin3F32":
+                    return $"fmin(fmin({F(instruction, 0)}, {F(instruction, 1)}), {F(instruction, 2)})";
+                case "VMax3F32":
+                    return $"fmax(fmax({F(instruction, 0)}, {F(instruction, 1)}), {F(instruction, 2)})";
+                default:
+                {
+                    // A NaN gives the least operand. The lower constant is taken first for that; which operand of three
+                    // registers is the NaN, and which the least, is not known here.
+                    var variable = -1;
+                    uint? lo = null, hi = null;
+                    for (var index = 0; index < 3; index++)
+                    {
+                        if (!TryConstantF32Operand(instruction, index, out var value))
+                        {
+                            variable = variable < 0 ? index : 3;
+                        }
+                        else if (lo is not { } first)
+                        {
+                            lo = value;
+                        }
+                        else
+                        {
+                            (lo, hi) = OrderKeyF32(first) <= OrderKeyF32(value) ? (first, value) : (value, first);
+                        }
+                    }
+
+                    return variable is >= 0 and < 3 && lo is { } low && hi is { } high
+                        ? $"fmin(fmax({F(instruction, variable)}, {AsFloat(FormatUInt(low))}), {AsFloat(FormatUInt(high))})"
+                        : null;
+                }
+            }
         }
 
         /// <summary>V_MIN/MAX/MIN3/MAX3/MED3_F32 outside IEEE mode without the bit-level helpers, or
@@ -3814,7 +3952,7 @@ public static partial class Gen5MslTranslator
             { Kind: Gen5OperandKind.ScalarRegister } scalar =>
                 IsWave64
                     ? $"({LaneBitOfPair(scalar.Value, LaneBit($"s[{scalar.Value}]", $"s[{scalar.Value + 1}]"))})"
-                    : $"(((s[{scalar.Value}] >> sharpemu_lane) & 1u) != 0u)",
+                    : $"(((s[{scalar.Value}] >> {MaskLane}) & 1u) != 0u)",
             _ => throw new NotSupportedException("mask operand must be a scalar register"),
         };
     }

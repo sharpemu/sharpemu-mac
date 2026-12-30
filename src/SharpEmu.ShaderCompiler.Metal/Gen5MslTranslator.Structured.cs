@@ -179,6 +179,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
+            NoteFlatBody("with labelled breaks");
             var text = new StringBuilder();
             if (_stage == Gen5MslStage.Compute)
             {
@@ -328,6 +329,7 @@ public static partial class Gen5MslTranslator
             _structuredUsesSteps = false;
             _chargedLoops.Clear();
             _openLoops.Clear();
+            ResetLaneConstructs();
 
             var text = new StringBuilder();
             if (_stage == Gen5MslStage.Compute)
@@ -439,6 +441,7 @@ public static partial class Gen5MslTranslator
                         text,
                         Gen5MslDump.Enabled ? $"{{ // tail {node}" : "{",
                         indent);
+                    NoteStructuredBlock(node);
                     AppendBlockText(text, _blockText[node], indent + 1);
                     AppendIndented(text, "}", indent);
                     node = _blockTerminators[node].TrueTarget;
@@ -509,6 +512,7 @@ public static partial class Gen5MslTranslator
                     text,
                     Gen5MslDump.Enabled ? $"{{ // block {node}" : "{",
                     indent);
+                NoteStructuredBlock(node);
                 AppendBlockText(text, _blockText[node], indent + 1);
                 AppendIndented(text, "}", indent);
 
@@ -541,6 +545,7 @@ public static partial class Gen5MslTranslator
                 // Both arms are written straight into the body: a conditional whose arms
                 // came out empty is cut back off, and an empty taken arm swaps to the
                 // negated form, so the text matches what separate buffers would give.
+                var laneDepth = EnterLaneBranch(node);
                 var start = text.Length;
                 AppendIndented(text, $"if ({terminator.Condition})", indent);
                 AppendIndented(text, "{", indent);
@@ -597,6 +602,7 @@ public static partial class Gen5MslTranslator
                     }
                 }
 
+                LeaveLaneConstruct(laneDepth);
                 if (join == follow)
                 {
                     return takenFell || fallenFell;
@@ -624,8 +630,10 @@ public static partial class Gen5MslTranslator
             AppendIndented(text, "while (true)", indent);
             AppendIndented(text, "{", indent);
             _openLoops.Add(loop);
+            var laneDepth = EnterLoop(loop.Body);
             var fell = EmitRegion(text, loop.Header, loop.Follow, indent + 1, allowLoopHeader: true);
             _openLoops.RemoveAt(_openLoops.Count - 1);
+            LeaveLaneConstruct(laneDepth);
             if (_structureFailed)
             {
                 return false;
@@ -727,6 +735,7 @@ public static partial class Gen5MslTranslator
             if (_exitTails is { } tails && node >= 0 && tails[node])
             {
                 AppendIndented(text, Gen5MslDump.Enabled ? $"{{ // exit tail {node}" : "{", indent);
+                NoteStructuredBlock(node);
                 AppendBlockText(text, _blockText[node], indent + 1);
                 AppendExit(text, indent + 1);
                 AppendIndented(text, "}", indent);
@@ -762,6 +771,7 @@ public static partial class Gen5MslTranslator
                     text,
                     Gen5MslDump.Enabled ? $"{{ // latch {node}" : "{",
                     indent);
+                NoteStructuredBlock(node);
                 AppendBlockText(text, _blockText[node], indent + 1);
                 AppendIndented(text, "}", indent);
                 AppendBackEdge(text, indent);

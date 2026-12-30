@@ -64,6 +64,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        HoldPreparedDeviceAddressTable();
         Interlocked.Increment(ref _encodedAfterCommit[(int)_preparationCommitCause]);
         if (_preparationCommitLines < PreparationCommitLines)
         {

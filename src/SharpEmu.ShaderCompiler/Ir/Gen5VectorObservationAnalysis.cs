@@ -222,6 +222,10 @@ public static partial class Gen5VectorObservationAnalysis
         effect.Exec == ExecEffect.None && !effect.Reads.Contains(register) && !effect.CrossReads.Contains(register) &&
         !effect.Writes.Contains(register);
 
+    /// <summary>The instruction is known not to write the register in any lane.</summary>
+    public static bool LeavesVector(Gen5ShaderInstruction instruction, uint register) =>
+        instruction.Opcode != "VSwapB32" && TryDescribe(instruction, out var effect) && !effect.Writes.Contains(register);
+
     internal static bool TryDescribe(Gen5ShaderInstruction instruction, out Effect effect) =>
         TryDescribe(instruction, laneLocalImageAddresses: false, out effect);
 

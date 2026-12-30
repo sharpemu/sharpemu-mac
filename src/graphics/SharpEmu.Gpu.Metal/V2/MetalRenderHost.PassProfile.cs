@@ -688,8 +688,8 @@ internal sealed partial class MetalRenderHost
 
             var shaders = record.Shaders is null
                 ? "-"
-                : string.Join(';', record.Shaders.OrderByDescending(pair => pair.Value).Take(6)
-                    .Select(pair => $"{pair.Key}*{pair.Value}"));
+                // Every program of the encoder: with a cut list a reader charges the time of the rare heavy ones to the frequent ones.
+                : string.Join(';', record.Shaders.OrderByDescending(pair => pair.Value).Select(pair => $"{pair.Key}*{pair.Value}"));
             var after = record.After is null ? "-" : string.Join(',', record.After.Take(12)) +
                 (record.After.Count > 12 ? $",+{record.After.Count - 12}" : string.Empty);
             lines.Append(string.Create(

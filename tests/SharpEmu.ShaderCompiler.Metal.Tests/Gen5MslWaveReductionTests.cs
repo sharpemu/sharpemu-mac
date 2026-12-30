@@ -294,16 +294,21 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
         Assert.Equal(reductions, Occurrences(source, "simd_max("));
     }
 
-    // A wave32 program has no _B64 masks, and a wave64 compute program meets its other half.
+    // A wave32 program has no _B64 masks. A wave64 compute program meets its other half: its scan is one reduction in each,
+    // by the rules of MslWaveScanTests and without this flag.
     [Theory]
-    [InlineData(32u, 32u)]
-    [InlineData(64u, 64u)]
-    public void Wave64RowScan_IsAPixelForm(uint waveLaneCount, uint localSizeX)
+    [InlineData(32u, 32u, 0)]
+    [InlineData(64u, 64u, 1)]
+    public void Wave64RowScan_InComputeIsNotThePixelForm(uint waveLaneCount, uint localSizeX, int reductions)
     {
         var instructions = Wave64Program("VMaxU32", "Halves");
         instructions.RemoveAll(static instruction => instruction.Encoding == Gen5ShaderEncoding.Exp);
-        Assert.Equal(0, Occurrences(
-            Translate(Placed(instructions), ShaderStage.Compute, true, waveLaneCount, localSizeX), "simd_max("));
+        foreach (var subgroupArithmetic in new[] { false, true })
+        {
+            var source = Translate(Placed(instructions), ShaderStage.Compute, subgroupArithmetic, waveLaneCount, localSizeX);
+            Assert.Equal(reductions, Occurrences(source, "simd_max("));
+            Assert.DoesNotContain("(sharpemu_lane >> 4u) == 0u)", source, StringComparison.Ordinal);
+        }
     }
 
     // The wave32 pixel program in its wave64 form.

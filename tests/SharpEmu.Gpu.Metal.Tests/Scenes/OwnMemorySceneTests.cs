@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.Gpu.Metal.V2;
+using SharpEmu.HLE.Diagnostics;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -140,6 +142,67 @@ public sealed class OwnMemorySceneTests(ITestOutputHelper output) : SceneTestBas
         Output.WriteLine(perf);
         Assert.Contains(" da_misses=0 ", perf);
         Assert.DoesNotContain(" da_range_learned=0 ", perf);
+    }
+
+    /// <summary>
+    /// SHARPEMU_METAL_V2_DA_REACH_RECENT: memory no program named for a while is no longer resident, and the next pointer into it
+    /// reads and writes it as ever.
+    /// </summary>
+    [Fact]
+    public void APointerIntoMemoryThatWasLetGoReadsAndWritesIt()
+    {
+        using var rig = CreateRig(ownMemory: true);
+        if (rig is null) return;
+        Assert.Equal(1, LiveSwitches.DeviceAddressRecentReach.Value);
+        const uint threads = 128;
+        var far = rig.Memory.Origin + (64 * Mebibyte) + 0x10000;
+        var near = rig.Memory.Allocate(4096, 256);
+        var returned = rig.Memory.Allocate(threads * 4, 256);
+        var reach = rig.Host.Reach;
+        var now = 1_000_000L;
+        reach.Clock = () => now;
+        reach.KeepSubmissions = 0;
+        reach.RetireBytes = 1;
+        void Run(ulong data, uint first)
+        {
+            rig.Memory.Write<uint>(data, Enumerable.Range(0, 512).Select(i => (uint)i * 3 + first).ToArray());
+            rig.Memory.Write<uint>(returned, Enumerable.Repeat(0xFFFFFFFFu, (int)threads).ToArray());
+            RunGlobalLoadStore(rig, data, returned, threads);
+            var loaded = rig.Read<uint>(returned, (int)threads);
+            var stored = rig.Read<uint>(data + 1024, (int)threads);
+            for (var index = 0; index < threads; index++)
+            {
+                Assert.Equal((uint)(index * 3) + first + 1000, loaded[index]);
+                Assert.Equal((uint)(index * 3) + first + 1000, stored[index]);
+            }
+        }
+
+        var saved = LiveSwitches.DeviceAddressRecentReach.Value;
+        try
+        {
+            LiveSwitches.DeviceAddressRecentReach.SetNow(2);
+            Run(far, 7);
+            var before = reach.Reached.ToArray();
+            for (var round = 1u; round <= 3; round++)
+            {
+                now += MetalDeviceAddressReach.KeepMilliseconds + 1;
+                Run(near, 100 * round);
+                var after = reach.Reached.ToArray();
+                Assert.NotEmpty(before.Except(after));
+                Run(far, 1000 * round);
+                Assert.Empty(before.Except(reach.Reached.ToArray()));
+            }
+        }
+        finally
+        {
+            LiveSwitches.DeviceAddressRecentReach.SetNow(saved);
+        }
+
+        Assert.Empty(rig.Fatals);
+        var perf = rig.Host.DescribeDeviceAddressReachCounters();
+        Output.WriteLine(perf);
+        Assert.Contains(" da_misses=0 ", perf);
+        Assert.DoesNotContain(" retired=0]", perf);
     }
 
     /// <summary>A V# and a T# naming addresses inside a mapping added after the rig's first work are bound and read by the next dispatch and draw.</summary>

@@ -61,6 +61,7 @@ internal sealed partial class RenderRecorder
     private static readonly ThreadCounter[] _depthStateKeeps = Array.ConvertAll(DepthStateKeepNames, static _ => new ThreadCounter());
     private static readonly ThreadCounter _keptTargetsVerified = new();
     private static readonly ThreadCounter _keptTargetsRaced = new();
+    private static readonly ThreadCounter _keptTargetsRacedDiffering = new();
     private static readonly ThreadCounter _keptTargetsSettled = new();
     private DrawState _verifyFound = DrawState.Create();
     private DrawState _verifyAcquired = DrawState.Create();
@@ -69,7 +70,7 @@ internal sealed partial class RenderRecorder
         $"targets_across_depth_state=({Describe(DepthStateKeepNames, _depthStateKeeps)}) " +
         $"targets_behind_stores=({Describe(StoreKeepNames, _storeKeeps)}) " +
         FormattableString.Invariant($"targets_verified={_keptTargetsVerified.Take()} ") +
-        FormattableString.Invariant($"targets_verify_raced={_keptTargetsRaced.Take()} targets_verify_settled={_keptTargetsSettled.Take()} ");
+        FormattableString.Invariant($"targets_verify_raced={_keptTargetsRaced.Take()} targets_verify_raced_differing={_keptTargetsRacedDiffering.Take()} targets_verify_settled={_keptTargetsSettled.Take()} ");
 
     private static string Describe(string[] names, ThreadCounter[] counters) =>
         string.Join(",", names.Zip(counters, static (name, counter) => FormattableString.Invariant($"{name}={counter.Take()}")));
@@ -254,6 +255,12 @@ internal sealed partial class RenderRecorder
             if (end.All - DrawScopeMoves.AllOf(kept.Token) != own || (token.IsActive && DrawScopeMoves.AllOf(token) != end.All))
             {
                 _keptTargetsRaced.Increment();
+                if (difference is not null)
+                {
+                    // Whether the other thread's store made the difference cannot be told from here.
+                    _keptTargetsRacedDiffering.Increment();
+                }
+
                 return false;
             }
 

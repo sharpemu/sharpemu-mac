@@ -142,6 +142,7 @@ internal static partial class Program
         }
         finally
         {
+            ConsoleLineQueue.StopInstalled();
             DropConsoleFileMirror();
             SharpEmuLog.Shutdown();
         }
@@ -441,6 +442,7 @@ internal static partial class Program
             TryEnableConsoleFileMirror(logFilePath);
         }
 
+        ConsoleLineQueue.Install();
         SharpEmuLog.MinimumLevel = logLevel;
         HostComposition.PrepareGuestAddresses();
         if (!HostVideoHost.TryConfigureVideo(videoOptions))

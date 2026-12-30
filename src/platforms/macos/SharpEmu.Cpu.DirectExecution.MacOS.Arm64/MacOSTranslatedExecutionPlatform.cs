@@ -187,7 +187,7 @@ public sealed unsafe class MacOSTranslatedExecutionPlatform : IDirectExecutionPl
         catch (Exception exception)
         {
             // Nothing can unwind through a signal.
-            Environment.FailFast($"A memory fault of the emulator at 0x{fault->Address:X} could not be handled.", exception);
+            SharpEmu.Logging.ConsoleFileMirror.FailFast($"A memory fault of the emulator at 0x{fault->Address:X} could not be handled.", exception);
             return 0;
         }
     }

@@ -913,7 +913,7 @@ public static class Gen5WaveLaneLocalAnalysis
     private static bool IsMaskOperation(string opcode) =>
         MaskOperations.Contains(opcode) || IsSaveExec(opcode);
 
-    private static bool WritesScc(string opcode)
+    internal static bool WritesScc(string opcode)
     {
         if (opcode.EndsWith("F32", StringComparison.Ordinal) || opcode.EndsWith("F16", StringComparison.Ordinal))
         {

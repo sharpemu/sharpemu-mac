@@ -8,9 +8,10 @@ using System.Text;
 namespace SharpEmu.Logging;
 
 /// <summary>
-/// Copies this process's console output to a log file. Any thread that prints a line writes the file too, so a file
-/// that can no longer be written (disk full, drive gone, closed at exit) must not throw into it: the copy ends there,
-/// with one line on the console, and the console goes on.
+/// Copies this process's console output to a log file. The thread that writes a line to the console writes the file
+/// too (that of <see cref="ConsoleLineQueue"/>, or the one that prints), so a file that can no longer be written (disk
+/// full, drive gone, closed at exit) must not throw into it: the copy ends there, with one line on the console, and
+/// the console goes on.
 /// </summary>
 public sealed class ConsoleFileMirror : IDisposable
 {
@@ -51,7 +52,11 @@ public sealed class ConsoleFileMirror : IDisposable
         Volatile.Write(ref _installed, this);
         Console.SetOut(Wrap(Console.Out));
         Console.SetError(Wrap(Console.Error));
-        AppDomain.CurrentDomain.UnhandledException += (_, arguments) => WriteLastLine($"Unhandled exception. {arguments.ExceptionObject}");
+        AppDomain.CurrentDomain.UnhandledException += (_, arguments) =>
+        {
+            ConsoleLineQueue.FlushInstalled();
+            WriteLastLine($"Unhandled exception. {arguments.ExceptionObject}");
+        };
     }
 
     /// <summary>
@@ -61,6 +66,7 @@ public sealed class ConsoleFileMirror : IDisposable
     [DoesNotReturn]
     public static void FailFast(string message, Exception? exception = null)
     {
+        ConsoleLineQueue.FlushInstalled();
         Volatile.Read(ref _installed)?.WriteLastLine($"Process terminated. {message}{(exception is null ? null : Environment.NewLine + exception)}");
         EndProcess(message, exception);
         throw new InvalidOperationException(message, exception);

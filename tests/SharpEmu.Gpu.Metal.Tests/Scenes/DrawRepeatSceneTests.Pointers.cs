@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Gpu.Metal.V2;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
@@ -185,6 +186,53 @@ public sealed partial class DrawRepeatSceneTests
         });
         Assert.InRange(deltas["pointer_replays"], 2, 3);
         Assert.InRange(verify["pointer_verified"], 2, 3);
+    }
+
+    // SHARPEMU_METAL_V2_DA_REACH_RECENT: the memory behind the stripes' pointers was let go since their draws were captured. The
+    // frame between reads other memory, 32 MiB off.
+    [Fact]
+    public void MemoryLetGoSinceTheSealedDrawIsReadByItsReplay()
+    {
+        if (SkipsPointerScenes()) return;
+        CompareWithTheFullPath(ownMemory: true, static (rig, mesh) =>
+        {
+            var now = 1_000_000L;
+            var reach = rig.Host.Reach;
+            reach.Clock = () => now;
+            reach.KeepSubmissions = 0;
+            reach.RetireBytes = 1;
+            ulong Colour(int stripe, int at) => rig.Memory.Origin + ((ulong)at * Mebibyte) + ((ulong)stripe * 256);
+            for (var stripe = 0; stripe < 4; stripe++)
+            {
+                rig.Memory.Write<float>(Colour(stripe, 72), DeltaColour(stripe));
+                rig.Memory.Write<float>(Colour(stripe, 40), DeltaColour(3 - stripe));
+            }
+
+            var retired = 0;
+            foreach (var at in new[] { 72, 40, 72 })
+            {
+                var pm4 = new ScenePm4();
+                for (var stripe = 0; stripe < 4; stripe++)
+                {
+                    if (stripe == 0) mesh.Programs(pm4, PointerColour, Pointer(Colour(0, at)));
+                    else pm4.Shader(Sh.UserDataPs0, Pointer(Colour(stripe, at)));
+                    mesh.Stripe(pm4, stripe);
+                }
+
+                var before = reach.Reached.ToArray();
+                rig.Submit(pm4);
+                for (var stripe = 0; stripe < 4; stripe++)
+                {
+                    Assert.Equal(DeltaColour(at == 72 ? stripe : 3 - stripe), mesh.Pixel(stripe * 2));
+                }
+
+                retired += before.Except(reach.Reached.ToArray()).Count();
+                now += MetalDeviceAddressReach.KeepMilliseconds + 1;
+            }
+
+            Assert.True(retired >= 2, $"retired={retired}");
+            Assert.Contains(" da_misses=0 ", rig.Host.DescribeDeviceAddressReachCounters());
+        });
     }
 
     // The memory behind stripe 2's pointer is mapped after stripe 1 was recorded into the open command buffer.

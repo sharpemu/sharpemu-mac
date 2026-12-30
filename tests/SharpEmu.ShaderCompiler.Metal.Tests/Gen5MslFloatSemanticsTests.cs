@@ -402,7 +402,9 @@ public sealed class Gen5MslFloatSemanticsTests(ITestOutputHelper output)
         instructions.InsertRange(4, inserted);
         var request = Gen5ComputeFixtures.RequestOrThrow(program with { Instructions = instructions }, ShaderStage.Compute, ieeeMode: ieee,
             floatMode: floatMode, dx10Clamp: dx10Clamp);
-        var compiled = Gen5MslTranslator.TryCompileProgram(request, out var result, out error, options);
+        // The guest's rules, which these tests are about; the native forms have their own (MslNativeMinMaxSweepTests).
+        var compiled = Gen5MslTranslator.TryCompileProgram(request, out var result, out error,
+            options ?? Gen5MslCodegenOptions.FromEnvironment with { NativeFloatEdges = false });
         shader = compiled ? result : null;
         return compiled;
     }

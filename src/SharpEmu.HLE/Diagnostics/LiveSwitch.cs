@@ -322,6 +322,14 @@ public static class LiveSwitches
     // command buffer begins; the windows follow within seconds, a few at a time.
     public static readonly LiveSwitch DeadPieces = Add(Verified("SHARPEMU_METAL_V2_DEAD_PIECES"));
 
+    // The device-address table has a fine index and is kept from one submission to the next
+    // (MetalDeviceAddressTableVersions). Read once per command buffer, as its table is settled.
+    public static readonly LiveSwitch DeviceAddressFineIndex = Add(Verified("SHARPEMU_METAL_V2_DA_FINE_INDEX"));
+
+    // Guest memory that programs reading through pointers were seen to reach stays resident only while a range evaluated for one
+    // of them names it (MetalDeviceAddressReach.Retire), not for the life of the title.
+    public static readonly LiveSwitch DeviceAddressRecentReach = Add(Verified("SHARPEMU_METAL_V2_DA_REACH_RECENT"));
+
     // Under memory pressure a full collection runs in the background earlier than the runtime's own (ManagedHeapRelief.WantsSweep).
     public static readonly LiveSwitch HeapSweep = Add(Flag("SHARPEMU_HEAP_SWEEP"));
 

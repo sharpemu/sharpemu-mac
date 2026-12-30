@@ -60,7 +60,7 @@ public static partial class Gen5MslTranslator
         source.AppendLine();
         CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
-            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses);
+            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses, options.NativeFloatEdges, options.RotatedRunTests);
         return source.ToString();
     }
 
@@ -399,9 +399,10 @@ public static partial class Gen5MslTranslator
 
         // Where a program may trade the guest's rounding for speed: nothing it computes is a position or a
         // depth that another program must reproduce bit for bit.
-        private bool FusesLegacyMultiplyAdd => _options.FuseLegacyMultiplyAdd &&
-            ((_stage == Gen5MslStage.Compute && _request.Tessellation is null) ||
-             (_stage == Gen5MslStage.Pixel && !_pixelDepthExport));
+        private bool TradesExactFloats =>
+            (_stage == Gen5MslStage.Compute && _request.Tessellation is null) || (_stage == Gen5MslStage.Pixel && !_pixelDepthExport);
+
+        private bool FusesLegacyMultiplyAdd => _options.FuseLegacyMultiplyAdd && TradesExactFloats;
         private readonly bool _pixelStencilExport;
         private readonly bool _pixelSampleMaskExport;
         private readonly Gen5ColorExportFormat? _mrtzFormat;
@@ -832,7 +833,7 @@ public static partial class Gen5MslTranslator
 
         private bool HasRealWaveLanes =>
             _stage is Gen5MslStage.Compute or Gen5MslStage.Mesh ||
-            (_stage == Gen5MslStage.Pixel && _request.EnableGraphicsSubgroupOperations);
+            (_stage == Gen5MslStage.Pixel && _request.EnableGraphicsSubgroupOperations && !RunsSingleLanes);
 
         /// <summary>True where guest LDS is threadgroup memory the wave's lanes share.
         /// Every other stage keeps it as per-invocation scratch, real lanes or not: a
@@ -1050,6 +1051,12 @@ public static partial class Gen5MslTranslator
 
                 var source = new StringBuilder();
                 EmitModule(source, blocks);
+                if (SingleLaneRefusal is not null)
+                {
+                    error = SingleLaneRefusal;
+                    return false;
+                }
+
                 shader = new Gen5MslShader(
                     source.ToString(),
                     EntryPointName,
@@ -1080,6 +1087,9 @@ public static partial class Gen5MslTranslator
                         : null,
                     CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec &&
                         !_request.Bindings.UsesQuadCoverage,
+                    RunsSingleLanes = RunsSingleLanes,
+                    MasksHoldLaneBits = MasksHoldLaneBits,
+                    WaveLanesReason = _laneBitsReason ?? _waveLanesReason,
                     ColorOutputMask = _stage == Gen5MslStage.Pixel ? ColorOutputLocations(_pixelOutputBindings) : 0,
                     PersistentThreads = IsPersistentThreadsKernel(),
                     GroupsWaitForEachOther = GroupsWaitForEachOther,
@@ -1212,7 +1222,7 @@ public static partial class Gen5MslTranslator
             EmitShaderCallPrelude(source);
 
             AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
-                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses);
+                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses, _options.NativeFloatEdges, _options.RotatedRunTests);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1706,6 +1716,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
+                NoteFlatBody("as a dispatcher");
                 body.AppendLine("    while (active)");
                 body.AppendLine("    {");
                 if (MaxDispatcherSteps > 0)
@@ -1977,7 +1988,8 @@ public static partial class Gen5MslTranslator
             AppendTrailingPreludes(source, preludes, branchlessDwordLoads, exponentDenormalFlush: false);
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
-            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false)
+            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false,
+            bool nativeFloatEdges = false, bool rotatedRunTests = false)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -1990,6 +2002,17 @@ public static partial class Gen5MslTranslator
                     : "    uint bits = as_type<uint>(value);\n" +
                       "    uint magnitude = bits & 0x7FFFFFFFu;\n" +
                       "    return magnitude != 0u && magnitude < 0x00800000u ? as_type<float>(bits & 0x80000000u) : value;"),
+                // Within one turn the fast forms give the precise ones' bits (two of 2.1 billion sines differ), without their
+                // reduction of large arguments. Of a NaN they make a 0.
+                ("turn_functions", nativeFloatEdges
+                    ? "    if (isnan(turns)) return turns;\n" +
+                      "    return cosine ? fast::cos(turns * 6.2831853071795862f) : fast::sin(turns * 6.2831853071795862f);"
+                    : "    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);"),
+                ("load_words_run", rotatedRunTests
+                    ? RotatedLoadWordsRun
+                    : "    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)\n" +
+                      "    {\n" +
+                      "        uint index = addr >> 2;"),
                 ("ballot_return", (preludes & Gen5MslPreludes.RealWaveLanes) != 0
                     ? "(uint)(uint64_t)simd_ballot(value)"
                     : "value ? 1u : 0u"),
@@ -2171,6 +2194,10 @@ public static partial class Gen5MslTranslator
                 {
                     EmitBridgedLaunchMask(source);
                 }
+                else if (EntryExecIsLaunchMask && _options.LeanComputeEntry)
+                {
+                    EmitLaunchBox(source);
+                }
                 else if (EntryExecIsLaunchMask)
                 {
                     // The launch EXEC of the one wave: the group's lanes inside the dispatch. Every thread works it
@@ -2204,6 +2231,12 @@ public static partial class Gen5MslTranslator
                     source.AppendLine(
                         "    exec = ((sharpemu_wave_lane < 32u ? (sharpemu_launch_lo >> sharpemu_wave_lane) : " +
                         "(sharpemu_launch_hi >> (sharpemu_wave_lane - 32u))) & 1u) != 0u;");
+                }
+                // Without the test all the work of a one-thread group is Metal's to do once for the dispatch, which takes a third
+                // longer than in the thread (measured on a kernel that writes the arguments of an indirect dispatch).
+                else if (_options.LeanComputeEntry && ComputeThreads > 1)
+                {
+                    EmitBoundedLaneTest(source);
                 }
                 else
                 {
@@ -2281,7 +2314,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
-                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot({EntryLaneCondition});");
+                source.AppendLine($"    s[{ExecLoRegister}] = {MaskOf(EntryLaneCondition)};");
                 source.AppendLine($"    s[{ExecHiRegister}] = 0u;");
                 InitializeGuestExec(source);
             }
@@ -2529,6 +2562,8 @@ public static partial class Gen5MslTranslator
             var block = blocks[blockIndex];
             var instructions = _request.Program.Instructions;
             var waveReductions = FindWaveReductions(block);
+            FindWaveScans(blocks);
+            _waveScanResults.Clear();
             for (var index = block.StartIndex; index < block.EndIndex; index++)
             {
                 var instruction = instructions[index];
@@ -2537,6 +2572,7 @@ public static partial class Gen5MslTranslator
                 var inExecRun = IsExecRunInstruction(instruction) &&
                     !IsUnobservedAluInstruction(instruction) &&
                     !(!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1])) &&
+                    !IsWaveScanInstruction(instruction) &&
                     waveReductions?.ContainsKey(index) != true;
                 if (!inExecRun)
                 {
@@ -2653,7 +2689,7 @@ public static partial class Gen5MslTranslator
                     {
                         condition = CallMismatchCondition(callMatch);
                     }
-                    else if (!TryGetBranchCondition(instruction.Opcode, out condition))
+                    else if (!TryGetBranchCondition(instruction, out condition))
                     {
                         error = $"unsupported conditional branch {instruction.Opcode}";
                         return false;
@@ -2669,7 +2705,11 @@ public static partial class Gen5MslTranslator
                     {
                         // Each half skips the body when its own lanes are off
                         // (Gen5MslTranslator.HalfBranches.cs).
-                        condition = HalfLocalExecCondition(zero: true);
+                        condition = HalfSkipCondition(instruction);
+                    }
+                    else if (IsAlikeWaveBranch(instruction))
+                    {
+                        condition = HalfVccCondition(instruction);
                     }
 
                     var fallthrough = blockIndex + 1;
@@ -2689,6 +2729,7 @@ public static partial class Gen5MslTranslator
                                 TrueTarget = ExitTarget,
                                 FalseTarget = fallthrough,
                                 Condition = condition,
+                                BranchPc = instruction.Pc,
                                 DispatcherLines =
                                 [
                                     $"pc = {fallthrough}u;",
@@ -2712,6 +2753,7 @@ public static partial class Gen5MslTranslator
                         TrueTarget = target,
                         FalseTarget = fallthrough >= blocks.Count ? ExitTarget : fallthrough,
                         Condition = condition,
+                        BranchPc = instruction.Pc,
                         DispatcherLines = fallthrough >= blocks.Count
                             ?
                             [
@@ -2729,7 +2771,12 @@ public static partial class Gen5MslTranslator
                 }
 
                 var emittedFrom = _body.Length;
-                if (!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1]))
+                if (IsWaveScanInstruction(instruction))
+                {
+                    BeginInstruction(instruction);
+                    EmitWaveScanInstruction(instruction);
+                }
+                else if (!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1]))
                 {
                     // One exchange for both reads (see EmitFusedWave64ReadLanes).
                     var second = instructions[++index];
@@ -2778,9 +2825,9 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        private bool TryGetBranchCondition(string opcode, out string condition)
+        private bool TryGetBranchCondition(Gen5ShaderInstruction instruction, out string condition)
         {
-            condition = opcode switch
+            condition = WaveBranchCondition(instruction) ?? LaneVccCondition(instruction) ?? instruction.Opcode switch
             {
                 "SCbranchScc0" => "!scc",
                 "SCbranchScc1" => "scc",
@@ -2791,8 +2838,8 @@ public static partial class Gen5MslTranslator
                 "SCbranchVccnz" => VccNamesLowHalfOnly
                     ? $"s[{VccLoRegister}] != 0u"
                     : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) != 0u",
-                "SCbranchExecz" => IsSingleLaneStage ? "!exec" : $"{ExecZeroCondition}",
-                "SCbranchExecnz" => IsSingleLaneStage ? "exec" : $"!({ExecZeroCondition})",
+                "SCbranchExecz" => IsSingleLaneStage || MasksHoldLaneBits ? "!exec" : $"{ExecZeroCondition}",
+                "SCbranchExecnz" => IsSingleLaneStage || MasksHoldLaneBits ? "exec" : $"!({ExecZeroCondition})",
                 // The emulator does not expose a shader debug session.
                 "SCbranchCdbgsys" or
                 "SCbranchCdbguser" or
@@ -3036,7 +3083,10 @@ public static partial class Gen5MslTranslator
 
             if (instruction.Control is Gen5DataShareControl dataShare)
             {
-                return TryEmitDataShare(instruction, dataShare, out error);
+                BeginLdsAddress(instruction);
+                var emitted = TryEmitDataShare(instruction, dataShare, out error);
+                _ldsAddress = null;
+                return emitted;
             }
 
             if (instruction.Control is Gen5ScalarMemoryControl scalarMemory)
@@ -4297,6 +4347,11 @@ public static partial class Gen5MslTranslator
 
         private string LdsIndex(string address, uint offsetBytes)
         {
+            if (_ldsAddressGuarded && AreLdsDwordsProven(offsetBytes, 1))
+            {
+                return offsetBytes == 0 ? $"(({address}) >> 2)" : $"((({address}) + {offsetBytes}u) >> 2)";
+            }
+
             var wordMask = _stage switch
             {
                 Gen5MslStage.Compute => _computeLdsDwords - 1,
@@ -4657,7 +4712,10 @@ public static partial class Gen5MslTranslator
             var data = RawSource(instruction, 1);
             var value = Temp("uint", sourceShift == 0 ? $"{data} & 0x{mask:X}u" : $"({data} >> {sourceShift}u) & 0x{mask:X}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
-            var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bytes, _ldsGuestDwords);
+            var inRange = _ldsGuestDwords == 0 || IsLdsProven(control.SingleOffsetBytes, bytes)
+                ? null : LdsBytesInRange(byteAddress, bytes, _ldsGuestDwords);
+            // The indices below start from the byte address and may name the dword after it, for a store that spills nothing.
+            _ldsAddressGuarded = false;
             BeginExecGuard();
             BeginLdsGuard(inRange);
             if (_options.NativeSubwordLds && HasSharedLds)
@@ -4752,7 +4810,9 @@ public static partial class Gen5MslTranslator
             var address = Temp("uint", RawSource(instruction, 0));
             var byteAddress = Temp("uint", $"{address} + {control.SingleOffsetBytes}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
-            var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bits / 8, _ldsGuestDwords);
+            var inRange = _ldsGuestDwords == 0 || IsLdsProven(control.SingleOffsetBytes, bits / 8)
+                ? null : LdsBytesInRange(byteAddress, bits / 8, _ldsGuestDwords);
+            _ldsAddressGuarded = false;
             var native = _options.NativeSubwordLds && HasSharedLds;
             var low = native ? string.Empty : Temp("uint", LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]"));
             var raw = native
@@ -5735,7 +5795,7 @@ public static partial class Gen5MslTranslator
         private string LaneBit(string low, string high) =>
             IsWave64
                 ? $"(((sharpemu_lane < 32u ? ({low}) : ({high})) >> (sharpemu_lane & 31u)) & 1u) != 0u"
-                : $"(({low}) >> sharpemu_lane & 1u) != 0u";
+                : $"(({low}) >> {MaskLane} & 1u) != 0u";
 
         /// <summary>True for the graphics stages, where a guest wave's lanes are only the
         /// host threads that are running: one lane in a single-lane stage, the fragments
@@ -5758,14 +5818,14 @@ public static partial class Gen5MslTranslator
         /// would never clear. EXEC is only written at scalar points, where the whole
         /// simdgroup is converged.</summary>
         private string ClampExecToLanes(string expression) =>
-            IsSingleLaneStage ? $"({expression}) & 1u"
+            IsSingleLaneStage || MasksHoldLaneBits ? $"({expression}) & 1u"
             : ClampsExecToLanes ? $"({expression}) & sharpemu_ballot(true)"
             : expression;
 
         /// <summary>The 64-bit form of <see cref="ClampExecToLanes"/>, for a whole EXEC
         /// pair; the high half never has a lane in these stages.</summary>
         private string ClampExecToLanes64(string expression) =>
-            IsSingleLaneStage ? $"({expression}) & 1ul"
+            IsSingleLaneStage || MasksHoldLaneBits ? $"({expression}) & 1ul"
             : ClampsExecToLanes ? $"({expression}) & (ulong)sharpemu_ballot(true)"
             : KeepsExecHiClear ? $"({expression}) & 0xFFFFFFFFul"
             : expression;

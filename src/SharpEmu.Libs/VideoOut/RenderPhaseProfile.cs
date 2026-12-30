@@ -318,13 +318,13 @@ public static class RenderPhaseProfile
     internal static long OverlayPhaseMinTicks { get; set; } =
         (int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_PHASE_MIN_MS"), out var minMs)
             ? Math.Clamp(minMs, 0, 10_000)
-            : 1000) * Stopwatch.Frequency / 1000;
+            : 4000) * Stopwatch.Frequency / 1000;
 
     // And at most one part in this many of the time is captured: a captured frame of an open-world title with 3,300 draws
-    // costs about a fifth more, and at 4.5 fps a second is five frames, so one frame in five was timed. Below 20 fps the
-    // breakdown is refreshed less often than once a second instead, but at least every ten: a captured frame that sat in a
-    // loading screen for seconds must not freeze it for minutes.
-    internal static int OverlayPhaseTimeShare { get; set; } = 20;
+    // costs about a fifth more, and at 4.5 fps a second is five frames, so one frame in five was timed. A slow game's
+    // breakdown is refreshed less often than every four seconds instead, but at least every ten: a captured frame that sat
+    // in a loading screen for seconds must not freeze it for minutes.
+    internal static int OverlayPhaseTimeShare { get; set; } = 80;
     private static readonly long OverlayPhaseLongestWait = 10 * Stopwatch.Frequency;
 
     /// <summary>The ticks from the begin of one captured frame, which took this long, to the begin of the next one.</summary>

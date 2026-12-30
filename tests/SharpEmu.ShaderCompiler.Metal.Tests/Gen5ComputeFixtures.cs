@@ -1025,7 +1025,7 @@ internal static class Gen5ComputeFixtures
         int baseVertexUserData = -1, int startInstanceUserData = -1,
         bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null,
         uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount,
-        uint? meshOutputLocationMask = null, uint? groupIdRegister = null)
+        uint? meshOutputLocationMask = null, uint? groupIdRegister = null, uint pixelInputs = 0)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -1079,6 +1079,8 @@ internal static class Gen5ComputeFixtures
             BaseVertexUserData = baseVertexUserData,
             StartInstanceUserData = startInstanceUserData,
             SubgroupArithmetic = subgroupArithmetic,
+            PixelInputEnable = pixelInputs,
+            PixelInputAddress = pixelInputs,
         };
     }
 
@@ -1098,7 +1100,8 @@ internal static class Gen5ComputeFixtures
 
     public static ShaderCompileRequest CreateComputeRequest(Gen5ComputeFixture fixture, uint waveLaneCount = 32, uint localSizeX = 32,
         uint localDataShareDwords = 0, uint pushDataStartDword = 0, uint floatMode = ShaderCompileRequest.DefaultFloatMode,
-        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount, Gen5ShaderProgram? program = null)
+        uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount, Gen5ShaderProgram? program = null,
+        bool ieeeMode = false)
     {
         program ??= DecodeOrThrow(fixture);
         var hasBufferDescriptor = program.Instructions.Any(instruction => instruction.Control is Gen5BufferMemoryControl);
@@ -1115,7 +1118,8 @@ internal static class Gen5ComputeFixtures
             pushDataStartDword: pushDataStartDword,
             floatMode: floatMode,
             localSizeY: localSizeY,
-            threadCountX: threadCountX);
+            threadCountX: threadCountX,
+            ieeeMode: ieeeMode);
     }
 
     public static Gen5MslShader CompileStageRequestOrThrow(uint[] words, ShaderStage stage, int requiredVertexOutputCount = 0,

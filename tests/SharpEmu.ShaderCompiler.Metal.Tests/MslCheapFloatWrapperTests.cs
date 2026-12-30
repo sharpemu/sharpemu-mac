@@ -38,9 +38,9 @@ public sealed class MslCheapFloatWrapperTests
         var fixture = new Gen5ComputeFixture($"cheap-float-{name}", UnaryProgram(vop1), 8, 64 * 4);
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var cheap, out var error,
-            new Gen5MslCodegenOptions()), error);
+            new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var before, out error,
-            new Gen5MslCodegenOptions { CheapFloatWrappers = false }), error);
+            new Gen5MslCodegenOptions { CheapFloatWrappers = false, NativeFloatEdges = false }), error);
         Assert.Contains("(bits & 0x7F800000u) == 0u", cheap.Source);
         Assert.DoesNotContain("sharpemu_invalid_nan_f32(", Body(cheap.Source));
         if (name == "log")

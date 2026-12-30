@@ -444,9 +444,9 @@ template <int N>
 static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
 {
     uint4 result = uint4(0u);
-    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)
+    uint index = rotate(addr, 30u);
+    if (index < (bytes >= (uint)(4 * N) ? ((bytes - (uint)(4 * N)) >> 2) + 1u : 0u))
     {
-        uint index = addr >> 2;
         result.x = b[index];
         if (N > 1) result.y = b[index + 1u];
         if (N > 2) result.z = b[index + 2u];
@@ -567,7 +567,7 @@ static inline void sharpemu_store_element_coherent(device uint* b, uint addr, ui
 
 static inline uint sharpemu_ballot(bool value)
 {
-    return (uint)(uint64_t)simd_ballot(value);
+    return value ? 1u : 0u;
 }
 
 // The nearest launched lane at or below lane, else the lowest launched one. A fragment
@@ -711,7 +711,8 @@ static inline float sharpemu_trig_turns_f32(float value, bool cosine)
         return turns;
     }
 
-    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);
+    if (isnan(turns)) return turns;
+    return cosine ? fast::cos(turns * 6.2831853071795862f) : fast::sin(turns * 6.2831853071795862f);
 }
 
 // V_LOG_F32 (upstream's EmitLog2F32, bit for bit): the exponent plus a degree-nine polynomial
@@ -792,9 +793,9 @@ struct Gen5PsOut
 
 fragment Gen5PsOut gen5_ps(
     Gen5PsIn sharpemu_in [[stage_in]],
-    constant Gen5StageResources& sharpemu_resources [[buffer(0)]],
-    uint sharpemu_lane [[thread_index_in_simdgroup]])
+    constant Gen5StageResources& sharpemu_resources [[buffer(0)]])
 {
+    const uint sharpemu_lane = 0u;
     uint s106, s107, s126, s127;
     uint v0, v1, v2, v3;
     bool exec = true;

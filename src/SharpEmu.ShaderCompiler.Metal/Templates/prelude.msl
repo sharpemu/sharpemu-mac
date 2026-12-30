@@ -98,9 +98,7 @@ template <int N>
 static inline uint4 sharpemu_load_words(device uint* b, uint bytes, uint addr)
 {
     uint4 result = uint4(0u);
-    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)
-    {
-        uint index = addr >> 2;
+{{load_words_run}}
         result.x = b[index];
         if (N > 1) result.y = b[index + 1u];
         if (N > 2) result.z = b[index + 2u];
@@ -364,7 +362,7 @@ static inline float sharpemu_trig_turns_f32(float value, bool cosine)
         return turns;
     }
 
-    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);
+{{turn_functions}}
 }
 
 // V_LOG_F32 (upstream's EmitLog2F32, bit for bit): the exponent plus a degree-nine polynomial

@@ -12,8 +12,8 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 // this sweep still compares the fast and precise exp2 and log2 around the same denormal
 // flush the precise form used. This runs both forms over a sweep on the device and pins
 // that no input changes class, and reports the worst ulp difference per op.
-// V_SIN_F32 and V_COS_F32 stay precise: fast::sin and fast::cos return 0 for an infinite
-// or NaN cycle where the precise form returns NaN, so their rows are reported only.
+// fast::sin and fast::cos return 0 for an infinite or NaN cycle where the precise form returns
+// NaN, so their rows are reported only: V_SIN_F32 and V_COS_F32 take them behind a NaN test.
 public sealed class MslFastTranscendentalTests
 {
     private const int Threads = 1024;
@@ -45,13 +45,15 @@ kernel void fast_transcendental_test(device uint* b [[buffer(0)]], uint t [[thre
 
     private static readonly string[] OpNames = ["exp2", "log2", "sin", "cos"];
 
+    private static readonly Gen5MslCodegenOptions GuestRules = new() { NativeFloatEdges = false };
+
     [Fact]
     public void TranslatorEmitsTheFastFormForTheFourOpcodes()
     {
         foreach (var (opcode, expected) in new[]
         {
-            // V_LOG_F32 is upstream's polynomial (sharpemu_log2_f32): exact on powers of two, 1 ulp where
-            // fast::log2 is 3 ulps above 1.0 (Gen5MslNumericSweepTests).
+            // With the guest's rules kept, V_LOG_F32 is upstream's polynomial (sharpemu_log2_f32): exact on powers of two,
+            // 1 ulp where fast::log2 is 3 ulps above 1.0 (Gen5MslNumericSweepTests).
             ("VExpF32", "fast::exp2("), ("VLogF32", "sharpemu_log2_f32("),
         })
         {
@@ -60,7 +62,7 @@ kernel void fast_transcendental_test(device uint* b [[buffer(0)]], uint t [[thre
                 [Gen5Operand.Vector(0)], [Gen5Operand.Vector(1)], null);
             var request = Gen5ComputeFixtures.RequestOrThrow(
                 new Gen5ShaderProgram(0x1000, [instruction]), ShaderStage.Compute, localSizeX: 1);
-            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, GuestRules), error);
             Assert.Contains(expected, shader.Source, StringComparison.Ordinal);
         }
 
@@ -71,8 +73,12 @@ kernel void fast_transcendental_test(device uint* b [[buffer(0)]], uint t [[thre
                 [Gen5Operand.Vector(0)], [Gen5Operand.Vector(1)], null);
             var request = Gen5ComputeFixtures.RequestOrThrow(
                 new Gen5ShaderProgram(0x1000, [instruction]), ShaderStage.Compute, localSizeX: 1);
-            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, GuestRules), error);
             Assert.DoesNotContain("fast::", shader.Source, StringComparison.Ordinal);
+            // The operand is within one turn, and a NaN does not reach them
+            // (MslNativeMinMaxSweepTests.PlainFunctionsGiveTheGuardedResults).
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out shader, out error, new Gen5MslCodegenOptions()), error);
+            Assert.Contains("? fast::cos(", shader.Source, StringComparison.Ordinal);
         }
     }
 

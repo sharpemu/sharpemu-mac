@@ -102,6 +102,7 @@ internal static unsafe partial class GuestFaults
         catch (Exception exception)
         {
             // Nothing can unwind through a signal.
+            Console.Error.Flush();
             Environment.FailFast($"A memory fault of guest code at 0x{fault->Address:X} could not be handled.", exception);
             return 0;
         }

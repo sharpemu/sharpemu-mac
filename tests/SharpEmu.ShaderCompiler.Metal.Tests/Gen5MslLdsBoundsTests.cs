@@ -208,6 +208,199 @@ public sealed class Gen5MslLdsBoundsTests
         }
     }
 
+    // V_MIN_U32 with a constant bounds the address. At the last address whose operands all fit no test is left; one dword
+    // further the operand that can now leave keeps its test, and only it. Both read and write what the model says.
+    [Theory]
+    [MemberData(nameof(OperationNames))]
+    public void AnLdsAddressTheProgramBoundsIsTestedOnlyWhereItCanLeaveTheAllocation(string name)
+    {
+        var operation = Operations[name];
+        var last = ((Allocated - operation.Dwords) * 4) - operation.Offsets.Max();
+        var tested = operation.Offsets.Length;
+        foreach (var (limit, left) in new[] { (last, 0), (last + 3, 0), (last + 4, 1) })
+        {
+            uint[] code = [Vop2(MinU32), limit, Ds(operation.Opcode, operation.Offset0, operation.Offset1), DsOperands];
+            var on = CompileProbe($"{name}-{limit}", code, options: Proof(true));
+            var off = CompileProbe($"{name}-{limit}", code, options: Proof(false));
+            Assert.Equal(tested - left, RangeTests(off) - RangeTests(on));
+            if (!RequireDevice())
+            {
+                continue;
+            }
+
+            foreach (var address in new[] { 16u, limit & ~3u, limit + 4, 0xFFFF_FFF0u })
+            {
+                // A qword operand starts on a qword, a B128 on four dwords, as the hardware requires.
+                var place = Math.Min(address, limit);
+                if (place % (operation.Dwords == 3 ? 4 : operation.Dwords * 4) != 0)
+                {
+                    continue;
+                }
+
+                var memory = Seeded();
+                var returned = Model(operation, place, memory);
+                AssertProbe($"{name} at min(0x{address:X}, {limit}), proven", on, address, memory, returned);
+                AssertProbe($"{name} at min(0x{address:X}, {limit}), tested", off, address, memory, returned);
+            }
+        }
+    }
+
+    // The bytes the access covers count, not its first one.
+    [Theory]
+    [InlineData("read_u8", 0x3Au, 1u, false)]
+    [InlineData("read_u16", 0x3Cu, 2u, false)]
+    [InlineData("write_b8", 0x1Eu, 1u, true)]
+    [InlineData("write_b16", 0x1Fu, 2u, true)]
+    public void ASubDwordLdsAddressTheProgramBoundsIsTestedOnlyWhereItCanLeaveTheAllocation(string name, uint opcode, uint bytes, bool write)
+    {
+        var last = (Allocated * 4) - bytes;
+        foreach (var (limit, proven) in new[] { (last, true), (last + 1, false) })
+        {
+            uint[] code = [Vop2(MinU32), limit, Ds(opcode), DsOperands];
+            var on = CompileProbe($"{name}-{limit}", code, options: Proof(true));
+            var off = CompileProbe($"{name}-{limit}", code, options: Proof(false));
+            Assert.Equal(proven, on.Source != off.Source);
+            if (!RequireDevice() || !proven)
+            {
+                continue;
+            }
+
+            foreach (var address in new[] { 18u, limit, 0xFFFF_FFFFu })
+            {
+                var place = Math.Min(address, limit);
+                var memory = Seeded();
+                var returned = new[] { Untouched, Untouched, Untouched, Untouched };
+                var mask = bytes == 1 ? 0xFFu : 0xFFFFu;
+                var shift = (int)(place & 3) * 8;
+                if (write)
+                {
+                    memory[place >> 2] = memory[place >> 2] & ~(mask << shift) | (Data[0] & mask) << shift;
+                }
+                else
+                {
+                    returned[0] = memory[place >> 2] >> shift & mask;
+                }
+
+                AssertProbe($"{name} at min(0x{address:X}, {limit}), proven", on, address, memory, returned);
+                AssertProbe($"{name} at min(0x{address:X}, {limit}), tested", off, address, memory, returned);
+            }
+        }
+    }
+
+    // The address of an ADDTID access is M0's low half plus four bytes for each lane before this one: a wave of 32 reaches
+    // 124 bytes past M0.
+    [Theory]
+    [InlineData("read_addtid_b32", 0xB1u, false)]
+    [InlineData("write_addtid_b32", 0xB0u, true)]
+    public void AnAddtidAccessIsProvenForTheWholeWave(string name, uint opcode, bool write)
+    {
+        const uint last = ((Allocated - 1) * 4) - 124;
+        var operation = new Operation(opcode, 0, 0, [0], 1, write ? Access.Write : Access.Read);
+        foreach (var (m0, proven) in new[] { (16u, true), (last, true), (last + 4, false) })
+        {
+            uint[] code = [0xBEFC03FF, m0, Ds(opcode), DsOperands];
+            var on = CompileProbe($"{name}-{m0}", code, options: Proof(true));
+            var off = CompileProbe($"{name}-{m0}", code, options: Proof(false));
+            Assert.Equal(proven ? 1 : 0, RangeTests(off) - RangeTests(on));
+            if (!RequireDevice())
+            {
+                continue;
+            }
+
+            var memory = Seeded();
+            var returned = Model(operation, m0, memory);
+            AssertProbe($"{name} at {m0}, proven", on, 0, memory, returned);
+            AssertProbe($"{name} at {m0}, tested", off, 0, memory, returned);
+        }
+    }
+
+    // Random address arithmetic, some of it bounded and some not, some of it wrapping: with the proof and without it, a
+    // read and a write do what the model says.
+    [Theory]
+    [InlineData(0x36u)]
+    [InlineData(0x0Du)]
+    public void ARandomLdsAddressDoesTheSameWithTheProofAndWithoutIt(uint opcode)
+    {
+        var operation = Operations.Values.First(candidate => candidate.Opcode == opcode && candidate.Offset0 == 0);
+        var random = new Random(unchecked((int)opcode * 7919));
+        var proven = 0;
+        const int programs = 24;
+        for (var program = 0; program < programs; program++)
+        {
+            var steps = Enumerable.Range(0, random.Next(1, 5)).Select(_ => RandomStep(random)).ToArray();
+            uint[] code = [.. steps.SelectMany(static step => new[] { Vop2(step.Opcode), step.Constant }), Ds(opcode), DsOperands];
+            var on = CompileProbe($"random-{program}", code, options: Proof(true));
+            var off = CompileProbe($"random-{program}", code, options: Proof(false));
+            proven += on.Source != off.Source ? 1 : 0;
+            if (!RequireDevice())
+            {
+                continue;
+            }
+
+            foreach (var input in new[] { 0u, (uint)random.NextInt64(1L << 32), 0xFFFF_FFFFu, (uint)random.Next(1024) })
+            {
+                var place = steps.Aggregate(input, static (value, step) => step.Apply(value)) & ~3u;
+                var memory = Seeded();
+                var returned = Model(operation, place, memory);
+                var what = $"program {program} ({string.Join(", ", steps.Select(static step => $"{step.Opcode:X}:{step.Constant:X}"))}) of 0x{input:X}";
+                AssertProbe($"{what}, proven", on, input, memory, returned);
+                AssertProbe($"{what}, tested", off, input, memory, returned);
+            }
+        }
+
+        // Both kinds, or the comparison shows nothing.
+        Assert.InRange(proven, 1, programs - 1);
+    }
+
+    // The allocation is what the guest declared: an unknown one proves nothing, and the index still wraps.
+    [Fact]
+    public void AnUnknownAllocationProvesNothing()
+    {
+        uint[] code = [Vop2(MinU32), 16, Ds(0x36), DsOperands];
+        Assert.Equal(
+            CompileProbe("unknown-bounded", code, allocated: 0, options: Proof(false)).Source,
+            CompileProbe("unknown-bounded", code, allocated: 0, options: Proof(true)).Source);
+    }
+
+    private const uint MinU32 = 0x13;
+
+    // One step of v3 = op(constant, v3), and what it does.
+    private readonly record struct Step(uint Opcode, uint Constant)
+    {
+        public uint Apply(uint value) => unchecked(Opcode switch
+        {
+            MinU32 => Math.Min(Constant, value),
+            0x14 => Math.Max(Constant, value),
+            0x16 => value >> (int)(Constant & 31),
+            0x1A => value << (int)(Constant & 31),
+            0x1B => value & Constant,
+            0x1C => value | Constant,
+            0x1D => value ^ Constant,
+            0x25 => value + Constant,
+            0x26 => Constant - value,
+            _ => throw new ArgumentOutOfRangeException(nameof(value)),
+        });
+    }
+
+    private static Step RandomStep(Random random) => random.Next(9) switch
+    {
+        0 => new(MinU32, (uint)random.Next(600)),
+        1 => new(0x14, (uint)random.Next(500)),
+        2 => new(0x16, (uint)random.Next(20, 32)),
+        3 => new(0x1A, (uint)random.Next(4)),
+        4 or 5 => new(0x1B, (uint)random.Next(600)),
+        6 => new(random.Next(2) == 0 ? 0x1Cu : 0x1Du, (uint)random.Next(256)),
+        7 => new(0x25, random.Next(3) == 0 ? unchecked((uint)-random.Next(256)) : (uint)random.Next(256)),
+        _ => new(0x26, (uint)random.Next(600)),
+    };
+
+    private static uint Vop2(uint opcode) => opcode << 25 | 3u << 17 | 3u << 9 | 0xFFu; // v3 = op(literal, v3)
+
+    private static Gen5MslCodegenOptions Proof(bool on) => Gen5MslCodegenOptions.FromEnvironment with { LdsRangeProof = on };
+
+    private static int RangeTests(Gen5MslShader shader) =>
+        System.Text.RegularExpressions.Regex.Count(shader.Source, @"bool t\d+ = \(.*>> 2\) <= \d+u;");
+
     // A dispatch whose LDS size is not known has no bound to check: the address wraps into the 32 KB array, as before.
     [Fact]
     public void AnUnknownAllocationWrapsIntoTheArray()
@@ -343,7 +536,8 @@ public sealed class Gen5MslLdsBoundsTests
 
     // Every lane seeds its dword of LDS; lane 0 alone runs the operation with ADDR and DATA from the buffer; every lane
     // reads its dword back.
-    private static Gen5MslShader CompileProbe(string name, uint[] operation, uint allocated = Allocated) =>
+    private static Gen5MslShader CompileProbe(string name, uint[] operation, uint allocated = Allocated,
+        Gen5MslCodegenOptions? options = null) =>
         Gen5ComputeFixtures.CompileRequestOrThrow(new Gen5ComputeFixture($"lds-bounds-{name}",
         [
             0x34020082,                 // v_lshlrev_b32 v1, 2, v0
@@ -370,7 +564,7 @@ public sealed class Gen5MslLdsBoundsTests
             0xBF8CC07F,                 // s_waitcnt lgkmcnt(0)
             0xE0701000, 0x80020C01,     // buffer_store_dword v12, v1, s[8:11], 0 offen
             0xBF810000,                 // s_endpgm
-        ], 8, BufferBytes), localSizeX: Lanes, localDataShareDwords: allocated);
+        ], 8, BufferBytes), localSizeX: Lanes, localDataShareDwords: allocated, options: options);
 
     private static uint[] Model(Operation operation, uint address, uint[] memory)
     {
