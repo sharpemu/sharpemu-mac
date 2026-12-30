@@ -245,6 +245,15 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_NARROW_PARTIAL_WAVES=0 pads it to 64 threads.</summary>
     public bool NarrowPartialWaves { get; init; } = true;
 
+    /// <summary>What the bound images and samplers decide - a store's channel order and range, a comparison's function and view -
+    /// is a function constant beside the buffer words (<see cref="BufferWordConstants"/>, Gen5MslTranslator.StateWords.cs).
+    /// SHARPEMU_MSL_STATE_WORD_CONSTANTS=0 has the program read it.</summary>
+    public bool StateWordConstants { get; init; } = true;
+
+    /// <summary>A texel address is compared with its extent once, as unsigned. SHARPEMU_MSL_UNSIGNED_TEXEL_GUARDS=0 compares
+    /// it with zero and with the extent.</summary>
+    public bool UnsignedTexelGuards { get; init; } = true;
+
     /// <summary>A pixel program that asks its wave something asks its quad: which fragments share a wave is not the program's to
     /// know, and a wave of one quad is one the guest makes (Gen5MslTranslator.QuadWaves.cs). SHARPEMU_MSL_QUAD_WAVES=0 makes the
     /// SIMD-group the wave.</summary>
@@ -608,6 +617,8 @@ public sealed record Gen5MslCodegenOptions(
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
         PackHalfStep = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACK_HALF_STEP") != "0",
+        StateWordConstants = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STATE_WORD_CONSTANTS") != "0",
+        UnsignedTexelGuards = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNSIGNED_TEXEL_GUARDS") != "0",
         NarrowPartialWaves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NARROW_PARTIAL_WAVES") != "0",
         QuadWaves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_QUAD_WAVES") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",

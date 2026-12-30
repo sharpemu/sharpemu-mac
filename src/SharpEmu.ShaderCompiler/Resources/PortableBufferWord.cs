@@ -69,6 +69,18 @@ public static class PortableBufferWord
             ? throw new ArgumentOutOfRangeException(word > 1 ? nameof(word) : nameof(binding))
             : FirstConstantIndex + ((uint)binding * DwordCount) + (uint)word;
 
+    /// <summary>The first function-constant index of the state words, the shader-data dwords from the store channel maps
+    /// (BindingLayout.StorageImageSwizzlesDword) on: above the words of any number of buffers a stage can bind.</summary>
+    public const uint FirstStateWordConstantIndex = 0x4000;
+
+    /// <summary>The dwords from the first state word on that can have a constant.</summary>
+    public const uint StateWordConstantCount = 0x1000;
+
+    /// <summary>The function-constant index of the state word at <paramref name="ordinal"/>.</summary>
+    public static uint StateWordConstantIndex(uint ordinal) => ordinal < StateWordConstantCount
+        ? FirstStateWordConstantIndex + ordinal
+        : throw new ArgumentOutOfRangeException(nameof(ordinal));
+
     /// <summary>
     /// The name of the constant at <paramref name="index"/>, read in place of shader-data dword
     /// <paramref name="dword"/>: both are spelled in it, so a source declares what it reads.
