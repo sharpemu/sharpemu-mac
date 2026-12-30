@@ -726,10 +726,7 @@ internal sealed partial class ShaderProgramCache
         }
 
         MaterializationTally.Note(ResourceMaterializer.LastFastOutcome, MaterializationTally.ElapsedTicks(started), snapshot!);
-        // WantsHeapRecords for a program that was not asked yet: its last snapshot named too few images.
-        if (ResourceMaterializer.FastPlanOf(stage.Resources) is { PreferredHeapRecords: false } plan && HeapRecordTableImages > 0 &&
-            snapshot!.Images.Length >= HeapRecordTableImages && _host.SupportsBindlessHeap &&
-            NamedImages(plan, stage.Resources) < HeapRecordTableImages && NamedImages(plan, snapshot) >= HeapRecordTableImages)
+        if (ReachesHeapRecords(stage, snapshot!))
         {
             refusal = ResolveDeltaRefusal.HeapRecords;
             return null;
@@ -737,6 +734,12 @@ internal sealed partial class ShaderProgramCache
 
         return stage with { Resources = snapshot! };
     }
+
+    // WantsHeapRecords for a program that was not asked yet, since the stage's snapshot named too few images and this one does not.
+    internal bool ReachesHeapRecords(in ShaderStageResources stage, ResourceSnapshot snapshot) =>
+        ResourceMaterializer.FastPlanOf(stage.Resources) is { PreferredHeapRecords: false } plan && HeapRecordTableImages > 0 &&
+        snapshot.Images.Length >= HeapRecordTableImages && _host.SupportsBindlessHeap &&
+        NamedImages(plan, stage.Resources) < HeapRecordTableImages && NamedImages(plan, snapshot) >= HeapRecordTableImages;
 
     internal static ResolveDeltaRefusal DeltaRefusalOf(ResourceMaterializer.FastRevalidation fast) =>
         fast == ResourceMaterializer.FastRevalidation.NotFast ? ResolveDeltaRefusal.NotFast

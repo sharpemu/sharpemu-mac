@@ -7,10 +7,11 @@ namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
 /// What the GPU worker resolved against the guest's mapping stands while the mapping is the one it was resolved under
-/// (SHARPEMU_METAL_V2_MAPPING_STAMP). The guest memory publishes its views as an object that never changes: every map,
-/// unmap and protection change publishes another one, and none is ever published again
-/// (IGuestBackedSpace.BackingAliasSnapshot). So two reads of the same object give the same answer for the same range, and
-/// one comparison replaces the walk over a range's 64 KiB views, thousands of them for the arenas a game binds whole.
+/// (SHARPEMU_METAL_V2_MAPPING_STAMP). The guest memory publishes its views as an object that never changes: every map and
+/// unmap publishes another one, and none is ever published again (IGuestBackedSpace.BackingAliasSnapshot). A change of
+/// protection publishes none and needs none: neither a range's alias nor whether it is mapped depends on its protection,
+/// so the stamp says nothing about access rights. So two reads of the same object give the same answer for the same range,
+/// and one comparison replaces the walk over a range's 64 KiB views, thousands of them for the arenas a game binds whole.
 /// The host gives each object it meets a number, so what is stamped keeps no replaced object alive. A memory that
 /// publishes nothing has the number 0, which stamps nothing. The worker's alone: no locks.
 /// </summary>

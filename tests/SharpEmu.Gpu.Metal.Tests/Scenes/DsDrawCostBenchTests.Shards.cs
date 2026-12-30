@@ -109,10 +109,10 @@ public sealed partial class DsDrawCostBenchTests
         public readonly IProgramPrefetch Inner = inner;
         public List<CapturedJob>? Jobs;
 
-        public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
+        public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other)
         {
             Jobs?.Add(new CapturedJob(banks.Clone(), inputs, null));
-            return Inner.TryTakeGraphics(banks, in inputs, out programs);
+            return Inner.TryTakeGraphics(banks, in inputs, out programs, path);
         }
 
         public bool TryTakeCompute(RegisterBanks banks, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ, bool indirect,
