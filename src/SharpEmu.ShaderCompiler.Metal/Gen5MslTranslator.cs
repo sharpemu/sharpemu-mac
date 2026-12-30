@@ -3036,7 +3036,10 @@ public static partial class Gen5MslTranslator
 
             if (instruction.Control is Gen5DataShareControl dataShare)
             {
-                return TryEmitDataShare(instruction, dataShare, out error);
+                BeginLdsAddress(instruction);
+                var emitted = TryEmitDataShare(instruction, dataShare, out error);
+                _ldsAddress = null;
+                return emitted;
             }
 
             if (instruction.Control is Gen5ScalarMemoryControl scalarMemory)
@@ -4297,6 +4300,11 @@ public static partial class Gen5MslTranslator
 
         private string LdsIndex(string address, uint offsetBytes)
         {
+            if (_ldsAddressGuarded && AreLdsDwordsProven(offsetBytes, 1))
+            {
+                return offsetBytes == 0 ? $"(({address}) >> 2)" : $"((({address}) + {offsetBytes}u) >> 2)";
+            }
+
             var wordMask = _stage switch
             {
                 Gen5MslStage.Compute => _computeLdsDwords - 1,
@@ -4657,7 +4665,10 @@ public static partial class Gen5MslTranslator
             var data = RawSource(instruction, 1);
             var value = Temp("uint", sourceShift == 0 ? $"{data} & 0x{mask:X}u" : $"({data} >> {sourceShift}u) & 0x{mask:X}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
-            var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bytes, _ldsGuestDwords);
+            var inRange = _ldsGuestDwords == 0 || IsLdsProven(control.SingleOffsetBytes, bytes)
+                ? null : LdsBytesInRange(byteAddress, bytes, _ldsGuestDwords);
+            // The indices below start from the byte address and may name the dword after it, for a store that spills nothing.
+            _ldsAddressGuarded = false;
             BeginExecGuard();
             BeginLdsGuard(inRange);
             if (_options.NativeSubwordLds && HasSharedLds)
@@ -4752,7 +4763,9 @@ public static partial class Gen5MslTranslator
             var address = Temp("uint", RawSource(instruction, 0));
             var byteAddress = Temp("uint", $"{address} + {control.SingleOffsetBytes}u");
             var shift = Temp("uint", $"({byteAddress} & 3u) << 3u");
-            var inRange = _ldsGuestDwords == 0 ? null : LdsBytesInRange(byteAddress, bits / 8, _ldsGuestDwords);
+            var inRange = _ldsGuestDwords == 0 || IsLdsProven(control.SingleOffsetBytes, bits / 8)
+                ? null : LdsBytesInRange(byteAddress, bits / 8, _ldsGuestDwords);
+            _ldsAddressGuarded = false;
             var native = _options.NativeSubwordLds && HasSharedLds;
             var low = native ? string.Empty : Temp("uint", LdsOrZero(inRange, $"sharpemu_lds[{LdsIndex(byteAddress, 0)}]"));
             var raw = native
