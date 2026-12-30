@@ -163,7 +163,7 @@ internal sealed partial class MetalRenderHost
         public bool UsesDeviceAddresses;
 
         // The stage reads through device addresses: every replay binds its ranges again (MetalRenderHost.PointerReplay.cs).
-        // PointerTable: the address table its argument buffer names.
+        // PointerTable: the version of the address table its argument buffer names (_deviceAddressTableVersion).
         public bool Pointers;
         public ulong PointerTable;
 

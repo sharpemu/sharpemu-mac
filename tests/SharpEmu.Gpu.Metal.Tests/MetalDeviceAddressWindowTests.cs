@@ -59,9 +59,11 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
     private static uint Pattern(ulong address) => (uint)((address - GuestBase) * 2654435761UL) ^ 0x5A5A0000u;
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ATableOverManyWindowsResolvesEveryMappedAddress(bool movedEdge)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ATableOverManyWindowsResolvesEveryMappedAddress(bool movedEdge, bool fineIndex)
     {
         if (!RequireDevice())
         {
@@ -80,7 +82,7 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         Assert.Equal(entries, table.Entries.Select(entry => entry.Base).Distinct().Count());
         output.WriteLine($"entries={table.Count} windows={table.Windows.Count}");
 
-        var results = fixture.Run(namedWindows: null, nameWindows: table.Windows);
+        var results = fixture.Run(namedWindows: null, nameWindows: table.Windows, fineIndex);
         for (var index = 0; index < Probes.Length; index++)
         {
             Assert.Equal(Mapped[index] ? Pattern(Probes[index]) : 0u, results[index]);
@@ -233,6 +235,155 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         Assert.Equal((4L, 2L), (memo.Writes, memo.Copies));
     }
 
+    private static byte[] Fine(MetalDeviceAddressTable table, MetalWindowSet? windows)
+    {
+        // Not cleared: the bytes of an earlier table must all go.
+        var bytes = Enumerable.Repeat((byte)0xA5, table.FineByteSize(MetalDeviceAddressIndex.FineGranules)).ToArray();
+        table.WriteFine(bytes, windows, MetalDeviceAddressIndex.FineGranules);
+        return bytes;
+    }
+
+    private static byte[] Bytes(nint contents, int length) => new Span<byte>((void*)contents, length).ToArray();
+
+    // SHARPEMU_METAL_V2_DA_FINE_INDEX: the kept table is written again only when its entries or its named windows move, and
+    // never over the bytes of a version a submission can still read.
+    [Fact]
+    public void AKeptTableIsNeverWrittenOverWhileASubmissionReadsIt()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        var table = fixture.Table;
+        using var versions = new MetalDeviceAddressTableVersions(fixture.Memory);
+        ulong Take(MetalWindowSet? windows, ulong submission, ulong completed)
+        {
+            // With verify a table is kept at once.
+            Assert.True(versions.TryTake(table, windows, submission, completed, verify: true, out var address));
+            Assert.Equal(Fine(table, windows), Bytes(versions.Contents, Fine(table, windows).Length));
+            return address;
+        }
+
+        var some = new MetalWindowSet();
+        some.Add(table.EntryWindows[0]);
+        var all = new MetalWindowSet();
+        all.CopyFrom(table.Windows);
+
+        var first = Take(some, submission: 1, completed: 0);
+        var firstContents = versions.Contents;
+        var firstBytes = Fine(table, some);
+        var firstVersion = versions.Version;
+        Assert.Equal(first, Take(some, 2, 0));
+        Assert.Equal((1L, 1L), versions.Counts);
+        Assert.Equal(firstVersion, versions.Version);
+
+        // Submissions 1 and 2 are in flight: the table that names more windows goes somewhere else.
+        var second = Take(all, 2, 0);
+        Assert.NotEqual(first, second);
+        Assert.NotEqual(firstVersion, versions.Version);
+        Assert.Equal(firstBytes, Bytes(firstContents, firstBytes.Length));
+
+        // The entries cut again are another table, whatever they say. Submission 2 has not completed: a third buffer.
+        table.Recut(fixture.Memory);
+        var third = Take(all, 3, 1);
+        Assert.Equal(3, new HashSet<ulong> { first, second, third }.Count);
+
+        // Submission 2 completed, but what was prepared in it can still be encoded in 3: a fourth.
+        _ = Take(null, 3, 2);
+        Assert.Equal(4, versions.BufferCount);
+        Assert.Equal(firstBytes, Bytes(firstContents, firstBytes.Length));
+
+        // Submission 4 began: a buffer comes back, with another table under a version of its own, and the one over goes.
+        var fifth = Take(some, 4, 2);
+        Assert.Contains(fifth, new[] { first, second });
+        Assert.NotEqual(firstVersion, versions.Version);
+        Assert.Equal(3, versions.BufferCount);
+        Assert.StartsWith("da_fine_index=[writes=5 ", versions.TakeCounters());
+        Assert.Equal("da_fine_index=[writes=0 write_kb=0 kept=0 settling=0 buffers=3]", versions.TakeCounters());
+    }
+
+    // A draw took its table in submission 1, which a commit ended before the draw was encoded: it is encoded in 2.
+    [Fact]
+    public void AKeptTableIsHeldForTheSubmissionAPreparedDrawIsEncodedIn()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        var table = fixture.Table;
+        using var versions = new MetalDeviceAddressTableVersions(fixture.Memory);
+        var some = new MetalWindowSet();
+        some.Add(table.EntryWindows[0]);
+        Assert.True(versions.TryTake(table, some, 1, 0, verify: true, out var first));
+        versions.HoldSince(1, 2);
+        Assert.True(versions.TryTake(table, table.Windows, 2, 1, verify: true, out _));
+        Assert.True(versions.TryTake(table, null, 3, 1, verify: true, out var whileTwoRuns));
+        Assert.NotEqual(first, whileTwoRuns);
+        // What 1 took is not held for a draw prepared later.
+        Assert.True(versions.TryTake(table, some, 4, 2, verify: true, out var afterwards));
+        versions.HoldSince(5, 6);
+        Assert.True(versions.TryTake(table, null, 7, 6, verify: true, out _));
+        Assert.True(versions.BufferCount <= 3 && afterwards != 0);
+    }
+
+    // While a table changes with every submission none is kept; one that stands is, from its third submission on.
+    [Fact]
+    public void ATableIsKeptOnceItStood()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        var table = fixture.Table;
+        using var versions = new MetalDeviceAddressTableVersions(fixture.Memory);
+        bool Take(ulong submission) => versions.TryTake(table, null, submission, submission - 1, verify: false, out _);
+        ulong serial = 1;
+        for (; serial <= 20; serial++)
+        {
+            table.Recut(fixture.Memory);
+            Assert.False(Take(serial));
+            Assert.False(Take(serial));
+        }
+
+        Assert.Equal(0, versions.BufferCount);
+        Assert.False(Take(serial++));
+        Assert.True(Take(serial++));
+        Assert.True(Take(serial++));
+        Assert.Equal((1L, 1L), versions.Counts);
+        Assert.Contains(" settling=41 ", versions.TakeCounters());
+        table.Recut(fixture.Memory);
+        Assert.False(Take(serial++));
+        Assert.False(Take(serial++));
+        Assert.True(Take(serial++));
+        Assert.Equal((1L, 0L), versions.Counts);
+    }
+
+    [Fact]
+    public void AnEmptyTableIsKeptToo()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        using var versions = new MetalDeviceAddressTableVersions(fixture.Memory);
+        var table = new MetalDeviceAddressTable();
+        table.Rebuild(fixture.Memory, static _ => { }, (int)Gen5MslTranslator.MaxAddressRangeCount);
+        Assert.True(versions.TryTake(table, null, 1, 0, verify: true, out var address));
+        Assert.NotEqual(0UL, address);
+        Assert.Equal(0, table.Count);
+        Assert.Equal(new byte[MetalDeviceAddressTable.EntryBytes], Bytes(versions.Contents, MetalDeviceAddressTable.EntryBytes));
+        Assert.True(versions.TryTake(table, null, 2, 1, verify: true, out var again));
+        Assert.Equal(address, again);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly MetalGuestWindowGranuleTests.Backing _backing = new();
@@ -275,10 +426,20 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
 
         public MetalDeviceAddressReach Reach { get; }
 
-        public uint[] Run(MetalWindowSet? namedWindows, MetalWindowSet nameWindows)
+        public uint[] Run(MetalWindowSet? namedWindows, MetalWindowSet nameWindows, bool fineIndex = false)
         {
-            var tableBuffer = _harness.Buffer((ulong)Table.ByteSize);
-            Table.Write(new Span<byte>((void*)MetalNative.Send(tableBuffer, MetalNative.Selector("contents")), Table.ByteSize), namedWindows);
+            var size = fineIndex ? Table.FineByteSize(MetalDeviceAddressIndex.FineGranules) : Table.ByteSize;
+            var tableBuffer = _harness.Buffer((ulong)size);
+            var bytes = new Span<byte>((void*)MetalNative.Send(tableBuffer, MetalNative.Selector("contents")), size);
+            if (fineIndex)
+            {
+                Table.WriteFine(bytes, namedWindows, MetalDeviceAddressIndex.FineGranules);
+            }
+            else
+            {
+                Table.Write(bytes, namedWindows);
+            }
+
             var addresses = _harness.Buffer(MemoryMarshal.AsBytes(Probes.AsSpan()));
             var results = _harness.Buffer((ulong)(Probes.Length * sizeof(uint)));
             var count = (uint)Table.Count | MetalDeviceAddressIndex.IndexedFlag;
@@ -310,8 +471,8 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
                 new MtlSize { Width = (nuint)Probes.Length, Height = 1, Depth = 1 });
             encoder.EndEncoding();
             _harness.Submit();
-            var bytes = _harness.Read(results, 0, (ulong)(Probes.Length * sizeof(uint)));
-            return MemoryMarshal.Cast<byte, uint>(bytes).ToArray();
+            var read = _harness.Read(results, 0, (ulong)(Probes.Length * sizeof(uint)));
+            return MemoryMarshal.Cast<byte, uint>(read).ToArray();
         }
 
         public void Dispose()

@@ -93,7 +93,8 @@ internal sealed partial class MetalRenderHost
 
     // The table as of now, which a mapping added since the draw was sealed is in even when no range of the draw reaches it.
     private bool PointerTableMoved(ReplayStage stage) =>
-        stage is { Pointers: true, UsesDeviceAddresses: true } && UploadDeviceAddressTable() != stage.PointerTable;
+        stage is { Pointers: true, UsesDeviceAddresses: true } &&
+        (UploadDeviceAddressTable() == 0 || _deviceAddressTableVersion != stage.PointerTable);
 
     private static string DescribeDeviceRanges(MetalStageBindings stage) =>
         (stage.DeviceRangesOrdered ? "" : "unordered ") + string.Join(" ", stage.DeviceRanges.Take(stage.DeviceRangeCount)
@@ -109,7 +110,8 @@ internal sealed partial class MetalRenderHost
 
         var table = _deviceAddressTable;
         var serial = _deviceAddressTableSerial;
-        bool Stands() => _deviceAddressTable == table && _deviceAddressTableSerial == serial;
+        var version = _deviceAddressTableVersion;
+        bool Stands() => _deviceAddressTableVersion == version && _deviceAddressTableSerial == serial;
         foreach (var field in ArgumentPlanOf(layout).Fields)
         {
             if (field.Kind != DescriptorBindingKind.DeviceAddressPageTable)

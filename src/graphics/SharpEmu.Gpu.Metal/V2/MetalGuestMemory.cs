@@ -2056,6 +2056,18 @@ internal sealed partial class MetalGuestMemory : IDisposable, IMetalGranuleRuns
         return buffer;
     }
 
+    /// <summary>
+    /// A buffer of <see cref="CreateResidentSharedBuffer"/> the submission being recorded reads: without a set for the queue
+    /// every submission names it again.
+    /// </summary>
+    public void NoteKeptResident(nint buffer)
+    {
+        if (_residencySet == 0)
+        {
+            NoteResident(buffer);
+        }
+    }
+
     public void ReleaseMeshletBuffer(nint buffer)
     {
         RemoveResident(buffer);
