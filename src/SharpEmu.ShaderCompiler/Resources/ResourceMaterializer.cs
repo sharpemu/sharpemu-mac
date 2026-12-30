@@ -487,11 +487,13 @@ public static partial class ResourceMaterializer
 
         // The read-proof back-off (ReadProofBackoff): revalidations in a row whose proof did not hold and whose words
         // changed, and the revalidations left that neither compare nor record a proof. Plain fields: a lost update moves
-        // only the heuristic, never an answer, since a backed-off revalidation evaluates in full.
-        public int ProofChanges;
-        public int ProofSkips;
+        // only the heuristic, never an answer, since a backed-off revalidation evaluates in full. Neither exceeds
+        // BackoffRevalidations; short, so that ChangedLast fits beside them (an origin is made for every stage of a draw), and
+        // signed, so that a count two threads take the last of ends below zero instead of starting over.
+        public short ProofChanges;
+        public short ProofSkips;
 
-        // The last revalidation that could rebuild this origin's snapshot found other words (RecordsRebuild).
+        // The last revalidation that could rebuild this origin's snapshot found other words (RecordsRebuild). Plain as well.
         public bool ChangedLast;
 
         // A snapshot rebuilt from this origin's revalidation stands for the same draw: its origin carries the back-off on.

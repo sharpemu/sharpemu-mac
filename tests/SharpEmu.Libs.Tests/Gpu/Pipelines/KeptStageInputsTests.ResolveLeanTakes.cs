@@ -71,6 +71,44 @@ public sealed partial class KeptStageInputsTests
         Assert.NotEqual(vertex ? first.Vertex : first.Pixel, vertex ? changed.Vertex : changed.Pixel);
     });
 
+    // A program entry was replaced, or a plan refused, somewhere in the cache: what was picked before may be picked otherwise.
+    [Fact]
+    public void LeanTakes_AMemoHitIsNotTakenOverAProgramCacheThatChanged() => WithLeanTakes(1, () =>
+    {
+        var cache = MemoCache(ResolveMemoMode.On);
+        UseLoadingPixelProgram(Descriptor);
+        var first = Programs(cache, pixelActive: true);
+        Assert.Same(first, Programs(cache, pixelActive: true));
+        Report();
+        MoveContentEpoch(cache);
+        var again = Programs(cache, pixelActive: true);
+        Assert.NotSame(first, again);
+        Assert.Contains("epoch=1,", Report());
+        Assert.Same(again, Programs(cache, pixelActive: true));
+    });
+
+    [Fact]
+    public void LeanTakes_AShapeIsNotTakenOverAProgramCacheThatChanged() => WithLeanTakes(1, () =>
+    {
+        var cache = ShapeCache(ResolveMemoMode.On);
+        ShapeDraw(cache, 0, 0);
+        ShapeDraw(cache, 1, 1);
+        Assert.Contains("taken=1,", Shapes());
+        MoveContentEpoch(cache);
+        ShapeDraw(cache, 2, 2);
+        var report = Shapes();
+        Assert.Contains("taken=0,kept=1,", report);
+        Assert.Contains("stale=1,", report);
+        ShapeDraw(cache, 3, 3);
+        Assert.Contains("taken=1,", Shapes());
+    });
+
+    private static void MoveContentEpoch(ShaderPipelineCache cache)
+    {
+        var epoch = typeof(ShaderProgramCache).GetField("_contentEpoch", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        epoch.SetValue(cache.Programs, cache.Programs.ContentEpoch + 1);
+    }
+
     // The same code under a new header record that says otherwise how its inputs are interpolated: only the record tells.
     [Fact]
     public void LeanTakes_AShapeIsNotTakenOverANewHeaderRecordOfTheSameCode() => WithLeanTakes(1, () =>

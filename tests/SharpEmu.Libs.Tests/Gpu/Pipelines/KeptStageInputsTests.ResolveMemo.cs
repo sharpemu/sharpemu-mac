@@ -306,8 +306,10 @@ public sealed partial class KeptStageInputsTests
         var cache = MemoCache();
         var first = Programs(cache, pixelActive: false);
         Assert.Same(first, Programs(cache, pixelActive: false));
+        Report();
         DeviceDataLoads.Learn(0x5EED_0000_0000_0000UL | (ulong)Environment.TickCount64, [3]);
         Assert.NotSame(first, Programs(cache, pixelActive: false));
+        Assert.Contains("words=0,generation=1)", Report());
     }
 
     [Fact]
