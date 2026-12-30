@@ -119,8 +119,9 @@ public sealed class MslWaveScanTests
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(words, threads), waveSize, threads, floatMode: floatMode, threadCountX: threadCount,
             ieeeMode: ieeeMode);
+        // With the guest's minimum of two zeros and of denormals, which the inputs hold and the reductions keep.
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error,
-            new Gen5MslCodegenOptions { WaveScanReductions = reduce }), error);
+            new Gen5MslCodegenOptions { WaveScanReductions = reduce, NativeFloatEdges = false }), error);
         return shader;
     }
 

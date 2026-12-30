@@ -70,7 +70,7 @@ internal static class ConformanceRunner
         }
 
         if (!Gen5MslTranslator.TryCompileProgram(request, out var compiled, out var error,
-                Gen5MslCodegenOptions.FromEnvironment with { FuseLegacyMultiplyAdd = false }))
+                Gen5MslCodegenOptions.FromEnvironment with { FuseLegacyMultiplyAdd = false, NativeFloatEdges = false }))
         {
             return "translate: " + error;
         }

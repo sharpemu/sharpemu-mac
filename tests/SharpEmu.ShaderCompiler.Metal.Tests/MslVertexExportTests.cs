@@ -333,7 +333,9 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
     [Fact]
     public void TheTranslatedVertexProgramIsByteIdenticalForNonPointPipelines()
     {
-        var shader = CompileVertex(ClipDistance0, (Pos1, 0x1, [Vector(30), Vector(30), Vector(30), Vector(30)]));
+        // The prelude with the guest's float rules (NativeFloatEdges off) is the one the digest is of.
+        var shader = CompileVertex(ClipDistance0, (Pos1, 0x1, [Vector(30), Vector(30), Vector(30), Vector(30)]),
+            options: new Gen5MslCodegenOptions { NativeFloatEdges = false });
         var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(shader.Source)));
         output.WriteLine(digest);
         Assert.Equal(PinnedVertexDigest, digest);
@@ -533,25 +535,28 @@ public sealed class MslVertexExportTests(ITestOutputHelper output)
     private static Gen5MslShader CompileVertex(
         uint positionExportControl,
         (uint Target, uint Mask, Gen5Operand[] Sources)? auxExport = null,
-        bool supportsClipDistance = true) =>
+        bool supportsClipDistance = true,
+        Gen5MslCodegenOptions? options = null) =>
         CompileVertex(
             positionExportControl,
             auxExport is { } export ? [export] : [],
             supportsClipDistance,
-            zeroThirdVertex: false);
+            zeroThirdVertex: false,
+            options);
 
     private static Gen5MslShader CompileVertex(
         uint positionExportControl,
         IReadOnlyList<(uint Target, uint Mask, Gen5Operand[] Sources)> auxExports,
         bool supportsClipDistance,
-        bool zeroThirdVertex)
+        bool zeroThirdVertex,
+        Gen5MslCodegenOptions? options = null)
     {
         var request = Gen5ComputeFixtures.RequestOrThrow(
             CoveringTriangle(auxExports, zeroThirdVertex),
             ShaderStage.Vertex,
             positionExportControl: positionExportControl,
             supportsClipDistance: supportsClipDistance);
-        if (!Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error))
+        if (!Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options))
         {
             throw new InvalidOperationException($"vertex emit failed: {error}");
         }

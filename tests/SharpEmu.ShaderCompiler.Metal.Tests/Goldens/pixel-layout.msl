@@ -711,7 +711,8 @@ static inline float sharpemu_trig_turns_f32(float value, bool cosine)
         return turns;
     }
 
-    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);
+    if (isnan(turns)) return turns;
+    return cosine ? fast::cos(turns * 6.2831853071795862f) : fast::sin(turns * 6.2831853071795862f);
 }
 
 // V_LOG_F32 (upstream's EmitLog2F32, bit for bit): the exponent plus a degree-nine polynomial

@@ -61,9 +61,10 @@ public sealed class Gen5MslBranchlessValuesTests
     {
         var fixture = new Gen5ComputeFixture($"branchless-{name}", Program(opcode), 8, 2 * Lanes * 4);
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, Lanes, Lanes);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var branchless, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var branchless, out var error,
+            new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var branching, out error,
-            new Gen5MslCodegenOptions { BranchlessValues = false }), error);
+            new Gen5MslCodegenOptions { BranchlessValues = false, NativeFloatEdges = false }), error);
         var helper = name is "v_min_f32" or "v_max_f32" ? $"sharpemu_f{name[2..5]}_f32(" : "sharpemu_pick(";
         Assert.Contains(helper, Body(branchless.Source), StringComparison.Ordinal);
         Assert.DoesNotContain("sharpemu_pick(", Body(branching.Source), StringComparison.Ordinal);

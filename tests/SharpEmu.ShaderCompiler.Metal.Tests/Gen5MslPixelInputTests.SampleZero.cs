@@ -199,8 +199,9 @@ public sealed partial class Gen5MslPixelInputTests
     [InlineData("position", "0FF68EA9CBA5F76D318F408BD9FBA479C484B1094515F59EACA0CB1A3EB15D41")]
     public void WithoutState_SourceIsByteIdentical(string program, string expectedDigest)
     {
-        // The digests are of the wave form, which none of these programs needs (Gen5SingleLaneAnalysis).
-        var ballots = new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false };
+        // The digests are of the wave form, which none of these programs needs (Gen5SingleLaneAnalysis),
+        // and of the guest's float rules in the shared prelude.
+        var ballots = new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false, NativeFloatEdges = false };
         var shader = program switch
         {
             "persp-sample" => Compile(InterpolateAttributeZero, PerspSample, cntl: [0], supportsPerVertex: false, options: ballots),

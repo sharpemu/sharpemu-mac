@@ -218,6 +218,23 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS=0 keeps the previous forms.</summary>
     public bool CheapFloatWrappers { get; init; } = true;
 
+    /// <summary>Leaves out what the GPU does by itself around the f32 instructions. In every stage: V_RCP and V_EXP_F32 without a
+    /// flush of the operand and the result, and V_CVT_U32_F32 without a clamp, give the same bits for all 2^32 inputs;
+    /// V_RSQ and V_FRACT_F32 as well but for the bits of a NaN; the sine and cosine of a turn are the fast forms (two of 2.1
+    /// billion differ). Compute programs and pixel programs without a depth export, the ones
+    /// <see cref="FuseLegacyMultiplyAdd"/> applies to, also take
+    /// <list type="bullet">
+    /// <item>V_LOG_F32 as the native log2: exact for powers of two, within one ulp for all but 0.02 % of the inputs and four for
+    /// those, against the guest's polynomial;</item>
+    /// <item>V_SQRT_F32 as the fast form and one Newton step: exact for squares, within two ulp for all;</item>
+    /// <item>V_MIN, V_MAX, V_MIN3, V_MAX3 and V_MED3_F32 with two constants as fmin and fmax, while FLOAT_MODE flushes f32 input
+    /// denormals: a NaN still gives the other operand, but either zero may come out of two, and a denormal may stay one;</item>
+    /// <item>V_CVT_PKRTZ_F16_F32 with halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
+    /// <item>an output scale without the positive zero it makes of a negative one.</item>
+    /// </list>
+    /// SHARPEMU_MSL_NATIVE_FLOAT_EDGES=0 emits the guest's rules around each.</summary>
+    public bool NativeFloatEdges { get; init; } = true;
+
     /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
     /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
     /// and the range check of a V# in scalar registers. With ?: and &amp;&amp; in place Metal keeps each as branches. The results
@@ -570,6 +587,7 @@ public sealed record Gen5MslCodegenOptions(
             Environment.GetEnvironmentVariable("SHARPEMU_MSL_BUFFER_WORD_CONSTANT_LIMIT"), out var constantLimit)
                 ? Math.Max(constantLimit, 0) : Gen5MslTranslator.BufferWordConstantInstructionLimit,
         CheapFloatWrappers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_CHEAP_FLOAT_WRAPPERS") != "0",
+        NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
         WaveUniformValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_UNIFORM") != "0",

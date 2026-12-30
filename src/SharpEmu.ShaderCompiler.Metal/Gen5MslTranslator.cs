@@ -60,7 +60,7 @@ public static partial class Gen5MslTranslator
         source.AppendLine();
         CompilationContext.AppendLeadingPreludes(source, preludes, outOfLineDeviceAddresses, options.DeviceFallbackCalls);
         CompilationContext.AppendTrailingPreludes(source, preludes, options.BranchlessDwordLoads, options.CheapFloatWrappers,
-            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses);
+            options.DeviceFallbackCalls, options.FloatBvhBoxes, outOfLineDeviceAddresses, options.NativeFloatEdges);
         return source.ToString();
     }
 
@@ -399,9 +399,10 @@ public static partial class Gen5MslTranslator
 
         // Where a program may trade the guest's rounding for speed: nothing it computes is a position or a
         // depth that another program must reproduce bit for bit.
-        private bool FusesLegacyMultiplyAdd => _options.FuseLegacyMultiplyAdd &&
-            ((_stage == Gen5MslStage.Compute && _request.Tessellation is null) ||
-             (_stage == Gen5MslStage.Pixel && !_pixelDepthExport));
+        private bool TradesExactFloats =>
+            (_stage == Gen5MslStage.Compute && _request.Tessellation is null) || (_stage == Gen5MslStage.Pixel && !_pixelDepthExport);
+
+        private bool FusesLegacyMultiplyAdd => _options.FuseLegacyMultiplyAdd && TradesExactFloats;
         private readonly bool _pixelStencilExport;
         private readonly bool _pixelSampleMaskExport;
         private readonly Gen5ColorExportFormat? _mrtzFormat;
@@ -1221,7 +1222,7 @@ public static partial class Gen5MslTranslator
             EmitShaderCallPrelude(source);
 
             AppendTrailingPreludes(source, preludes, _options.BranchlessDwordLoads, _options.CheapFloatWrappers,
-                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses);
+                _usesCoherentDeviceFallbackCalls, _options.FloatBvhBoxes, _outOfLineDeviceAddresses, _options.NativeFloatEdges);
             if (UsesMipStatisticsConstant)
             {
                 source.AppendLine(
@@ -1987,7 +1988,8 @@ public static partial class Gen5MslTranslator
             AppendTrailingPreludes(source, preludes, branchlessDwordLoads, exponentDenormalFlush: false);
 
         internal static void AppendTrailingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool branchlessDwordLoads,
-            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false)
+            bool exponentDenormalFlush, bool deviceFallbackCalls = false, bool floatBvhBoxes = true, bool outOfLineDeviceAddresses = false,
+            bool nativeFloatEdges = false)
         {
             var dwordLoads = branchlessDwordLoads ? "dword_loads_branchless" : "dword_loads_checked";
             source.Append(MslTemplates.Render(
@@ -2000,6 +2002,12 @@ public static partial class Gen5MslTranslator
                     : "    uint bits = as_type<uint>(value);\n" +
                       "    uint magnitude = bits & 0x7FFFFFFFu;\n" +
                       "    return magnitude != 0u && magnitude < 0x00800000u ? as_type<float>(bits & 0x80000000u) : value;"),
+                // Within one turn the fast forms give the precise ones' bits (two of 2.1 billion sines differ), without their
+                // reduction of large arguments. Of a NaN they make a 0.
+                ("turn_functions", nativeFloatEdges
+                    ? "    if (isnan(turns)) return turns;\n" +
+                      "    return cosine ? fast::cos(turns * 6.2831853071795862f) : fast::sin(turns * 6.2831853071795862f);"
+                    : "    return cosine ? cos(turns * 6.2831853071795862f) : sin(turns * 6.2831853071795862f);"),
                 ("ballot_return", (preludes & Gen5MslPreludes.RealWaveLanes) != 0
                     ? "(uint)(uint64_t)simd_ballot(value)"
                     : "value ? 1u : 0u"),

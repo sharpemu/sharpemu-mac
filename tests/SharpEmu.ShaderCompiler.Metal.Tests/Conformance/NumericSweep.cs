@@ -16,6 +16,9 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests.Conformance;
 /// </summary>
 internal static class NumericSweep
 {
+    // What the sweeps are held against is the guest's arithmetic, not the GPU's own handling of zeros, denormals and log2.
+    private static readonly Gen5MslCodegenOptions GuestRules = Gen5MslCodegenOptions.FromEnvironment with { NativeFloatEdges = false };
+
     private const int Wave = 64;
     // v_fract_f32_e32 v7, v1: a table row the placeholder program is assembled with.
     private const uint Placeholder = 0x7E0E4101;
@@ -56,7 +59,7 @@ internal static class NumericSweep
                 ieeeMode: mode.Ieee, floatMode: mode.FloatMode, dx10Clamp: mode.Dx10Clamp);
         }
 
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, GuestRules), error);
         Assert.True(MetalNative.TryCompileLibrary(shader!.Source, out var library, out error), error + shader.Source);
         var results = new uint[a.Count];
         var buffer = new byte[Wave * ConformancePrograms.LaneBytes];
@@ -89,7 +92,7 @@ internal static class NumericSweep
     public static string Source(uint[] instruction)
     {
         var request = ConformanceRunner.Request(Assemble(instruction), Wave, AluMode.Default);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, GuestRules), error);
         return shader!.Source;
     }
 

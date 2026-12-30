@@ -91,11 +91,12 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
         StoreScalarResourceBase: 8,
         StoreBackingBytes: 4 * Lanes * sizeof(uint));
 
-    private static Gen5MslShader Compile(uint[] operation, uint floatMode, bool native)
+    private static Gen5MslShader Compile(uint[] operation, uint floatMode, bool native, bool plain = false)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes, floatMode: floatMode);
         Assert.True(
-            Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions(NativeFloatMinMax: native)),
+            Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error,
+                new Gen5MslCodegenOptions(NativeFloatMinMax: native) { NativeFloatEdges = plain }),
             error);
         return shader;
     }
@@ -162,6 +163,172 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
         }
     }
 
+    // Gen5MslCodegenOptions.NativeFloatEdges: fmin and fmax alone. The number, the NaN that is left and the choice against a
+    // NaN are the helpers'; only which of two zeros, and what becomes of a denormal, may differ, and that not in a program that
+    // keeps its denormals.
+    [Theory]
+    [MemberData(nameof(Variants))]
+    public void PlainMinMaxDiffersOnlyInZerosAndDenormals(string assembly, uint[] operation)
+    {
+        var plainFlushing = Compile(operation, ShaderCompileRequest.DefaultFloatMode, native: true, plain: true);
+        var keepsRules = assembly is "v_med3_f32 v4, v1, v2, v3";
+        var body = plainFlushing.Source.Split("kernel void")[1];
+        Assert.Equal(!keepsRules, body.Contains("fmin(", StringComparison.Ordinal) || body.Contains("fmax(", StringComparison.Ordinal));
+        Assert.Equal(keepsRules, body.Contains("& 0x7F800000u) == 0u", StringComparison.Ordinal));
+        Assert.Equal(Compile(operation, 0xF0u, native: true).Source.Split("kernel void")[1],
+            Compile(operation, 0xF0u, native: true, plain: true).Source.Split("kernel void")[1]);
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            output.WriteLine("Numerical execution requires the exclusive Metal device gate.");
+            return;
+        }
+
+        Assert.True(MetalNative.IsAvailable, "The required execution gate needs a Metal device.");
+        var helper = Compile(operation, ShaderCompileRequest.DefaultFloatMode, native: false);
+        for (var run = 0; run < (assembly.Contains("3_f32", StringComparison.Ordinal) ? Values.Length : 1); run++)
+        {
+            var buffer = new byte[4 * Lanes * sizeof(uint)];
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(lane * 4), Values[lane % Values.Length]);
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan((Lanes + lane) * 4), Values[lane / Values.Length]);
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan((2 * Lanes + lane) * 4), Values[(run + lane) % Values.Length]);
+            }
+
+            var expected = Execute(helper, buffer);
+            var actual = Execute(plainFlushing, buffer);
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                var want = BinaryPrimitives.ReadUInt32LittleEndian(expected.AsSpan((3 * Lanes + lane) * 4));
+                var got = BinaryPrimitives.ReadUInt32LittleEndian(actual.AsSpan((3 * Lanes + lane) * 4));
+                Assert.True(
+                    want == got || (IsNaN(want) && IsNaN(got)) || ((want & 0x7F800000u) == 0 && (got & 0x7F800000u) == 0),
+                    $"{assembly} a=0x{Values[lane % Values.Length]:X8} b=0x{Values[lane / Values.Length]:X8} " +
+                    $"c=0x{Values[(run + lane) % Values.Length]:X8}: helper 0x{want:X8}, plain 0x{got:X8}");
+            }
+        }
+    }
+
+    private const int Bits = -1;
+
+    public static readonly TheoryData<string, uint[], int> Functions = new()
+    {
+        { "v_rcp_f32 v4, v1", [0x7E085501u], 0 },
+        { "v_rsq_f32 v4, v1", [0x7E085D01u], 0 },
+        { "v_sqrt_f32 v4, v1", [0x7E086701u], 2 },
+        { "v_exp_f32 v4, v1", [0x7E084B01u], 0 },
+        { "v_log_f32 v4, v1", [0x7E084F01u], 4 },
+        { "v_fract_f32 v4, v1", [0x7E084101u], 0 },
+        { "v_sin_f32 v4, v1", [0x7E086B01u], 1 },
+        { "v_cos_f32 v4, v1", [0x7E086D01u], 1 },
+        { "v_cvt_u32_f32 v4, v1", [0x7E080F01u], Bits },
+        // There and back is not a rounding toward zero: a negative number comes back as 0, a large one as the limit.
+        { "v_cvt_u32_f32 v4, v1; v_cvt_f32_u32 v4, v4", [0x7E080F01u, 0x7E080D04u], Bits },
+    };
+
+    // The same switch around the functions: the bits of the guarded form for every input but for which NaN it is, a log2 within
+    // four ulp of the guest's and exact for a power of two, a square root within two and exact for a square. A sweep of all
+    // 2^32 inputs on an M4 gave the same.
+    [Theory]
+    [MemberData(nameof(Functions))]
+    public void PlainFunctionsGiveTheGuardedResults(string assembly, uint[] operation, int ulps)
+    {
+        var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error, new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
+        var body = plain.Source.Split("kernel void")[1];
+        Assert.DoesNotContain("sharpemu_flush_f32_denorm(", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("sharpemu_log2_f32(", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("sharpemu_pick(isnan(", body, StringComparison.Ordinal);
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            output.WriteLine("Numerical execution requires the exclusive Metal device gate.");
+            return;
+        }
+
+        Assert.True(MetalNative.IsAvailable, "The required execution gate needs a Metal device.");
+        var state = 0x12345678u;
+        for (var run = 0; run < 16; run++)
+        {
+            var buffer = new byte[4 * Lanes * sizeof(uint)];
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                state = state * 1664525u + 1013904223u;
+                // Special values, every power of two, then numbers of every exponent and sign, and small ones around exp2's range.
+                var input = run == 0 && lane < Values.Length ? Values[lane]
+                    : run == 0 && lane is >= 256 and < 510 ? (uint)(lane - 255) << 23
+                    : run == 0 && lane >= 512 ? BitConverter.SingleToUInt32Bits((lane - 511) * (lane - 511))
+                    : run == 1 ? BitConverter.SingleToUInt32Bits((lane + 512) * (lane + 512))
+                    : run % 2 == 0 ? state : BitConverter.SingleToUInt32Bits((int)state / 2147483648f * 160f);
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(lane * 4), input);
+            }
+
+            var expected = Execute(guarded, buffer);
+            var actual = Execute(plain, buffer);
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                var want = BinaryPrimitives.ReadUInt32LittleEndian(expected.AsSpan((3 * Lanes + lane) * 4));
+                var got = BinaryPrimitives.ReadUInt32LittleEndian(actual.AsSpan((3 * Lanes + lane) * 4));
+                var distance = (want ^ got) >> 31 != 0 ? long.MaxValue : Math.Abs((long)(want & 0x7FFFFFFFu) - (got & 0x7FFFFFFFu));
+                var exact = (BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(lane * 4)) & 0x7FFFFFu) == 0 && ulps == 4 ||
+                    run is 0 or 1 && (run == 1 || lane >= 512) && ulps == 2;
+                Assert.True(
+                    want == got || (ulps != Bits && IsNaN(want) && IsNaN(got)) || (distance <= ulps && !exact),
+                    $"{assembly} input=0x{BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(lane * 4)):X8}: guarded 0x{want:X8}, plain 0x{got:X8}");
+            }
+        }
+    }
+
+    // Two halves packed toward zero: a normal one is the guarded form's, a smaller one within its last step.
+    [Fact]
+    public void PackedHalvesDifferOnlyBelowTheNormals()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            output.WriteLine("Numerical execution requires the exclusive Metal device gate.");
+            return;
+        }
+
+        uint[] operation = [0x5E080501u]; // v_cvt_pkrtz_f16_f32 v4, v1, v2
+        var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var plain, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var guarded, out error, new Gen5MslCodegenOptions { NativeFloatEdges = false }), error);
+        Assert.Contains("isfinite(", plain.Source.Split("kernel void")[1], StringComparison.Ordinal);
+        var state = 0x12345678u;
+        for (var run = 0; run < 8; run++)
+        {
+            var buffer = new byte[4 * Lanes * sizeof(uint)];
+            for (var lane = 0; lane < 2 * Lanes; lane++)
+            {
+                state = state * 1664525u + 1013904223u;
+                // Special values, then numbers around the halves' range: exponents 2^-26 to 2^17.
+                BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(lane * 4),
+                    run == 0 && lane < Values.Length ? Values[lane] : run == 0 && lane == Values.Length ? 0x477FF000u
+                        : (state & 0x807FFFFFu) | ((101 + ((state >> 23) % 44)) << 23));
+            }
+
+            var expected = Execute(guarded, buffer);
+            var actual = Execute(plain, buffer);
+            for (var half = 0; half < 2 * Lanes; half++)
+            {
+                var at = 3 * Lanes * 4 + (half * 2);
+                var want = BinaryPrimitives.ReadUInt16LittleEndian(expected.AsSpan(at));
+                var got = BinaryPrimitives.ReadUInt16LittleEndian(actual.AsSpan(at));
+                Assert.True(
+                    want == got || (Half.IsNaN(BitConverter.UInt16BitsToHalf(want)) && Half.IsNaN(BitConverter.UInt16BitsToHalf(got))) ||
+                    ((want & 0x7C00) == 0 && Math.Abs(want - got) <= 1),
+                    $"half {half}: guarded 0x{want:X4}, plain 0x{got:X4}");
+            }
+        }
+    }
+
+    // A position another program must reproduce keeps the guest's log2.
+    [Fact]
+    public void AVertexProgramKeepsTheGuestsLogarithm() =>
+        Assert.DoesNotContain("fast::log2(", Gen5ComputeFixtures.CompileVertexOrThrow(options: new Gen5MslCodegenOptions()).Source, StringComparison.Ordinal);
+
+    private static bool IsNaN(uint bits) => (bits & 0x7FFFFFFFu) > 0x7F800000u;
+
     public static readonly TheoryData<string, uint[]> Reciprocals = new()
     {
         { "v_rcp_f32 v4, v1", [0x7E085501u] },
@@ -187,8 +354,8 @@ public sealed class MslNativeMinMaxSweepTests(ITestOutputHelper output)
         foreach (var floatMode in new[] { ShaderCompileRequest.DefaultFloatMode, 0xF0u })
         {
             var request = Gen5ComputeFixtures.CreateComputeRequest(Fixture(operation), localSizeX: Lanes, floatMode: floatMode);
-            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var fast, out var error, new Gen5MslCodegenOptions(FastReciprocals: true)), error);
-            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var precise, out error, new Gen5MslCodegenOptions(FastReciprocals: false)), error);
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var fast, out var error, new Gen5MslCodegenOptions(FastReciprocals: true) { NativeFloatEdges = false }), error);
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var precise, out error, new Gen5MslCodegenOptions(FastReciprocals: false) { NativeFloatEdges = false }), error);
             var squareRoot = assembly.StartsWith("v_sqrt", StringComparison.Ordinal);
             if (squareRoot)
                 Assert.DoesNotContain("fast::sqrt(", fast.Source.Split("kernel void")[1], StringComparison.Ordinal);
