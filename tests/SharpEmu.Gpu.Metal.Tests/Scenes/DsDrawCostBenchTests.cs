@@ -32,8 +32,16 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
     private const int Passes = 12;
     private const int TargetSets = 3;
     private const int Meshes = 24;
-    private const int Materials = 48;
-    private const int SampledTextures = 32;
+
+    // SHARPEMU_DS_DRAW_BENCH_MATERIALS, _TEXTURES, _PROGRAMS: how many different material tables, sampled textures,
+    // vertex and pixel programs (of each attachment count) the streams go through: a frame's working set.
+    private static int Size(string name, int fallback) =>
+        int.TryParse(Environment.GetEnvironmentVariable($"SHARPEMU_DS_DRAW_BENCH_{name}"), out var value) && value > 0 ? value : fallback;
+
+    private static readonly int Materials = Size("MATERIALS", 48);
+    private static readonly int SampledTextures = Size("TEXTURES", 32);
+    private static readonly int VertexPrograms = Size("PROGRAMS", 3);
+    private static readonly int PixelPrograms = Size("PROGRAMS", 4);
     private const int ArrayTextures = 4;
     private const int StorageImages = 16;
 
@@ -262,7 +270,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
     {
         var path = Environment.GetEnvironmentVariable("SHARPEMU_DS_DRAW_BENCH_OUTPUT");
         if (path is null) return;
-        Measure(path, shardBench: false);
+        BackgroundLoad.OnPerformanceThread("bench recorder", () => Measure(path, shardBench: false));
     }
 
     // SHARPEMU_DS_SHARD_BENCH_OUTPUT=<path>: the resolver alone, as N independent shards on N threads (RunShardBench).
@@ -349,9 +357,9 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
 
         var meshes = Enumerable.Range(0, Meshes).Select(mesh => Mesh(mesh)).ToArray();
 
-        var vertexPrograms = Enumerable.Range(0, 3).Select(count => rig.Program(WithNops(TableVertex, count))).ToArray();
+        var vertexPrograms = Enumerable.Range(0, VertexPrograms).Select(count => rig.Program(WithNops(TableVertex, count))).ToArray();
         var pixelPrograms = new[] { 5, 6 }.Select(attachments =>
-            Enumerable.Range(0, 4).Select(count => rig.Program(WithNops(TablePixel(attachments), count))).ToArray()).ToArray();
+            Enumerable.Range(0, PixelPrograms).Select(count => rig.Program(WithNops(TablePixel(attachments), count))).ToArray()).ToArray();
 
         // One draw as DrawStream records it: a pass's first draw (or a submission's) sets the targets and depth.
         void EmitDraw(ScenePm4 pm4, int draw, int pass, bool fullState, (ulong table, ulong indices, ulong arguments) mesh, ulong material,
@@ -363,7 +371,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             uint[] pixelData = [Descriptors.Lo(material), Descriptors.Hi(material), 0, 0,
                 .. Descriptors.Buffer(pixelConstantsAt != 0 ? pixelConstantsAt : pixelConstants, 16, 2)];
             var vertexProgram = vertexPrograms[(draw / 3) % vertexPrograms.Length];
-            var pixelProgram = pixelPrograms[attachments - 5][(draw / 2) % 4];
+            var pixelProgram = pixelPrograms[attachments - 5][(draw / 2) % PixelPrograms];
             SceneState state;
             var rebound = !fullState && rebind != 0 && draw % rebind == rebind - 1;
             if (fullState || rebound)
@@ -422,7 +430,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 uint[] vertexData = [Descriptors.Lo(mesh.table), Descriptors.Hi(mesh.table), 0, 0, .. Descriptors.Buffer(objectConstants, 16, 4)];
                 uint[] pixelData = [Descriptors.Lo(material), Descriptors.Hi(material), 0, 0, .. Descriptors.Buffer(pixelConstants, 16, 2)];
                 var vertexProgram = vertexPrograms[(draw / 3) % vertexPrograms.Length];
-                var pixelProgram = pixelPrograms[attachments - 5][(draw / 2) % 4];
+                var pixelProgram = pixelPrograms[attachments - 5][(draw / 2) % PixelPrograms];
                 SceneState state;
                 var rebound = draw % passLength != 0 && rebind != 0 && draw % rebind == rebind - 1;
                 if (draw % passLength == 0 || rebound)
@@ -898,6 +906,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             return (streams, written, churn, wordChurn, [.. keyChurn]);
         }
 
+        using var load = new BackgroundLoad(Setting("SPIN_THREADS", 0), Setting("MEM_THREADS", 0));
         var phases = Enum.GetValues<RenderPhaseProfile.Phase>().Where(phase => phase != RenderPhaseProfile.Phase.Count).ToArray();
         var profiling = RenderPhaseProfile.Enabled;
         var results = new List<object>();
@@ -962,6 +971,8 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             var wall = new List<double>();
             var cpu = new List<double>();
             var instructions = new List<double>();
+            var cycles = new List<double>();
+            var clocks = new List<double>();
             var phaseTotals = new Dictionary<string, double>();
             long allocated = 0;
             long allAllocated = 0;
@@ -1075,7 +1086,9 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
 
                 var elapsed = Stopwatch.GetTimestamp() - started;
                 var cpuElapsed = ThreadCpuNanoseconds() - cpuStarted;
-                var instructionsElapsed = GameDispatchCostBenchTests.ThreadCounts().Instructions - countsBefore.Instructions;
+                var countsAfter = GameDispatchCostBenchTests.ThreadCounts();
+                var instructionsElapsed = countsAfter.Instructions - countsBefore.Instructions;
+                var cyclesElapsed = countsAfter.Cycles - countsBefore.Cycles;
                 var roundAllocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
                 var roundAll = GC.GetTotalAllocatedBytes(precise: false) - allBefore;
                 var roundCollections = GC.CollectionCount(0) - collectionsBefore;
@@ -1086,6 +1099,8 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 wall.Add(elapsed * 1e6 / Stopwatch.Frequency / items);
                 cpu.Add(cpuElapsed / 1e3 / items);
                 instructions.Add(instructionsElapsed / (double)items);
+                cycles.Add(cyclesElapsed / (double)items);
+                clocks.Add(cyclesElapsed / (double)cpuElapsed);
                 allocated += roundAllocated;
                 allAllocated += roundAll;
                 collections += roundCollections;
@@ -1129,6 +1144,8 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             wall.Sort();
             cpu.Sort();
             instructions.Sort();
+            cycles.Sort();
+            clocks.Sort();
             var unit = variation == Variation.Dispatches ? "dispatch" : "draw";
             Output.WriteLine($"{variation}: wall median {wall[wall.Count / 2]:F2} us/{unit}, p25 {wall[wall.Count / 4]:F2}; " +
                 $"thread cpu median {cpu[cpu.Count / 2]:F2}, p25 {cpu[cpu.Count / 4]:F2}; instructions median {instructions[instructions.Count / 2]:F0}, p25 {instructions[instructions.Count / 4]:F0}; {allocated / (double)(rounds * items):F0} B/{unit} (all threads {allAllocated / (double)(rounds * items):F0}), " +
@@ -1147,6 +1164,9 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 cpuP25Microseconds = cpu[cpu.Count / 4],
                 instructionsMedian = instructions[instructions.Count / 2],
                 instructionsP25 = instructions[instructions.Count / 4],
+                cyclesMedian = cycles[cycles.Count / 2],
+                cyclesP25 = cycles[cycles.Count / 4],
+                gigahertzMedian = clocks[clocks.Count / 2],
                 allocatedBytesPerItem = allocated / (double)(rounds * items),
                 allThreadsAllocatedBytesPerItem = allAllocated / (double)(rounds * items),
                 gen0Collections = collections,
