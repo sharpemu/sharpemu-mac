@@ -1,0 +1,390 @@
+// ---- IMAGE_BVH_INTERSECT_RAY and IMAGE_BVH64_INTERSECT_RAY without calls and arrays ----
+// The results of sharpemu_bvh_intersect_ray (bvh_prelude.msl), bit for bit. A function that is not inlined, or an array a
+// loop indexes, costs a traversal a quarter of its speed even where neither ever runs: every thread gets the stack for it.
+// So one lookup finds the node, one box test takes both kinds of boxes, and the exact arithmetic walks registers.
+//
+// Boxes are decided in three steps. Planes rounded to nearest settle most nodes. A box that meets the ray in one plane (a
+// flat one, siblings that share a face, a box in the plane of the hit so far) is settled by the order of its own bounds and
+// by its exact entry. The rest, and rays the float unit does not take, are worked out with integers.
+
+// The four children's bounds, an axis at a time.
+struct Gen5BvhBounds
+{
+    float4 low_x;
+    float4 low_y;
+    float4 low_z;
+    float4 high_x;
+    float4 high_y;
+    float4 high_z;
+};
+
+// Two children in the order of their entries, as bits: an entry is +0 or positive. A child without a hit has the key
+// 0xFFFFFFFF and never moves ahead, so the exchanges are those of sharpemu_bvh_order, but for equal pointers.
+static inline void sharpemu_bvh4_order(thread uint& left, thread uint& left_key, thread uint& right, thread uint& right_key)
+{
+    bool exchange = right_key < left_key;
+    uint pointer = left;
+    uint key = left_key;
+    left = exchange ? right : pointer;
+    right = exchange ? pointer : right;
+    left_key = exchange ? right_key : key;
+    right_key = exchange ? key : right_key;
+}
+
+static inline void sharpemu_bvh4_sort(thread uint4& child, thread uint4& key)
+{
+    uint child_a = child.x, child_b = child.y, child_c = child.z, child_d = child.w;
+    uint key_a = key.x, key_b = key.y, key_c = key.z, key_d = key.w;
+    sharpemu_bvh4_order(child_a, key_a, child_c, key_c);
+    sharpemu_bvh4_order(child_b, key_b, child_d, key_d);
+    sharpemu_bvh4_order(child_a, key_a, child_b, key_b);
+    sharpemu_bvh4_order(child_c, key_c, child_d, key_d);
+    sharpemu_bvh4_order(child_b, key_b, child_c, key_c);
+    child = uint4(child_a, child_b, child_c, child_d);
+    key = uint4(key_a, key_b, key_c, key_d);
+}
+
+// The clipped entry of each child as bits, whether the child is hit, and whether both are certain.
+struct Gen5BvhEntries
+{
+    uint4 key;
+    bool4 hit;
+    bool settled;
+};
+
+// The rays of sharpemu_bvh_float_ray, and those along an axis: with an infinite inverse a plane is infinite with the sign of
+// its difference, or a NaN where that is zero, rounded or not.
+static inline bool sharpemu_bvh4_float_ray(uint3 origin, uint3 inv_dir)
+{
+    uint3 reach = inv_dir & 0x7FFFFFFFu;
+    return all(sharpemu_bvh_within(origin & 0x7FFFFFFFu, 0x30800000u, 0x71800000u)) && all(sharpemu_bvh_within(reach, 0x33800000u, 0x71800000u) || reach == 0x7F800000u);
+}
+
+// The decisions of sharpemu_bvh_rounded_box. A NaN entry or exit stays one through the clips and fails both comparisons, so
+// such a box is a miss, as there. An infinite entry is not less than any exit and settles no hit.
+static inline Gen5BvhEntries sharpemu_bvh4_rounded(Gen5BvhBounds bounds, float factor, float extent, float3 origin, float3 inv_dir)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    bool3 positive = inv_dir > 0.0f;
+    float4 near_x = (select(bounds.high_x, bounds.low_x, positive.x) - origin.x) * inv_dir.x;
+    float4 near_y = (select(bounds.high_y, bounds.low_y, positive.y) - origin.y) * inv_dir.y;
+    float4 near_z = (select(bounds.high_z, bounds.low_z, positive.z) - origin.z) * inv_dir.z;
+    float4 far_x = (select(bounds.low_x, bounds.high_x, positive.x) - origin.x) * inv_dir.x;
+    float4 far_y = (select(bounds.low_y, bounds.high_y, positive.y) - origin.y) * inv_dir.y;
+    float4 far_z = (select(bounds.low_z, bounds.high_z, positive.z) - origin.z) * inv_dir.z;
+    float4 key = fmax(fmax(near_x, near_y), near_z);
+    float4 exit = fmin(fmin(far_x, far_y), far_z);
+    key = select(key, float4(0.0f), key < 0.0f);
+    exit = select(exit, float4(extent), exit > extent);
+    Gen5BvhEntries entries;
+    entries.key = as_type<uint4>(fabs(key));
+    entries.hit = key < exit * (factor * (1.0f - sharpemu_bvh_room));
+    entries.settled = all(entries.hit == (key <= exit * (factor * (1.0f + sharpemu_bvh_room))));
+    return entries;
+}
+
+// One bound of the four children, 0 to 2 min.xyz and 3 to 5 max.xyz. A float32 node's second unit is at next.
+static inline float4 sharpemu_bvh4_component(device const uint4* unit, device const uint4* next, bool wide, uint component)
+{
+    if (wide)
+    {
+        device const float* low = (device const float*)(unit + 1) + component;
+        device const float* high = (device const float*)next + component;
+        return float4(low[0], low[6], high[0], high[6]);
+    }
+    device const half* bound = (device const half*)(unit + 1) + component;
+    return float4(half4(bound[0], bound[6], bound[12], bound[18]));
+}
+
+// The nodes the rounded planes leave open, for a ray and an extent the rounded planes take. With near and far the plane of an
+// axis before and behind, a box is hit where every near plane is at most every far one, grown. Of one axis that is the order
+// of the box's own bounds, whatever the rounding: both planes take the same two operations, which keep order. Between two
+// axes the room of sharpemu_bvh_rounded_box decides, as there; the near planes are exact here, which only leaves more of it.
+// The extent and the children's order take the exact entries. settled is false where a box is open between two axes.
+// An axis at a time, with the bounds read again: what this keeps, it keeps from every trip of the traversal.
+static inline Gen5BvhEntries sharpemu_bvh4_close(device const uint4* unit, device const uint4* next, bool wide, float factor, float extent, float3 origin, float3 inv_dir)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    bool4 ordered = bool4(true);
+    float4 near_x = 0.0f, near_y = 0.0f, near_z = 0.0f;
+    float4 far_x = 0.0f, far_y = 0.0f, far_z = 0.0f;
+#pragma clang loop unroll(disable)
+    for (uint axis = 0u; axis < 3u; axis++)
+    {
+        float4 low = sharpemu_bvh4_component(unit, next, wide, axis);
+        float4 high = sharpemu_bvh4_component(unit, next, wide, axis + 3u);
+        // Equal bits or less: of two subnormal bounds the float unit cannot tell the order.
+        ordered = ordered && (low < high || as_type<uint4>(low) == as_type<uint4>(high));
+        bool positive = inv_dir.x > 0.0f;
+        float side = positive ? 1.0f : -1.0f;
+        float start = origin.x * side;
+        float reach = fabs(inv_dir.x);
+        near_x = near_y;
+        near_y = near_z;
+        near_z = sharpemu_bvh_float_plane(sharpemu_bvh_bound(as_type<uint4>(positive ? low : high)), start, side, reach);
+        far_x = far_y;
+        far_y = far_z;
+        far_z = ((positive ? high : low) * side - start) * reach;
+        origin = origin.yzx;
+        inv_dir = inv_dir.yzx;
+    }
+    float inside = factor * (1.0f - sharpemu_bvh_room);
+    float4 near_xy = fmax(near_x, near_y);
+    float4 first = fmax(near_xy, near_z);
+    float4 last = fmin(fmin(far_x, far_y), far_z);
+    first = select(first, float4(0.0f), first < 0.0f);
+    bool4 miss = !(first <= select(last, float4(extent), last > extent) * (factor * (1.0f + sharpemu_bvh_room)));
+    bool4 through = ordered && fmax(fmax(near_y, near_z), 0.0f) < far_x * inside && fmax(fmax(near_x, near_z), 0.0f) < far_y * inside &&
+        fmax(near_xy, 0.0f) < far_z * inside;
+    Gen5BvhEntries entries;
+    entries.key = as_type<uint4>(fabs(first));
+    entries.hit = !miss && first <= extent * factor;
+    entries.settled = all(miss || through);
+    return entries;
+}
+
+// sharpemu_bvh_box_exact, a bound at a time: this runs seldom, and four children side by side would take registers from every
+// trip of the traversal. A float32 node's second unit is at next. The keys come in from the right, child by child.
+static inline Gen5BvhEntries sharpemu_bvh4_exact(device const uint4* unit, device const uint4* next, bool wide, uint grow, uint extent, uint3 origin, uint3 inv_dir)
+{
+    Gen5BvhEntries entries;
+    entries.key = uint4(0u);
+    entries.hit = bool4(false);
+    entries.settled = true;
+    uint enter = 0u;
+    uint leave = 0u;
+    // Whether every plane of that side so far was a NaN.
+    uint2 span = uint2(0x7FC00000u, 0x7FC00000u);
+#pragma clang loop unroll(disable)
+    for (uint slot = 0u; slot < 24u; slot++)
+    {
+        uint component = slot % 6u;
+        uint bits;
+        if (wide)
+        {
+            bits = ((device const uint*)(slot < 12u ? unit + 1 : next))[slot < 12u ? slot : slot - 12u];
+        }
+        else
+        {
+            bits = as_type<uint>(float(((device const half*)(unit + 1))[slot]));
+        }
+        uint plane = sharpemu_bvh_box_plane(bits, origin.x, inv_dir.x);
+        // The low bounds of a direction that is not negative are before.
+        bool before = sharpemu_bvh_not_negative_bits(inv_dir.x) == (component < 3u);
+        enter = before ? sharpemu_bvh_max_bits(span.x, plane) : span.x;
+        leave = before ? span.y : sharpemu_bvh_min_bits(span.y, plane);
+        span = uint2(enter, leave);
+        origin = origin.yzx;
+        inv_dir = inv_dir.yzx;
+        if (component == 5u)
+        {
+            bool number = !sharpemu_bvh_nan_bits(enter) && !sharpemu_bvh_nan_bits(leave);
+            enter = sharpemu_bvh_max_bits(enter, 0u);
+            leave = sharpemu_bvh_grow_bits(sharpemu_bvh_min_bits(leave, extent), grow);
+            entries.key = uint4(entries.key.yzw, enter);
+            entries.hit = bool4(entries.hit.yzw, number && !sharpemu_bvh_nan_bits(leave) && !sharpemu_bvh_less_bits(leave, enter));
+            span = uint2(0x7FC00000u, 0x7FC00000u);
+        }
+    }
+    return entries;
+}
+
+// The bounds of a box node: float32, or halves packed low half first, which widen exactly but for a NaN's payload.
+static inline Gen5BvhBounds sharpemu_bvh4_bounds(device const uint4* unit, device const uint4* next, bool wide)
+{
+    Gen5BvhBounds bounds;
+    if (wide)
+    {
+        float4 bound0 = as_type<float4>(unit[1]), bound1 = as_type<float4>(unit[2]), bound2 = as_type<float4>(unit[3]);
+        float4 bound3 = as_type<float4>(next[0]), bound4 = as_type<float4>(next[1]), bound5 = as_type<float4>(next[2]);
+        bounds.low_x = float4(bound0.x, bound1.z, bound3.x, bound4.z);
+        bounds.low_y = float4(bound0.y, bound1.w, bound3.y, bound4.w);
+        bounds.low_z = float4(bound0.z, bound2.x, bound3.z, bound5.x);
+        bounds.high_x = float4(bound0.w, bound2.y, bound3.w, bound5.y);
+        bounds.high_y = float4(bound1.x, bound2.z, bound4.x, bound5.z);
+        bounds.high_z = float4(bound1.y, bound2.w, bound4.y, bound5.w);
+    }
+    else
+    {
+        half4 bound0 = as_type<half4>(unit[1].xy), bound1 = as_type<half4>(unit[1].zw), bound2 = as_type<half4>(unit[2].xy);
+        half4 bound3 = as_type<half4>(unit[2].zw), bound4 = as_type<half4>(unit[3].xy), bound5 = as_type<half4>(unit[3].zw);
+        bounds.low_x = float4(half4(bound0.x, bound1.z, bound3.x, bound4.z));
+        bounds.low_y = float4(half4(bound0.y, bound1.w, bound3.y, bound4.w));
+        bounds.low_z = float4(half4(bound0.z, bound2.x, bound3.z, bound5.x));
+        bounds.high_x = float4(half4(bound0.w, bound2.y, bound3.w, bound5.y));
+        bounds.high_y = float4(half4(bound1.x, bound2.z, bound4.x, bound5.z));
+        bounds.high_z = float4(half4(bound1.y, bound2.w, bound4.y, bound5.w));
+    }
+    return bounds;
+}
+
+// The four children of a box node, each its pointer or 0xFFFFFFFF, in the order the descriptor asks for.
+static inline uint4 sharpemu_bvh4_boxes(device const uint4* unit, device const uint4* next, bool wide, uint grow, bool sort, float extent, float3 origin, float3 inv_dir)
+{
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+    uint4 pointers = unit[0];
+    Gen5BvhBounds bounds = sharpemu_bvh4_bounds(unit, next, wide);
+    float factor = 1.0f + float(grow) * 0x1p-24f;
+    bool float_ray = sharpemu_bvh4_float_ray(as_type<uint3>(origin), as_type<uint3>(inv_dir)) && sharpemu_bvh_float_extent(extent);
+    Gen5BvhEntries entries = sharpemu_bvh4_rounded(bounds, factor, extent, origin, inv_dir);
+    bool final = false;
+    while (true)
+    {
+        uint4 child = select(uint4(0xFFFFFFFFu), pointers, entries.hit);
+        bool settled = entries.settled && float_ray;
+        if (sort)
+        {
+            uint4 key = select(entries.key, uint4(0xFFFFFFFFu), child == 0xFFFFFFFFu);
+            sharpemu_bvh4_sort(child, key);
+            // Neighbours are enough: the keys ascend. The NaN key of a child without a hit is not less than any.
+            settled = settled && all(!(as_type<float3>(key.xyz) > as_type<float3>(key.yzw) * (1.0f - sharpemu_bvh_room)));
+        }
+        if (settled || final)
+        {
+            return child;
+        }
+        final = true;
+        entries.settled = false;
+        if (float_ray)
+        {
+            entries = sharpemu_bvh4_close(unit, next, wide, factor, extent, origin, inv_dir);
+        }
+        if (!entries.settled)
+        {
+            entries = sharpemu_bvh4_exact(unit, next, wide, grow, as_type<uint>(extent), as_type<uint3>(origin), as_type<uint3>(inv_dir));
+        }
+    }
+}
+
+static inline uint4 sharpemu_bvh4_triangle(device const uint4* unit, uint type, bool barycentrics, float3 origin, float3 dir, float3 inv_dir)
+{
+#pragma METAL fp contract(off)
+    // The node's vertices a type names, nibble by nibble: (0, 1, 2), (1, 3, 2), (2, 3, 4) and (2, 4, 0).
+    device const packed_float3* vertex_of = (device const packed_float3*)unit;
+    const uint shift = type * 4u;
+    const float3 v_a = float3(vertex_of[(0x2210u >> shift) & 15u]) - origin;
+    const float3 v_b = float3(vertex_of[(0x4331u >> shift) & 15u]) - origin;
+    const float3 v_c = float3(vertex_of[(0x0422u >> shift) & 15u]) - origin;
+
+    // z is the dominant axis of the direction; x and y follow it cyclically and swap when it points down it.
+    const float3 abs_dir = abs(dir);
+    const bool along_x = abs_dir.x >= abs_dir.y && abs_dir.x >= abs_dir.z;
+    const bool along_y = !(abs_dir.x >= abs_dir.y) && abs_dir.y >= abs_dir.z;
+    const bool down = (along_x ? dir.x : (along_y ? dir.y : dir.z)) < 0.0f;
+    // Where x and y come from: each takes one of the two axes that are not z.
+    const bool3 from_x = bool3(!along_x && along_y == down, !along_x && along_y != down, along_x);
+    const bool3 from_y = bool3(!along_y && along_x != down, !along_y && along_x == down, along_y);
+    const float3 ray = select(select(float3(dir.z), float3(dir.y), from_y), float3(dir.x), from_x);
+    const float3 p_a = select(select(float3(v_a.z), float3(v_a.y), from_y), float3(v_a.x), from_x);
+    const float3 p_b = select(select(float3(v_b.z), float3(v_b.y), from_y), float3(v_b.x), from_x);
+    const float3 p_c = select(select(float3(v_c.z), float3(v_c.y), from_y), float3(v_c.x), from_x);
+    const float sz = along_x ? inv_dir.x : (along_y ? inv_dir.y : inv_dir.z);
+    const float2 shear = ray.xy * sz;
+    const float2 a = p_a.xy - shear * p_a.z;
+    const float2 b = p_b.xy - shear * p_b.z;
+    const float2 c = p_c.xy - shear * p_c.z;
+    const float ax = a.x;
+    const float ay = a.y;
+    const float bx = b.x;
+    const float by = b.y;
+    const float cx = c.x;
+    const float cy = c.y;
+    float u = cx * by - cy * bx;
+    float v = ax * cy - ay * cx;
+    float w = bx * ay - by * ax;
+
+    bool back = u < 0.0f || v < 0.0f || w < 0.0f;
+    bool front = u > 0.0f || v > 0.0f || w > 0.0f;
+    bool hit = !(back && front);
+    bool edge_a = u == 0.0f;
+    bool edge_b = v == 0.0f;
+    bool edge_c = w == 0.0f;
+    if (edge_a || edge_b || edge_c)
+    {
+        bool on_edge =
+            (edge_a && sharpemu_bvh_edge(bx, by, cx, cy)) ||
+            (edge_b && sharpemu_bvh_edge(cx, cy, ax, ay)) ||
+            (edge_c && sharpemu_bvh_edge(ax, ay, bx, by));
+        bool vertex_a = edge_b && edge_c;
+        bool vertex_b = edge_a && edge_c;
+        bool vertex_c = edge_a && edge_b;
+        bool on_vertex =
+            (vertex_a && sharpemu_bvh_vertex(ax, bx, cx)) ||
+            (vertex_b && sharpemu_bvh_vertex(bx, cx, ax)) ||
+            (vertex_c && sharpemu_bvh_vertex(cx, ax, bx));
+        hit = hit && on_edge && (!(vertex_a || vertex_b || vertex_c) || on_vertex);
+    }
+
+    float det = u + (v + w);
+    float az = sz * p_a.z;
+    float bz = sz * p_b.z;
+    float cz = sz * p_c.z;
+    float t = (u * az + v * bz) + w * cz;
+    // sign(det) * t < 0: the hit lies behind the origin.
+    hit = hit && !((det > 0.0f && t < 0.0f) || (det < 0.0f && t > 0.0f));
+
+    uint triangle_id = unit[3].w;
+    if (!hit)
+    {
+        return uint4(as_type<uint>(INFINITY), as_type<uint>(1.0f), barycentrics ? 0u : triangle_id, 0u);
+    }
+    if (!barycentrics)
+    {
+        return uint4(as_type<uint>(t), as_type<uint>(det), triangle_id, 1u);
+    }
+    // The selector 3 names no vertex.
+    const uint swizzle = triangle_id >> (type * 8u);
+    const uint i = swizzle & 3u;
+    const uint j = (swizzle >> 2u) & 3u;
+    return uint4(
+        as_type<uint>(t),
+        as_type<uint>(det),
+        as_type<uint>(i == 0u ? u : (i == 1u ? v : (i == 2u ? w : 0.0f))),
+        as_type<uint>(j == 0u ? u : (j == 1u ? v : (j == 2u ? w : 0.0f))));
+}
+
+static inline uint4 sharpemu_bvh4_intersect_ray(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, thread Gen5RangeCache& cache, uint4 descriptor, ulong node_pointer, float extent, float3 origin, float3 dir, float3 inv_dir)
+{
+    ulong base = (((ulong)(descriptor.y & 0xFFu) << 32) | (ulong)descriptor.x) << 8;
+    ulong last = ((ulong)(descriptor.w & 0x3FFu) << 32) | (ulong)descriptor.z;
+    uint type = (uint)node_pointer & 7u;
+    ulong index = node_pointer >> 3;
+    bool wide = type == 5u;
+    if (type > 5u || index > last || (wide && index == last))
+    {
+        return uint4(0xFFFFFFFFu);
+    }
+    // A 64-byte unit never straddles a page; the second unit of a float32 node may lie on the next one, which takes a second
+    // trip. Both trips run even where the first finds nothing, so that both pages are reported.
+    ulong address = base + (index << 6);
+    bool apart = wide && ((uint)address & 0x3FFFu) == 0x3FC0u;
+    device const uint4* unit = nullptr;
+    device const uint4* next = nullptr;
+    bool mapped = true;
+    for (uint trip = 0u; trip < 2u; trip++)
+    {
+        bool found = false;
+        next = (device const uint4*)sharpemu_resolve_device_address(ranges, range_count, faults, fault_words, cache, address, found);
+        unit = trip == 0u ? next : unit;
+        mapped = mapped && found;
+        if (!apart)
+        {
+            next += 4;
+            break;
+        }
+        address += 64ul;
+    }
+    if (!mapped)
+    {
+        // An unmapped triangle node returns no hit.
+        return type <= 3u ? uint4(0x7F800000u, 0x3F800000u, 0u, 0u) : uint4(0xFFFFFFFFu);
+    }
+    if (type <= 3u)
+    {
+        return sharpemu_bvh4_triangle(unit, type, ((descriptor.w >> 24) & 1u) != 0u, origin, dir, inv_dir);
+    }
+    return sharpemu_bvh4_boxes(unit, next, wide, (descriptor.y >> 23) & 0xFFu, (descriptor.y >> 31) != 0u, extent, origin, inv_dir);
+}

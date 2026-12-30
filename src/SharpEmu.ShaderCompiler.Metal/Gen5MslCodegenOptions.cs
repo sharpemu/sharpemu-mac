@@ -466,6 +466,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_BVH_FLOAT_BOXES=0 computes every plane with integers.</summary>
     public bool FloatBvhBoxes { get; init; } = true;
 
+    /// <summary>The ray intersection instructions through one node lookup and one box test without out-of-line
+    /// functions and arrays (Templates/bvh_node_prelude.msl): the stack those need slows every trip of a traversal,
+    /// also where they never run. The same result bit for bit. SHARPEMU_MSL_BVH_NODE_TEST=0 keeps the test of bvh_prelude.msl,
+    /// as does SHARPEMU_MSL_BVH_FLOAT_BOXES=0.</summary>
+    public bool InlineBvhNodeTest { get; init; } = true;
+
     /// <summary>In a bridged multi-wave compute group, meet at a threadgroup barrier for the
     /// exchanges of blocks every wave runs alike, instead of at the wave's pair barrier
     /// (Gen5MslTranslator.GroupWaves.cs). SHARPEMU_MSL_GROUP_BARRIERS=0 keeps the pair barriers.</summary>
@@ -627,6 +633,7 @@ public sealed record Gen5MslCodegenOptions(
         LaneMaskPairs = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MASK_PAIRS") != "0",
         BridgePartialComputeGroups = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS") != "0",
         FloatBvhBoxes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BVH_FLOAT_BOXES") != "0",
+        InlineBvhNodeTest = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BVH_NODE_TEST") != "0",
         GroupUniformBarriers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_BARRIERS") != "0",
         HalfLocalWaveLoops = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_LOOPS") != "0",
         LimitWaitingGroups = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_WAITS") != "0",

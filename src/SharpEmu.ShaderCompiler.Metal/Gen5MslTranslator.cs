@@ -34,7 +34,9 @@ internal enum Gen5MslPreludes
     DeviceFormatFetch = 1 << 14,
     // The report of a wait of the translation's own that gave up (wait_cap_prelude.msl); PairLocks always carries it.
     WaitCaps = 1 << 15,
-    All = (1 << 16) - 1,
+    // The test of a four-child BVH's node without calls and arrays (bvh_node_prelude.msl); always carries Bvh.
+    BvhNode = 1 << 16,
+    All = (1 << 17) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -1942,6 +1944,10 @@ public static partial class Gen5MslTranslator
             if (UsesBvhPrelude())
             {
                 preludes |= Gen5MslPreludes.Bvh;
+                if (UsesBvhNodeTest && _request.Program.Instructions.Any(static instruction => instruction.Control is Gen5RayIntersectControl { Bvh8: false }))
+                {
+                    preludes |= Gen5MslPreludes.BvhNode;
+                }
             }
 
             if (_request.Program.Instructions.Any(static instruction => instruction.Opcode == "DsBvhStackPush8Pop1RtnB32"))
@@ -2078,6 +2084,11 @@ public static partial class Gen5MslTranslator
                 }
 
                 source.Append(MslTemplates.Render("bvh_prelude"));
+            }
+
+            if ((preludes & Gen5MslPreludes.BvhNode) != 0)
+            {
+                source.Append(MslTemplates.Render("bvh_node_prelude"));
             }
 
             if ((preludes & Gen5MslPreludes.BvhStack) != 0)
