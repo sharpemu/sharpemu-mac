@@ -58,7 +58,7 @@ public static partial class Gen5MslTranslator
             _ldsAddresses ??= Ir.Gen5UnsignedRangeAnalysis.Analyze(_request.Program, new Ir.Gen5UnsignedRangeEntry(
                 _stage == Gen5MslStage.Compute && _request.Tessellation is null
                     // A row padded to a whole wave has threads past the group's last, whose z is past the group's too.
-                    ? (_localSizeX, _localSizeY, PadsPartialWave ? 64u : _localSizeZ) : null,
+                    ? (_localSizeX, _localSizeY, PadsPartialWave ? PaddedThreads : _localSizeZ) : null,
                 Wave32: _waveLaneCount == 32,
                 AllLanesLaunch: !LaunchesWithExecMask && !CanExpandLaunchMask && _stage == Gen5MslStage.Compute), LdsAddressOperand);
             if (!_ldsAddresses.TryGetValue((instruction.Pc, operand), out var range))
