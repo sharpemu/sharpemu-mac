@@ -68,9 +68,6 @@ internal sealed unsafe partial class MetalEncodeRing
     // with each, and the write cost four times as much.
     private const int PublishBytes = 2 << 10;
 
-    // Enough to bridge the gaps between two draws without a wake, which costs the worker more than this costs the player.
-    private const int SpinMicroseconds = 30;
-
     private static readonly TimeSpan StopWait = TimeSpan.FromSeconds(2);
 
     // One write in this many is timed.
@@ -129,7 +126,9 @@ internal sealed unsafe partial class MetalEncodeRing
     private readonly List<(nint Handle, long Behind)> _releases = [];
     private int _releaseCount;
 
-    private readonly SemaphoreSlim _wake = new(0);
+    // Neither side spins for it. The worker publishes every 80 to 170 us, so a player that looked for more for 30 us first
+    // almost never found any, and half of what its thread ran was that.
+    private readonly HostWakeSignal _wake = new();
     private HostHelperThread? _thread;
     private volatile bool _stopping;
 
@@ -818,10 +817,6 @@ internal sealed unsafe partial class MetalEncodeRing
             if (Volatile.Read(ref _failure) is null)
             {
                 PlayAhead();
-                if (SpinForWork())
-                {
-                    continue;
-                }
             }
 
             // Parked before the last look, so that whoever publishes behind it sees it.
@@ -871,23 +866,6 @@ internal sealed unsafe partial class MetalEncodeRing
         {
             // Kept in _failure for the thread that records, which has to end with it.
         }
-    }
-
-    private bool SpinForWork()
-    {
-        var until = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * SpinMicroseconds / 1_000_000);
-        do
-        {
-            // Far enough apart that the writer keeps the line it publishes in.
-            Thread.SpinWait(64);
-            if (HasUnplayed && !HoldsWakes)
-            {
-                return true;
-            }
-        }
-        while (Stopwatch.GetTimestamp() < until && !_stopping);
-
-        return false;
     }
 
     /// <summary>
@@ -956,7 +934,6 @@ internal sealed unsafe partial class MetalEncodeRing
         if (_ended)
         {
             NativeMemory.AlignedFree(_memory);
-            _wake.Dispose();
         }
 
         return _ended;
