@@ -192,6 +192,11 @@ public static partial class Gen5MslTranslator
         {
             Interlocked.Increment(ref _laneBitPrograms);
         }
+        else if (shader.WaveLanesReason is { } reason)
+        {
+            Interlocked.Increment(ref _ballotPrograms);
+            Console.Error.WriteLine($"[MSL][BALLOTS] 0x{request.Hash:X16} keeps its ballots: {reason}");
+        }
 
         NoteStandInClock(request);
         Gen5MslDump.Write(request, shader);

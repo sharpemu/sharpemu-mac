@@ -42,6 +42,12 @@ public static partial class Gen5MslTranslator
     /// <summary>The same as <see cref="SingleLanesRefused"/> for those that could not be planned again with more branches of the wave, logged as [MSL][LANE-BITS].</summary>
     public static long LaneBitsRefused => Interlocked.Read(ref _laneBitsRefused);
 
+    private static long _ballotPrograms;
+
+    /// <summary>Pixel programs that keep a ballot for every mask because neither form holds for them. Each is logged as
+    /// [MSL][BALLOTS] with what stood in the way (<see cref="Gen5MslShader.WaveLanesReason"/>).</summary>
+    public static long BallotPrograms => Interlocked.Read(ref _ballotPrograms);
+
     /// <summary>Whether a block's MSL needs the other fragments of the SIMD-group or the quad there.</summary>
     internal static bool NeedsOtherLanes(string text) =>
         text.Contains("simd_", StringComparison.Ordinal) || text.Contains("quad_", StringComparison.Ordinal) ||

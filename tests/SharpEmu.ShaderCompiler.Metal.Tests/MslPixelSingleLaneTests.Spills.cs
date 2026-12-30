@@ -194,8 +194,10 @@ public sealed partial class MslPixelSingleLaneTests
     public void AParkedScalarThatNeedsTheWaveKeepsIt(string name)
     {
         var (words, reason) = RefusedSpills[name];
+        var counted = Gen5MslTranslator.BallotPrograms;
         var shader = Compile(words, new Gen5MslCodegenOptions { PixelLaneBits = false });
         Assert.False(shader.RunsSingleLanes, shader.Source);
+        Assert.True(Gen5MslTranslator.BallotPrograms > counted);
         Assert.Contains(reason, shader.WaveLanesReason, StringComparison.Ordinal);
         Assert.Equal(Compile(words, Ballots).Source, shader.Source);
     }
