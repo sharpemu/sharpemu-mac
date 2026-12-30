@@ -100,6 +100,34 @@ public static partial class Gen5MslTranslator
         /// <summary>Whether the scalars at an instruction are each lane's own.</summary>
         private bool PerLaneScalars(uint pc) => WaterfallRoles.Count != 0 && _waterfallRanges.Exists(range => pc >= range.Head && pc <= range.Branch);
 
+        // The derivatives of the address of the image instruction at hand, where a lane may run it apart from its quad; else null.
+        private (string X, string Y)? _quadGradients;
+
+        /// <summary>The derivatives of a sample whose level comes from the quad, in a loop that runs once. Each lane has a texture of
+        /// its own there, so a null one or the kind of texture makes lanes of one quad branch apart, and a derivative taken behind
+        /// such a branch is not the quad's. This one is taken before all of them, from the four addresses the hardware takes.</summary>
+        private (string X, string Y)? GradientsBeforeLaneBranches(Gen5ShaderInstruction instruction, Gen5ImageControl image)
+        {
+            if (!PerLaneScalars(instruction.Pc) || image.Unorm || !Ir.Gen5SingleLaneAnalysis.UsesImplicitDerivatives(instruction.Opcode))
+            {
+                return null;
+            }
+
+            var flags = Gen5ImageOpcodes.FlagsOf(instruction.Opcode);
+            var fromLanes = TakesLevelFromLanes(flags);
+            if (!fromLanes && _stage != Gen5MslStage.Pixel)
+            {
+                return null;
+            }
+
+            var address = SampleAddressOf(image, flags);
+            var coordinates = Temp("float3", $"float3({string.Join(", ", Enumerable.Range(0, 3)
+                .Select(component => component < address.Spatial ? ImageFloatAddress(image, address.Body + component) : "0.0f"))})");
+            return fromLanes
+                ? LaneQuadGradients(coordinates, "float3", null)
+                : (Temp("float3", $"dfdx({coordinates})"), Temp("float3", $"dfdy({coordinates})"));
+        }
+
         private bool TryEmitWaterfallInstruction(Gen5ShaderInstruction instruction, out string error)
         {
             error = string.Empty;

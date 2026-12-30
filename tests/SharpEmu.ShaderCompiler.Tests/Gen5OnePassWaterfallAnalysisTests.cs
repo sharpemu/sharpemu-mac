@@ -126,6 +126,17 @@ public sealed class Gen5OnePassWaterfallAnalysisTests
         Assert.Equal(once ? [] : ["an implicit derivative of an address the loop writes"], _refused);
     }
 
+    // Neither can be given a derivative that was taken before the lanes part.
+    [Theory]
+    [InlineData("ImageGather4")]
+    [InlineData("ImageGetLod")]
+    public void AQuadsLevelThatIsNotASamplesStays(string opcode)
+    {
+        ImageLoop(() => Sample(opcode, 9, 33, 34));
+        Assert.Empty(Analyze());
+        Assert.Equal(["a level of the quad that is not a sample's"], _refused);
+    }
+
     [Theory]
     [InlineData("ImageStore")]
     [InlineData("ImageAtomicAdd")]

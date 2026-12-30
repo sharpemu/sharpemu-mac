@@ -66,6 +66,7 @@ public static partial class Gen5MslTranslator
                 return false;
             }
 
+            _quadGradients = GradientsBeforeLaneBranches(instruction, image);
             string texture;
             string samplerName;
             MslImageClass imageClass;

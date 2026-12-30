@@ -54,7 +54,8 @@ public sealed record Gen5OnePassWaterfall(uint HeadPc, uint BranchPc, Gen5Waterf
 /// A lane that is not in E holds scalars of its own, made from whatever its registers hold. It writes nothing, but a backend that reads
 /// memory for it has to keep such an address from doing harm.
 /// An image instruction with implicit derivatives reads its address in the four lanes of the quad, in EXEC or not, in every pass. One
-/// pass gives it the same four addresses, if the loop does not write them.
+/// pass gives it the same four addresses, if the loop does not write them. A backend has to take the derivative before anything makes
+/// the lanes part: a sample can be given one, a gather or a level query cannot, so loops with those stay.
 /// </summary>
 public static class Gen5OnePassWaterfallAnalysis
 {
@@ -524,6 +525,11 @@ public static class Gen5OnePassWaterfallAnalysis
                     _stores++;
                     break;
                 case { Encoding: Gen5ShaderEncoding.Mimg, Control: Gen5ImageControl image } when IsImageRead(opcode):
+                    if (Gen5SingleLaneAnalysis.UsesImplicitDerivatives(opcode) && !opcode.StartsWith("ImageSample", StringComparison.Ordinal))
+                    {
+                        throw new RefusedException("a level of the quad that is not a sample's");
+                    }
+
                     if (Gen5SingleLaneAnalysis.UsesImplicitDerivatives(opcode) && image.AddressRegisters.Any(address => _vectorsWritten.Contains(address)))
                     {
                         throw new RefusedException("an implicit derivative of an address the loop writes");
