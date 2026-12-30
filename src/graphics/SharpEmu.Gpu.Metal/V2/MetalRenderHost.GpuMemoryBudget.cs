@@ -297,8 +297,6 @@ internal sealed partial class MetalRenderHost
     private ulong ReleaseAfterOutOfMemory(ulong completed)
     {
         var before = _device == 0 ? 0UL : MetalV2Native.SendValue64(_device, SelDeviceCurrentAllocatedSize);
-        // What is let go of here goes at once, not behind recorded work that has not been played.
-        _encodeRing?.Settle();
         // Replaced windows, dropped views and idle upload rings.
         _guestMemory.NoteCompleted(completed);
         StagingTiler?.Staging.ReleaseIdle(completed);
@@ -307,6 +305,9 @@ internal sealed partial class MetalRenderHost
         _imageCache.ReevaluateBudgetNow();
         _queue.ReleaseUnused();
         _hoistQueue.ReleaseUnused();
+        // With the encoder ring, the releases and the emptied residency sets that held what was released are records
+        // behind work that has not been played: they are made now, not when the ring gets there.
+        _encodeRing?.Settle();
         var after = _device == 0 ? 0UL : MetalV2Native.SendValue64(_device, SelDeviceCurrentAllocatedSize);
         return before > after ? before - after : 0;
     }

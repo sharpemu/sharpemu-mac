@@ -273,8 +273,12 @@ internal sealed class MetalSubmissionResidency : IDisposable
     }
 
     /// <summary>Whether the set being recorded holds <paramref name="allocation"/> (tests).</summary>
-    internal bool CurrentContains(nint allocation) =>
-        _current != 0 && (MetalNative.SendBool(_current, SelContains, allocation) || Kept?.CurrentContains(allocation) == true);
+    internal bool CurrentContains(nint allocation)
+    {
+        // The set knows what was played, not what is still a record.
+        Ring?.Settle();
+        return _current != 0 && (MetalNative.SendBool(_current, SelContains, allocation) || Kept?.CurrentContains(allocation) == true);
+    }
 
     /// <summary>The 2 s counters, reset.</summary>
     public string TakeCounters() =>

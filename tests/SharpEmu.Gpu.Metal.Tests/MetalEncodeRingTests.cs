@@ -351,7 +351,6 @@ public sealed unsafe class MetalEncodeRingTests(ITestOutputHelper output)
             residency.Begin(1, 0);
             var set = residency.Current;
             residency.Add([first]);
-            Assert.False(residency.CurrentContains(first));
             Assert.Equal((1UL, 4096UL), residency.Attach(commands));
 
             // Its serial has completed, as far as this class is told: the same set serves again.
