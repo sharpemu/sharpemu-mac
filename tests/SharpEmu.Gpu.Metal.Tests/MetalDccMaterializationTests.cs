@@ -424,6 +424,108 @@ public sealed unsafe partial class MetalDccMaterializationTests(ITestOutputHelpe
         Assert.Equal(1, rig.Owner.Clears);
     }
 
+    private static (long Binding, long Moves, long Changes) EpochMoves(Rig rig) =>
+        (rig.Cache.Epochs.Binding + rig.Cache.ImageSetVersion, MetalImageEpochs.Own.Moves, MetalImageEpochs.Own.Changes);
+
+    private static (long Binding, long Moves, long Changes) EpochMovesSince(Rig rig, (long Binding, long Moves, long Changes) before)
+    {
+        var now = EpochMoves(rig);
+        return (now.Binding - before.Binding, now.Moves - before.Moves, now.Changes - before.Changes);
+    }
+
+    // Two draws into one target while recorded work may still write its keys: the first defers them. The work completes, which
+    // no epoch tells, and the next lookup of the same target moves the binding epoch although it changes no image: the keys hold
+    // no clear, one that was made before, or one the draws were ordered behind.
+    [Theory]
+    [InlineData("no-clear")]
+    [InlineData("claimed")]
+    [InlineData("dropped")]
+    public void ALookupBehindCompletedWorkOnlySettlesTheKeys(string keys)
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Cache.DccClaimFirst = false;
+        rig.Lookup(ImageRole.ColorTarget);
+        if (keys != "no-clear")
+        {
+            rig.FillMetadata(0x00);
+            if (keys == "claimed") rig.Lookup(ImageRole.ColorTarget);
+        }
+
+        var clears = rig.Owner.Clears;
+        rig.Owner.Pending = true;
+        var target = rig.Lookup(ImageRole.ColorTarget);
+        rig.Cache.MarkGpuWritten(target);
+
+        var before = EpochMoves(rig);
+        Assert.Equal(target, rig.Lookup(ImageRole.ColorTarget));
+        Assert.Equal((0, 0, 0), EpochMovesSince(rig, before));
+
+        rig.Owner.Pending = false;
+        var binding = rig.Cache.GetImage(target).BindingVersion;
+        Assert.Equal(target, rig.Lookup(ImageRole.ColorTarget));
+        var moved = EpochMovesSince(rig, before);
+        Assert.True(moved.Binding > 0);
+        Assert.Equal((moved.Binding, 0L), (moved.Moves, moved.Changes));
+        Assert.Equal(binding, rig.Cache.GetImage(target).BindingVersion);
+        Assert.Equal(clears, rig.Owner.Clears);
+    }
+
+    // The record of a fill, once its bytes have landed: the same.
+    [Fact]
+    public void ALookupBehindACompletedFillOnlySettlesItsRecord()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Cache.DccClaimFirst = false;
+        rig.Lookup(ImageRole.ColorTarget);
+        rig.Cache.RecordDccFill(MetadataAddress, SliceSize, 0);
+        rig.Owner.Pending = true;
+        rig.Cache.MarkGpuWritten(rig.Lookup(ImageRole.ColorTarget));
+        Assert.Equal(1, rig.Owner.Clears);
+
+        rig.FillMetadata(0x00);
+        rig.Owner.Pending = false;
+        var before = EpochMoves(rig);
+        rig.Lookup(ImageRole.ColorTarget);
+        var moved = EpochMovesSince(rig, before);
+        Assert.True(moved.Binding > 0);
+        Assert.Equal((moved.Binding, 0L), (moved.Moves, moved.Changes));
+        Assert.Equal(1, rig.Owner.Clears);
+    }
+
+    // A clear that is due is a change, also where the image was the GPU's already.
+    [Fact]
+    public void ALookupThatClearsTheTargetChangesTheCache()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.Cache.DccClaimFirst = false;
+        rig.Cache.MarkGpuWritten(rig.Lookup(ImageRole.ColorTarget));
+        rig.FillMetadata(0x00);
+        var before = EpochMoves(rig);
+        rig.Lookup(ImageRole.ColorTarget);
+        Assert.Equal(1, rig.Owner.Clears);
+        Assert.True(EpochMovesSince(rig, before).Changes >= 2);
+    }
+
+    // The other writer: a guest thread's store over a target's keys. The epoch moves, and none of it is this thread's.
+    [Fact]
+    public void AnotherThreadsStoreIsNotThisThreadsMove()
+    {
+        if (!RequireDevice()) return;
+        using var rig = new Rig(Device.Value);
+        rig.FillMetadata(0x00);
+        rig.Lookup(ImageRole.ColorTarget);
+        var before = EpochMoves(rig);
+        var guest = new Thread(() => ((IGuestImageStore)rig.Cache).MarkPreciseCpuWrite(MetadataAddress, SliceSize));
+        guest.Start();
+        guest.Join();
+        var moved = EpochMovesSince(rig, before);
+        Assert.True(moved.Binding > 0);
+        Assert.Equal((0L, 0L), (moved.Moves, moved.Changes));
+    }
+
     // The Oregon Trail: the target is bound and drawn while the guest's metadata clear is
     // still being written, and the composite that samples it would apply the clear late.
     [Fact]

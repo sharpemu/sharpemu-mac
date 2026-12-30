@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -260,5 +261,35 @@ public sealed class PipelineMemoTests : IDisposable
         var fatal = Assert.ThrowsAny<Exception>(() => DrawAlternating(executor, banks, 1));
         Assert.Contains("SHARPEMU_PIPELINE_MEMO=verify: the pipeline lookup of a draw differs", fatal.Message);
         Assert.Contains("packet=0x", fatal.Message);
+    }
+
+    // The memo's words were taken before another thread first used the LOD counters, the lookup read them after.
+    [Fact]
+    public void VerifyTellsTheLodLatchSetMeanwhileFromAnotherPipeline()
+    {
+        var latch = typeof(MipStatistics).GetField("s_titleUsesCounters", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var before = latch.GetValue(null);
+        try
+        {
+            latch.SetValue(null, 0);
+            LiveSwitches.PipelineMemo.SetNow(2);
+            var (pipelines, executor, banks) = Recorder();
+            DrawAlternating(executor, banks, 4);
+            PipelineMemo.TakeReport();
+            pipelines.OnCreateGraphics = () =>
+            {
+                pipelines.OnCreateGraphics = null;
+                var thread = new Thread(() => MipStatistics.NoteTitleUsesCounters());
+                thread.Start();
+                thread.Join();
+                pipelines.GraphicsHandle = new PipelineHandle(0xA2, 0xB1, false);
+            };
+            DrawAlternating(executor, banks, 1);
+            Assert.Contains("verified=0,verify_raced=1)", PipelineMemo.TakeReport());
+        }
+        finally
+        {
+            latch.SetValue(null, before);
+        }
     }
 }

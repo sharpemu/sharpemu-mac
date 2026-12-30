@@ -144,6 +144,14 @@ public readonly record struct DrawScopeToken(long Scope, ulong Lookups, long Met
     public bool IsActive => Scope != 0;
 }
 
+// What moved the image state a DrawScopeToken holds. All: Lookups and Metadata together, also while no scope is active. Own: the
+// calling thread's share of it so far. OwnChanges: those of its moves that were more than a lookup settling metadata keys whose
+// GPU work had completed, and the clears it applied to images, which need not move anything.
+public readonly record struct DrawScopeMoves(ulong All, long Own, long OwnChanges)
+{
+    public static ulong AllOf(DrawScopeToken token) => token.Lookups + (ulong)token.Metadata;
+}
+
 // The vertices of a draw about to be recorded. VertexCount is zero when they are not known here (an indirect draw, or
 // indices the host makes itself); IndexAddress is the guest address of an indexed draw's first index, zero for a draw
 // of the vertices FirstVertex names. VertexInput holds the streams and buffers its vertex program reads.
@@ -177,6 +185,9 @@ public interface IRenderHost
     void TraceDrawTarget(string disposition, ulong address, ulong pixelShaderAddress, ulong vertexShaderAddress) { }
 
     DrawScopeToken DrawScope => default;
+
+    // Who moved DrawScope, for the verify modes of the kept targets; null from a host that does not tell.
+    DrawScopeMoves? DrawScopeMoves => null;
 
     // The host's DrawScope stays valid across draws whose programs and other context differ, so the
     // recorder may reuse attachments whenever the target registers are unchanged (RenderExecutor.WideTargetReuse).

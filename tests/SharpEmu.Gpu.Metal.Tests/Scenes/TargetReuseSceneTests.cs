@@ -44,7 +44,7 @@ public sealed class TargetReuseSceneTests(ITestOutputHelper output) : SceneTestB
                 var surfaces = scene(rig);
                 var report = RenderRecorderStatistics.TakeInPlaceReport();
                 var name = string.Join(',', arm);
-                Output.WriteLine($"{name}: {Regex.Match(report, @"targets_across.*?targets_verified=\d+")} {Regex.Match(report, @"pipe_memo=\(.*?\)")}");
+                Output.WriteLine($"{name}: {Regex.Match(report, @"targets_across.*?targets_verify_settled=\d+")} {Regex.Match(report, @"pipe_memo=\(.*?\)")}");
                 Assert.Empty(rig.Fatals);
                 expected ??= surfaces;
                 Assert.Equal(expected.Length, surfaces.Length);

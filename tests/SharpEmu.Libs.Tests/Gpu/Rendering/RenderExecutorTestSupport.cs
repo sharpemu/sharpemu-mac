@@ -293,6 +293,35 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public DrawScopeToken DrawScope => Scope;
 
+    // Runs at the end of a target's lookup, and at the end of a colour target's acquisition.
+    public Action? OnFindAttachment { get; set; }
+    public Action? OnAcquireColor { get; set; }
+
+    // Off: a host that does not tell who moved its scope.
+    public bool TellsScopeMoves { get; set; } = true;
+
+    [ThreadStatic]
+    private static (long Moves, long Changes) t_scopeMoves;
+
+    public DrawScopeMoves? DrawScopeMoves =>
+        TellsScopeMoves ? new DrawScopeMoves(SharpEmu.Libs.Gpu.Rendering.DrawScopeMoves.AllOf(_movedScope ?? Scope), t_scopeMoves.Moves, t_scopeMoves.Changes) : null;
+
+    private DrawScopeToken? _movedScope;
+
+    // The calling thread moves the image state under the scope, as a lookup or a guest thread's store does.
+    public void MoveScope(bool change = true)
+    {
+        Scope = Scope with { Lookups = Scope.Lookups + 1 };
+        t_scopeMoves = (t_scopeMoves.Moves + 1, t_scopeMoves.Changes + (change ? 1 : 0));
+    }
+
+    // The calling thread ends the pass: the image state stays, the scope is gone.
+    public void EndScope()
+    {
+        _movedScope = Scope;
+        Scope = default;
+    }
+
     public bool WideTargetReuse { get; set; }
 
     public bool ReusesTargetsAcrossPrograms => WideTargetReuse;
@@ -307,6 +336,7 @@ internal sealed class RecordingRenderHost : IRenderHost
             extent = attachment.Extent;
             request.View = request.View with { BaseLevel = attachment.Level, BaseLayer = attachment.Layer };
         }
+        OnFindAttachment?.Invoke();
         return id;
     }
 
@@ -316,6 +346,7 @@ internal sealed class RecordingRenderHost : IRenderHost
         TryWrapRing("acquire_color");
         Calls.Add($"acquire_color {target.Slot} {address:X} image={target.Image.Index}");
         var metadataClear = ColorMetadataClears.TryGetValue(address, out var clearValue);
+        OnAcquireColor?.Invoke();
         return new ColorAttachmentAcquisition(
             target.Image,
             new GpuImageHandle(0x1000 + target.Image.Index),
@@ -1062,6 +1093,9 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         DrawIndexedArguments? originalIndirectIndexedDraw = null) =>
         UnsupportedGraphics.Add((vertex, context, userConfig, draw, originalIndirectIndexedDraw));
 
+    // Runs inside a pipeline lookup.
+    public Action? OnCreateGraphics { get; set; }
+
     public PipelineHandle GraphicsHandle { get; set; } = new(0xA1, 0xB1, false);
 
     public List<RenderingState> PipelineRenderings { get; } = new();
@@ -1119,6 +1153,7 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         PipelineRequests.Add((topology, primitiveRestartEnabled, pixelInput is not null));
         AskedPipelines.Add(Describe(colors, in depth, pixelInput, in rendering, topology, primitiveRestartEnabled, disableBlending,
             vertexProgram, pixelProgram));
+        OnCreateGraphics?.Invoke();
         return GraphicsHandle;
     }
 
