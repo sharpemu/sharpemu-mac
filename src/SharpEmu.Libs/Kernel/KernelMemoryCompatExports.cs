@@ -9305,7 +9305,10 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    private static void InvalidateAprFileSizeCache(string hostPath)
+    /// <summary>
+    /// Forgets the length and existence remembered for a host file: whoever opens one to write, or changes its length, calls this.
+    /// </summary>
+    internal static void InvalidateAprFileSizeCache(string hostPath)
     {
         try
         {

@@ -609,6 +609,7 @@ public static partial class KernelMemoryCompatExports
         {
             using var stream = new FileStream(hostPath, FileMode.Open, FileAccess.Write, GuestFileShare);
             stream.SetLength(length);
+            InvalidateAprFileSizeCache(hostPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
