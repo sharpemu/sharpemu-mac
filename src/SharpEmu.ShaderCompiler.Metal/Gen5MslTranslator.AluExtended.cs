@@ -918,7 +918,7 @@ public static partial class Gen5MslTranslator
                 Line(IsNarrowWave64
                     ? $"s[{ExecHiRegister}] = 0u;"
                     : $"s[{ExecHiRegister}] = (uint)({mask} >> 32);");
-                Line($"exec = (({mask} >> sharpemu_lane) & 1ul) != 0ul;");
+                Line($"exec = (({mask} >> {MaskLane}) & 1ul) != 0ul;");
                 Line($"scc = {mask} != 0ul;");
                 StoreScalar64(destination, mask);
                 return;
@@ -936,7 +936,7 @@ public static partial class Gen5MslTranslator
             var narrow = Temp("uint", ClampExecToLanes(writtenLow));
             Line($"s[{ExecLoRegister}] = {narrow};");
             Line($"s[{ExecHiRegister}] = 0u;");
-            Line($"exec = (({narrow} >> sharpemu_lane) & 1u) != 0u;");
+            Line($"exec = (({narrow} >> {MaskLane}) & 1u) != 0u;");
             Line($"scc = {narrow} != 0u;");
             StoreScalar(destination, narrow);
         }

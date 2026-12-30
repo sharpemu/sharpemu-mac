@@ -518,6 +518,18 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_HEAP_HELPERS=N sets it; 0 never calls them.</summary>
     public int HeapHelperThreshold { get; init; } = 32;
 
+    /// <summary>A pixel program that never needs another lane of its wave, by a proof over its data flow
+    /// (<see cref="Ir.Gen5SingleLaneAnalysis"/>), keeps the fragment's own bit in its mask registers instead of a ballot of the
+    /// SIMD-group, and each fragment takes its branches alone (Gen5MslTranslator.SingleLane.cs). The picture is the same.
+    /// SHARPEMU_MSL_PIXEL_SINGLE_LANE=0 keeps the ballots in every program.</summary>
+    public bool SinglePixelLanes { get; init; } = true;
+
+    /// <summary>A pixel program that does need another lane still keeps the fragment's own bit in its mask registers when the
+    /// same analysis shows that nothing reads them as numbers. The lanes stay real for the instructions that read one, and a
+    /// branch with such an instruction behind it is taken by the whole wave, by simd_any of the bit.
+    /// SHARPEMU_MSL_PIXEL_LANE_BITS=0 keeps the ballots in these programs.</summary>
+    public bool PixelLaneBits { get; init; } = true;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -610,6 +622,8 @@ public sealed record Gen5MslCodegenOptions(
             "always" => Gen5MslLabelledFlow.Always,
             _ => Gen5MslLabelledFlow.AsLastResort,
         },
+        PixelLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_LANE_BITS") != "0",
+        SinglePixelLanes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_SINGLE_LANE") != "0",
         ShaderClockWideStep = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHADER_CLOCK_STEP") != "0",
         PerLoopStepCounters = Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS_PER_LOOP") != "0",
         MeshDeviceLdsThresholdBytes = uint.TryParse(

@@ -832,7 +832,7 @@ public static partial class Gen5MslTranslator
 
         private bool HasRealWaveLanes =>
             _stage is Gen5MslStage.Compute or Gen5MslStage.Mesh ||
-            (_stage == Gen5MslStage.Pixel && _request.EnableGraphicsSubgroupOperations);
+            (_stage == Gen5MslStage.Pixel && _request.EnableGraphicsSubgroupOperations && !RunsSingleLanes);
 
         /// <summary>True where guest LDS is threadgroup memory the wave's lanes share.
         /// Every other stage keeps it as per-invocation scratch, real lanes or not: a
@@ -1050,6 +1050,12 @@ public static partial class Gen5MslTranslator
 
                 var source = new StringBuilder();
                 EmitModule(source, blocks);
+                if (SingleLaneRefusal is not null)
+                {
+                    error = SingleLaneRefusal;
+                    return false;
+                }
+
                 shader = new Gen5MslShader(
                     source.ToString(),
                     EntryPointName,
@@ -1080,6 +1086,9 @@ public static partial class Gen5MslTranslator
                         : null,
                     CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec &&
                         !_request.Bindings.UsesQuadCoverage,
+                    RunsSingleLanes = RunsSingleLanes,
+                    MasksHoldLaneBits = MasksHoldLaneBits,
+                    WaveLanesReason = _laneBitsReason ?? _waveLanesReason,
                     ColorOutputMask = _stage == Gen5MslStage.Pixel ? ColorOutputLocations(_pixelOutputBindings) : 0,
                     PersistentThreads = IsPersistentThreadsKernel(),
                     GroupsWaitForEachOther = GroupsWaitForEachOther,
@@ -1706,6 +1715,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
+                NoteFlatBody("as a dispatcher");
                 body.AppendLine("    while (active)");
                 body.AppendLine("    {");
                 if (MaxDispatcherSteps > 0)
@@ -2281,7 +2291,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
-                source.AppendLine($"    s[{ExecLoRegister}] = sharpemu_ballot({EntryLaneCondition});");
+                source.AppendLine($"    s[{ExecLoRegister}] = {MaskOf(EntryLaneCondition)};");
                 source.AppendLine($"    s[{ExecHiRegister}] = 0u;");
                 InitializeGuestExec(source);
             }
@@ -2656,7 +2666,7 @@ public static partial class Gen5MslTranslator
                     {
                         condition = CallMismatchCondition(callMatch);
                     }
-                    else if (!TryGetBranchCondition(instruction.Opcode, out condition))
+                    else if (!TryGetBranchCondition(instruction, out condition))
                     {
                         error = $"unsupported conditional branch {instruction.Opcode}";
                         return false;
@@ -2696,6 +2706,7 @@ public static partial class Gen5MslTranslator
                                 TrueTarget = ExitTarget,
                                 FalseTarget = fallthrough,
                                 Condition = condition,
+                                BranchPc = instruction.Pc,
                                 DispatcherLines =
                                 [
                                     $"pc = {fallthrough}u;",
@@ -2719,6 +2730,7 @@ public static partial class Gen5MslTranslator
                         TrueTarget = target,
                         FalseTarget = fallthrough >= blocks.Count ? ExitTarget : fallthrough,
                         Condition = condition,
+                        BranchPc = instruction.Pc,
                         DispatcherLines = fallthrough >= blocks.Count
                             ?
                             [
@@ -2790,9 +2802,9 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        private bool TryGetBranchCondition(string opcode, out string condition)
+        private bool TryGetBranchCondition(Gen5ShaderInstruction instruction, out string condition)
         {
-            condition = opcode switch
+            condition = WaveBranchCondition(instruction) ?? LaneVccCondition(instruction) ?? instruction.Opcode switch
             {
                 "SCbranchScc0" => "!scc",
                 "SCbranchScc1" => "scc",
@@ -2803,8 +2815,8 @@ public static partial class Gen5MslTranslator
                 "SCbranchVccnz" => VccNamesLowHalfOnly
                     ? $"s[{VccLoRegister}] != 0u"
                     : $"(s[{VccLoRegister}] | s[{VccHiRegister}]) != 0u",
-                "SCbranchExecz" => IsSingleLaneStage ? "!exec" : $"{ExecZeroCondition}",
-                "SCbranchExecnz" => IsSingleLaneStage ? "exec" : $"!({ExecZeroCondition})",
+                "SCbranchExecz" => IsSingleLaneStage || MasksHoldLaneBits ? "!exec" : $"{ExecZeroCondition}",
+                "SCbranchExecnz" => IsSingleLaneStage || MasksHoldLaneBits ? "exec" : $"!({ExecZeroCondition})",
                 // The emulator does not expose a shader debug session.
                 "SCbranchCdbgsys" or
                 "SCbranchCdbguser" or
@@ -5760,7 +5772,7 @@ public static partial class Gen5MslTranslator
         private string LaneBit(string low, string high) =>
             IsWave64
                 ? $"(((sharpemu_lane < 32u ? ({low}) : ({high})) >> (sharpemu_lane & 31u)) & 1u) != 0u"
-                : $"(({low}) >> sharpemu_lane & 1u) != 0u";
+                : $"(({low}) >> {MaskLane} & 1u) != 0u";
 
         /// <summary>True for the graphics stages, where a guest wave's lanes are only the
         /// host threads that are running: one lane in a single-lane stage, the fragments
@@ -5783,14 +5795,14 @@ public static partial class Gen5MslTranslator
         /// would never clear. EXEC is only written at scalar points, where the whole
         /// simdgroup is converged.</summary>
         private string ClampExecToLanes(string expression) =>
-            IsSingleLaneStage ? $"({expression}) & 1u"
+            IsSingleLaneStage || MasksHoldLaneBits ? $"({expression}) & 1u"
             : ClampsExecToLanes ? $"({expression}) & sharpemu_ballot(true)"
             : expression;
 
         /// <summary>The 64-bit form of <see cref="ClampExecToLanes"/>, for a whole EXEC
         /// pair; the high half never has a lane in these stages.</summary>
         private string ClampExecToLanes64(string expression) =>
-            IsSingleLaneStage ? $"({expression}) & 1ul"
+            IsSingleLaneStage || MasksHoldLaneBits ? $"({expression}) & 1ul"
             : ClampsExecToLanes ? $"({expression}) & (ulong)sharpemu_ballot(true)"
             : KeepsExecHiClear ? $"({expression}) & 0xFFFFFFFFul"
             : expression;

@@ -199,13 +199,15 @@ public sealed partial class Gen5MslPixelInputTests
     [InlineData("position", "0FF68EA9CBA5F76D318F408BD9FBA479C484B1094515F59EACA0CB1A3EB15D41")]
     public void WithoutState_SourceIsByteIdentical(string program, string expectedDigest)
     {
+        // The digests are of the wave form, which none of these programs needs (Gen5SingleLaneAnalysis).
+        var ballots = new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false };
         var shader = program switch
         {
-            "persp-sample" => Compile(InterpolateAttributeZero, PerspSample, cntl: [0], supportsPerVertex: false),
-            "linear-sample" => Compile(InterpolateAttributeZero, LinearSample, cntl: [0], supportsPerVertex: false),
+            "persp-sample" => Compile(InterpolateAttributeZero, PerspSample, cntl: [0], supportsPerVertex: false, options: ballots),
+            "linear-sample" => Compile(InterpolateAttributeZero, LinearSample, cntl: [0], supportsPerVertex: false, options: ballots),
             "per-vertex" => Compile([Interp(5, 2, 0, 0, 0), Interp(6, 0, 0, 0, 0), Interp(6, 1, 0, 0, 1),
-                .. ExportAndEnd(5, 6, 6, 6)], PerspSample | LinearSample, cntl: [0]),
-            _ => Compile([.. ExportAndEnd(2, 3, 2, 3)], PerspCenter | PosX | PosY, cntl: [0], supportsPerVertex: false),
+                .. ExportAndEnd(5, 6, 6, 6)], PerspSample | LinearSample, cntl: [0], options: ballots),
+            _ => Compile([.. ExportAndEnd(2, 3, 2, 3)], PerspCenter | PosX | PosY, cntl: [0], supportsPerVertex: false, options: ballots),
         };
         // These programs never write EXEC, so their exports are now known to be made with the mask the fragment began
         // with (Gen5MslTranslator.EntryExec.cs). That line is put back: nothing else may differ.
