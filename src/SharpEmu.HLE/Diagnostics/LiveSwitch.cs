@@ -277,6 +277,12 @@ public static class LiveSwitches
     // the words reach (ResolveDelta). Read by the command thread when it submits the job and by the resolving threads.
     public static readonly LiveSwitch ResolveDelta = Add(Verified("SHARPEMU_RESOLVE_DELTA"));
 
+    // A non-indexed indirect draw is the delta of the one before it although each reads its counts from its own record, and
+    // a draw whose job found that it draws nothing leaves its base to the draw after it
+    // (ParallelProgramPrefetch.ResolveDelta.cs). Read by the command thread when it submits a draw's job and by the resolving
+    // threads at the job of a draw that draws nothing; a chain begun under one value ends as it began.
+    public static readonly LiveSwitch ResolveDeltaRecords = Add(Flag("SHARPEMU_RESOLVE_DELTA_RECORDS"));
+
     // Memory the title has given back is cut out of the guest windows that stay wired (MetalGuestMemory.DeadPieces.cs). Read as a
     // command buffer begins; the windows follow within seconds, a few at a time.
     public static readonly LiveSwitch DeadPieces = Add(Verified("SHARPEMU_METAL_V2_DEAD_PIECES"));

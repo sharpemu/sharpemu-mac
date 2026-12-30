@@ -310,6 +310,120 @@ public sealed class AutoIndirectCpuCountsTests : IDisposable
         Assert.Equal((1L, 1L), prefetch.TakeEmptyJobCounters());
     }
 
+    // A draw that draws nothing between two that draw. Its job resolves nothing; marked a delta of the first, it leaves the
+    // first's programs as the base of the third, which is resolved as their delta (SHARPEMU_RESOLVE_DELTA_RECORDS). With the
+    // switch off it ends the chain, and the third is resolved as any other draw. One record, rewritten between the jobs, so
+    // that the three are marked alike under both values.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    public void AnEmptyDrawsJobLeavesItsBaseToTheDrawAfterIt(int records)
+    {
+        var (mode, before) = (ResolveDelta.Mode, LiveSwitches.ResolveDeltaRecords.Value);
+        ResolveDelta.Mode = ResolveDelta.DeltaMode.On;
+        LiveSwitches.ResolveDeltaRecords.SetNow(records);
+        _ = ResolveDelta.TakeReport();
+        try
+        {
+            Write(0, 6, 1);
+            Write(1, 6, 1);
+            var banks = Banks();
+            Run(banks, 0);
+            var delta = Programs();
+            _pipelines.Delta = (_, last) =>
+            {
+                Assert.Same(_pipelines.Graphics, last.Programs);
+                return delta;
+            };
+            using var prefetch = Prefetch();
+            var source = new DrawJobSource(new object(), 7);
+            ParallelProgramPrefetch.Job Draw()
+            {
+                banks.MarkWritten(1u << (int)RegisterStamp.PixelUserData);
+                // Not the parameterless form, which may hand out the last snapshot again, stamps and all.
+                var job = prefetch.SubmitDrawAhead(banks.Snapshot(null), 0, 0, countsAddress: Record(1), source: source);
+                prefetch.WaitIdle();
+                return job;
+            }
+
+            var first = Draw();
+            Write(1, 0, 1);
+            var empty = Draw();
+            Write(1, 6, 1);
+            var third = Draw();
+
+            Assert.Equal((1, 3, 1), (first.State, empty.State, third.State));
+            Assert.Equal((first.Index, empty.Index), (empty.DeltaOf, third.DeltaOf));
+            Assert.Same(_pipelines.Graphics, first.Programs);
+            var report = ResolveDelta.TakeReport();
+            if (records == 1)
+            {
+                // Asked once, with the first draw's programs under the empty draw's index.
+                Assert.Same(delta, third.Programs);
+                Assert.Equal([empty.Index], _pipelines.DeltasAsked);
+                Assert.Contains("marked=2,taken=1,unchanged=0,empty_kept=1,", report);
+                Assert.Contains("unresolved=0,", report);
+            }
+            else
+            {
+                Assert.Same(_pipelines.Graphics, third.Programs);
+                Assert.Empty(_pipelines.DeltasAsked);
+                Assert.Contains("marked=2,taken=0,unchanged=0,empty_kept=0,", report);
+                Assert.Contains("unresolved=1,", report);
+            }
+        }
+        finally
+        {
+            ResolveDelta.Mode = mode;
+            LiveSwitches.ResolveDeltaRecords.SetNow(before);
+        }
+    }
+
+    // An empty draw that is no delta of the base (another register bank moved) leaves none: the draw after it, a delta of
+    // the empty one, has nothing to be resolved from.
+    [Fact]
+    public void AnEmptyDrawThatIsNoDeltaOfTheBaseLeavesNone()
+    {
+        var mode = ResolveDelta.Mode;
+        ResolveDelta.Mode = ResolveDelta.DeltaMode.On;
+        _ = ResolveDelta.TakeReport();
+        try
+        {
+            Write(0, 6, 1);
+            Write(1, 6, 1);
+            var banks = Banks();
+            Run(banks, 0);
+            _pipelines.Delta = (_, _) => throw new InvalidOperationException("no base to ask a delta of");
+            using var prefetch = Prefetch();
+            var source = new DrawJobSource(new object(), 7);
+            ParallelProgramPrefetch.Job Draw(RegisterStamp moved)
+            {
+                banks.MarkWritten(1u << (int)moved);
+                // Not the parameterless form, which may hand out the last snapshot again, stamps and all.
+                var job = prefetch.SubmitDrawAhead(banks.Snapshot(null), 0, 0, countsAddress: Record(1), source: source);
+                prefetch.WaitIdle();
+                return job;
+            }
+
+            var first = Draw(RegisterStamp.PixelUserData);
+            Write(1, 0, 1);
+            var empty = Draw(RegisterStamp.ContextDynamic);
+            Write(1, 6, 1);
+            var third = Draw(RegisterStamp.PixelUserData);
+
+            Assert.Equal((-1L, empty.Index), (empty.DeltaOf, third.DeltaOf));
+            Assert.Equal((1, 3, 1), (first.State, empty.State, third.State));
+            Assert.Same(_pipelines.Graphics, third.Programs);
+            var report = ResolveDelta.TakeReport();
+            Assert.Contains("empty_kept=0,", report);
+            Assert.Contains("unresolved=1,", report);
+        }
+        finally
+        {
+            ResolveDelta.Mode = mode;
+        }
+    }
+
     // {the job, whether it is left without programs}: not while a dispatch ahead of the draw has yet to run, not while the
     // GPU may still write the record, not for a program never seen, not with the switch off or on verify, and not for counts
     // that are not zero.

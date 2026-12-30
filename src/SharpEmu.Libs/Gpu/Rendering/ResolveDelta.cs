@@ -61,7 +61,10 @@ public enum ResolveDeltaUnmarked
     Indexed,
     /// <summary>Another user data word holds the first instance.</summary>
     StartInstance,
-    /// <summary>The record a non-indexed indirect draw reads its counts from is another one.</summary>
+    /// <summary>
+    /// One is a non-indexed indirect draw with a counts record and the other is not; with SHARPEMU_RESOLVE_DELTA_RECORDS=0
+    /// also two such draws with different records.
+    /// </summary>
     CountsAddress,
     /// <summary>A register bank other than the user data moved.</summary>
     Banks,
@@ -108,6 +111,12 @@ public sealed class ResolveDeltaBase
         Programs = null;
         Described = false;
     }
+
+    /// <summary>
+    /// The base stays what it is and answers for the job `index` as well: a draw that resolved nothing and whose registers
+    /// are the base's but for the user data (ParallelProgramPrefetch.KeepBaseOverEmptyDraw).
+    /// </summary>
+    internal void StandFor(long index) => Index = index;
 }
 
 /// <summary>
@@ -145,6 +154,7 @@ public static class ResolveDelta
     private static readonly ThreadCounter _marked = new();
     private static readonly ThreadCounter _taken = new();
     private static readonly ThreadCounter _unchanged = new();
+    private static readonly ThreadCounter _emptyKept = new();
     private static readonly ThreadCounter _verified = new();
     private static readonly ThreadCounter _raced = new();
     private static readonly ThreadCounter _replanned = new();
@@ -169,6 +179,9 @@ public static class ResolveDelta
 
     internal static void NoteRefused(ResolveDeltaRefusal refusal) => _refused[(int)refusal].Increment();
 
+    // A draw that draws nothing left its base to the draw after it.
+    internal static void NoteEmptyKept() => _emptyKept.Increment();
+
     internal static void NoteVerified() => _verified.Increment();
 
     internal static void NoteRaced() => _raced.Increment();
@@ -181,6 +194,7 @@ public static class ResolveDelta
         var text = new StringBuilder();
         text.Append(CultureInfo.InvariantCulture,
             $"resolve_delta=(mode={Mode.ToString().ToLowerInvariant()},marked={_marked.Take()},taken={_taken.Take()},unchanged={_unchanged.Take()},");
+        text.Append(CultureInfo.InvariantCulture, $"empty_kept={_emptyKept.Take()},");
         text.Append(CultureInfo.InvariantCulture, $"verified={_verified.Take()},verify_raced={_raced.Take()},verify_replanned={_replanned.Take()},refused_by=(");
         for (var index = 0; index < _refused.Length; index++)
         {

@@ -2068,7 +2068,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         if (job.CountsAddress != 0 && DrawsNothing(job))
         {
             Interlocked.Increment(ref _emptyJobs);
-            _shards[job.Shard].Last.KeepNone(job.Index);
+            KeepBaseOverEmptyDraw(job);
             Settle(job, 3);
             return;
         }

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -55,9 +56,33 @@ public sealed partial class ParallelProgramPrefetch
         : source.SubmitId != _lastDraw.Source.SubmitId ? ResolveDeltaUnmarked.Submit
         : job.Indexed != _lastDraw.Indexed ? ResolveDeltaUnmarked.Indexed
         : job.StartInstanceUserData != _lastDraw.StartInstanceUserData ? ResolveDeltaUnmarked.StartInstance
-        : job.CountsAddress != _lastDraw.CountsAddress ? ResolveDeltaUnmarked.CountsAddress
+        : CountsRecordsApart(job.CountsAddress, _lastDraw.CountsAddress) ? ResolveDeltaUnmarked.CountsAddress
         : !DrawDelta.OnlyUserDataMoved(_lastDraw.Registers.MovedIn(job.Banks)) ? ResolveDeltaUnmarked.Banks
         : ResolveDeltaUnmarked.Count;
+
+    // The record of a non-indexed indirect draw (Job.CountsAddress) is read for its counts alone, by DrawsNothing and by the
+    // draw: no program, input or binding is resolved from it. So two such draws are a delta whatever their records; a draw
+    // with a record and one without are kept apart, as two kinds of draw (SHARPEMU_RESOLVE_DELTA_RECORDS; 0: another record
+    // is no delta).
+    private static bool CountsRecordsApart(ulong address, ulong last) =>
+        LiveSwitches.ResolveDeltaRecords.Value == 1 ? (address != 0) != (last != 0) : address != last;
+
+    // The job of a draw that draws nothing resolves no programs. Marked a delta of the shard's base, its registers are the
+    // base's but for the user data, and so are those of a draw marked a delta of it: the base stands for it, and that draw
+    // is resolved from the base. Otherwise the base is none.
+    private void KeepBaseOverEmptyDraw(Job job)
+    {
+        var last = _shards[job.Shard].Last;
+        if (LiveSwitches.ResolveDeltaRecords.Value == 1 && ResolveDelta.Mode != ResolveDelta.DeltaMode.Off && job.DeltaOf >= 0 &&
+            last.Index == job.DeltaOf && last.Programs is not null)
+        {
+            last.StandFor(job.Index);
+            ResolveDelta.NoteEmptyKept();
+            return;
+        }
+
+        last.KeepNone(job.Index);
+    }
 
     private void RememberDraw(Job job, in DrawJobSource source)
     {
