@@ -567,7 +567,7 @@ static inline void sharpemu_store_element_coherent(device uint* b, uint addr, ui
 
 static inline uint sharpemu_ballot(bool value)
 {
-    return (uint)(uint64_t)simd_ballot(value);
+    return value ? 1u : 0u;
 }
 
 // The nearest launched lane at or below lane, else the lowest launched one. A fragment
@@ -792,9 +792,9 @@ struct Gen5PsOut
 
 fragment Gen5PsOut gen5_ps(
     Gen5PsIn sharpemu_in [[stage_in]],
-    constant Gen5StageResources& sharpemu_resources [[buffer(0)]],
-    uint sharpemu_lane [[thread_index_in_simdgroup]])
+    constant Gen5StageResources& sharpemu_resources [[buffer(0)]])
 {
+    const uint sharpemu_lane = 0u;
     uint s106, s107, s126, s127;
     uint v0, v1, v2, v3;
     bool exec = true;

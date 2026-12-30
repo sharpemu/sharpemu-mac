@@ -1359,12 +1359,13 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         bool manualInterpolation = false,
         ulong sampleZeroState = 0,
         bool perPixelSampleInputs = false,
-        bool provokingVertexLast = false)
+        bool provokingVertexLast = false,
+        Gen5MslCodegenOptions? options = null)
     {
         var request = Request(words, inputs, enable ?? inputs, cntl ?? [], customMask, supportsPerVertex, outputKind,
             frontFaceAllBits, ieeeMode, fromPrimitive, manualInterpolation, sampleZeroState, perPixelSampleInputs,
             provokingVertexLast);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
         return shader;
     }
 

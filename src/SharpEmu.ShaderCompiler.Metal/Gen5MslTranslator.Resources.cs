@@ -134,7 +134,14 @@ public static partial class Gen5MslTranslator
                 break;
             }
 
-            if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
+            if (context.RunsSingleLanes)
+            {
+                // Whatever stopped it: with wave lanes the program is the one it always was, and fails for its own reasons.
+                Interlocked.Increment(ref _singleLanesRefused);
+                Console.Error.WriteLine($"[MSL][SINGLE-LANE] 0x{request.Hash:X16} retranslated with wave lanes: {error}");
+                options = options with { SinglePixelLanes = false };
+            }
+            else if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
             {
                 options = options with { HalfLocalWaveLoops = false };
             }
@@ -164,6 +171,11 @@ public static partial class Gen5MslTranslator
             {
                 return false;
             }
+        }
+
+        if (shader.RunsSingleLanes)
+        {
+            Interlocked.Increment(ref _singleLanePrograms);
         }
 
         NoteStandInClock(request);
@@ -367,6 +379,8 @@ public static partial class Gen5MslTranslator
                     ? request.PixelInputCntl[(int)index]
                     : index;
             }
+
+            _singleLanes = PlanSingleLanes(out _waveLanesReason);
         }
 
         // ---- declarations ----

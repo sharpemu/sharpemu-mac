@@ -54,6 +54,8 @@ public static partial class Gen5MslTranslator
         public int FalseTarget = ExitTarget;
         public string Condition = string.Empty;
         public List<string> DispatcherLines = [];
+        // The guest branch a CondJump was made from.
+        public uint? BranchPc;
 
         public static BlockTerminator Exit(params string[] lines) => new()
         {

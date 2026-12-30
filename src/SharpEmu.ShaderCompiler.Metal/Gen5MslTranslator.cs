@@ -832,7 +832,7 @@ public static partial class Gen5MslTranslator
 
         private bool HasRealWaveLanes =>
             _stage is Gen5MslStage.Compute or Gen5MslStage.Mesh ||
-            (_stage == Gen5MslStage.Pixel && _request.EnableGraphicsSubgroupOperations);
+            (_stage == Gen5MslStage.Pixel && _request.EnableGraphicsSubgroupOperations && _singleLanes is null);
 
         /// <summary>True where guest LDS is threadgroup memory the wave's lanes share.
         /// Every other stage keeps it as per-invocation scratch, real lanes or not: a
@@ -1050,6 +1050,12 @@ public static partial class Gen5MslTranslator
 
                 var source = new StringBuilder();
                 EmitModule(source, blocks);
+                if (SingleLaneRefusal is not null)
+                {
+                    error = SingleLaneRefusal;
+                    return false;
+                }
+
                 shader = new Gen5MslShader(
                     source.ToString(),
                     EntryPointName,
@@ -1080,6 +1086,8 @@ public static partial class Gen5MslTranslator
                         : null,
                     CannotDiscard = _stage == Gen5MslStage.Pixel && _usesPixelValidMask && !_validMaskFromExec &&
                         !_request.Bindings.UsesQuadCoverage,
+                    RunsSingleLanes = RunsSingleLanes,
+                    WaveLanesReason = _waveLanesReason,
                     ColorOutputMask = _stage == Gen5MslStage.Pixel ? ColorOutputLocations(_pixelOutputBindings) : 0,
                     PersistentThreads = IsPersistentThreadsKernel(),
                     GroupsWaitForEachOther = GroupsWaitForEachOther,
@@ -1706,6 +1714,7 @@ public static partial class Gen5MslTranslator
             }
             else
             {
+                NoteFlatBody("as a dispatcher");
                 body.AppendLine("    while (active)");
                 body.AppendLine("    {");
                 if (MaxDispatcherSteps > 0)
@@ -2653,7 +2662,7 @@ public static partial class Gen5MslTranslator
                     {
                         condition = CallMismatchCondition(callMatch);
                     }
-                    else if (!TryGetBranchCondition(instruction.Opcode, out condition))
+                    else if (!TryGetBranchCondition(instruction, out condition))
                     {
                         error = $"unsupported conditional branch {instruction.Opcode}";
                         return false;
@@ -2689,6 +2698,7 @@ public static partial class Gen5MslTranslator
                                 TrueTarget = ExitTarget,
                                 FalseTarget = fallthrough,
                                 Condition = condition,
+                                BranchPc = instruction.Pc,
                                 DispatcherLines =
                                 [
                                     $"pc = {fallthrough}u;",
@@ -2712,6 +2722,7 @@ public static partial class Gen5MslTranslator
                         TrueTarget = target,
                         FalseTarget = fallthrough >= blocks.Count ? ExitTarget : fallthrough,
                         Condition = condition,
+                        BranchPc = instruction.Pc,
                         DispatcherLines = fallthrough >= blocks.Count
                             ?
                             [
@@ -2778,9 +2789,9 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        private bool TryGetBranchCondition(string opcode, out string condition)
+        private bool TryGetBranchCondition(Gen5ShaderInstruction instruction, out string condition)
         {
-            condition = opcode switch
+            condition = LaneVccCondition(instruction) ?? instruction.Opcode switch
             {
                 "SCbranchScc0" => "!scc",
                 "SCbranchScc1" => "scc",

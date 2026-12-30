@@ -2500,7 +2500,7 @@ public static partial class Gen5MslTranslator
                 {
                     var result = Temp("uint", $"~{left}");
                     StoreScalar(destination, result);
-                    Line($"scc = {result} != 0u;");
+                    Line($"scc = {ResultIsSet(instruction, result, "0u")};");
                     return true;
                 }
                 case "SAbsI32":
@@ -2517,7 +2517,7 @@ public static partial class Gen5MslTranslator
                     // stage does not have: Metal runs a fragment's helper lanes itself.
                     var result = Temp("uint", left);
                     StoreScalar(destination, result);
-                    Line($"scc = {result} != 0u;");
+                    Line($"scc = {ResultIsSet(instruction, result, "0u")};");
                     return true;
                 }
                 case "SWqmB32":
@@ -2781,7 +2781,7 @@ public static partial class Gen5MslTranslator
             StoreScalar(destination, value2);
             if (sccStatement == "NONZERO")
             {
-                Line($"scc = {value2} != 0u;");
+                Line($"scc = {ResultIsSet(instruction, value2, "0u")};");
             }
             else if (sccStatement.Length != 0)
             {
@@ -3069,7 +3069,7 @@ public static partial class Gen5MslTranslator
             StoreScalar64(destination, stored);
             if (setsScc)
             {
-                Line($"scc = {stored} != 0ul;");
+                Line($"scc = {ResultIsSet(instruction, stored, "0ul")};");
             }
 
             return true;
