@@ -27,8 +27,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// plane is not kept: the plane is in neither the page index nor the image set.</item>
 /// <item>Single-copy holes and stale windows: an entry stands at the trap version it was checked at; when that moved,
 /// MetalGuestMemory.RevalidateInPlace asks under the window lock whether one is under this range and window.</item>
-/// <item>The mapping (the backing alias, compared on every hit) and what MetalGuestMemory.InPlaceAnswerStands
-/// checks live (nothing stages everything, no slot trap, no released chunk under the range).</item>
+/// <item>The mapping (the backing alias, resolved again only once the guest's mapping changed since the entry last answered,
+/// MetalRenderHost.MappingStamp.cs) and what MetalGuestMemory.InPlaceAnswerStands checks live (nothing stages everything, no slot trap, no released chunk under the range).</item>
 /// </list>
 /// Written bindings always take the full chain. Every miss is counted once, by the first check that failed.
 /// </summary>
@@ -50,11 +50,6 @@ internal sealed partial class MetalRenderHost
             return MissReadBinding(ref memo.RefusedTrace);
         }
 
-        if (!_backing.TryResolveBackingAliasSpan(address, size, out var alias))
-        {
-            return MissReadBinding(ref memo.RefusedUnmapped);
-        }
-
         var index = memo.Find(address, size, computeStage);
         if (index < 0)
         {
@@ -62,9 +57,33 @@ internal sealed partial class MetalRenderHost
         }
 
         ref var entry = ref memo.At(index);
-        if (entry.Alias != alias)
+        ref var side = ref memo.SideAt(index);
+        var alias = entry.Alias;
+        // Read before the range is resolved, so an entry is never stamped with a mapping newer than its answer.
+        var mapping = MappingNow();
+        var stamps = LiveSwitches.MappingStamp.Value;
+        if (stamps != 0 && mapping != 0 && side.Mapping == mapping)
         {
-            return MissReadBinding(ref memo.MissAlias);
+            memo.MappingStands++;
+            if (stamps == 2)
+            {
+                VerifyMappingStands(address, size, alias, mapping);
+            }
+        }
+        else
+        {
+            memo.MappingAsked++;
+            if (!_backing.TryResolveBackingAliasSpan(address, size, out var now))
+            {
+                return MissReadBinding(ref memo.RefusedUnmapped);
+            }
+
+            if (alias != now)
+            {
+                return MissReadBinding(ref memo.MissAlias);
+            }
+
+            side.Mapping = mapping;
         }
 
         var window = entry.Window!;
@@ -87,7 +106,6 @@ internal sealed partial class MetalRenderHost
 
         // Single-copy holes or stale windows changed somewhere since the entry was checked: whether any is under this
         // range and window is asked under the window lock.
-        ref var side = ref memo.SideAt(index);
         if (side.Trap != _guestMemory.TrapVersionNow)
         {
             if (!_guestMemory.RevalidateInPlace(window, entry.Buffer, alias, size, out var trap))
@@ -179,6 +197,18 @@ internal sealed partial class MetalRenderHost
         _readBindingHitIndex = index;
         range = new MetalGuestRange(entry.Buffer, entry.Offset, size, entry.GpuAddress);
         return true;
+    }
+
+    // =verify: the alias the entry holds is the one the range has now. A mapping published since the hit began is not the
+    // stamp's to answer for.
+    private void VerifyMappingStands(ulong address, ulong size, ulong alias, long mapping)
+    {
+        if ((!_backing.TryResolveBackingAliasSpan(address, size, out var now) || now != alias) && MappingNow() == mapping)
+        {
+            throw Fatal(
+                $"A memoised read-only binding's alias moved under the same mapping: address=0x{address:X16} size=0x{size:X} " +
+                $"alias=0x{alias:X} now=0x{now:X}.");
+        }
     }
 
     // Whether an image may own a page of a range none owned when the entry was last asked. Asking walks the range's 64 KiB
