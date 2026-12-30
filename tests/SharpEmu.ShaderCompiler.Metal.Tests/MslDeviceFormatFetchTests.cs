@@ -77,11 +77,13 @@ public sealed partial class MslDeviceFormatFetchTests(ITestOutputHelper output)
         var once = Run(accesses, load, guest, shared, out var faults, loads: loads);
         var each = Run(accesses, load, guest, alone, out var eachFaults, loads: loads);
         if (once is null || each is null) return;
+        var raw = shared.SharedLoadTests != alone.SharedLoadTests;
         var wrong = new List<string>();
         var read = 0;
         for (var at = 0; at < once.Length; at += 4)
         {
-            read += each.AsSpan(at, 4).IndexOfAnyExcept(0u, 1u, 0x3F800000u) >= 0 ? 1 : 0;
+            // A raw load of two or three dwords leaves what the other registers held: its first dword counts.
+            read += each.AsSpan(at, raw ? 1 : 4).IndexOfAnyExcept(0u, 1u, 0x3F800000u) >= 0 ? 1 : 0;
             if (!once.AsSpan(at, 4).SequenceEqual(each.AsSpan(at, 4)))
             {
                 var access = accesses[at / 4 / Lanes];
@@ -93,7 +95,16 @@ public sealed partial class MslDeviceFormatFetchTests(ITestOutputHelper output)
 
         output.WriteLine($"{read} of {once.Length / 4} loads returned data");
         Assert.True(wrong.Count == 0, $"{wrong.Count} differ\n{string.Join('\n', wrong.Take(8))}");
-        Assert.Equal(eachFaults, faults);
+        if (raw)
+        {
+            Assert.Equal(eachFaults, faults);
+        }
+        else
+        {
+            // The decoder of every component also looks up those no destination selects and those of an element it then drops.
+            Assert.All(faults!.Zip(eachFaults!), static pair => Assert.Equal(0u, pair.First & ~pair.Second));
+        }
+
         Assert.True(read > once.Length / 4 / 5, $"only {read} of {once.Length / 4} loads returned data");
     }
 

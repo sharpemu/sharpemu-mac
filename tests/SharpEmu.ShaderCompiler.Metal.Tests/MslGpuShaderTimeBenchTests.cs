@@ -96,13 +96,15 @@ public sealed class MslGpuShaderTimeBenchTests(ITestOutputHelper output)
     // one x2, then one s_buffer_load_dwordx4; the sum of all dwords names the next record.
     private static readonly uint[] DeviceRecords =
     [
-        0x7E0602FF, 0x40000000,     // v_mov_b32 v3, 0x40000000: the guest base
+        0xE0300000, 0x80020300,     // buffer_load_dword v3, off, s[8:11], 0: the guest base, which the planner must not know
+        0xBF8C3F70,                 // s_waitcnt vmcnt(0)
         0x7E080503,                 // v_readfirstlane_b32 s4, v3
         0xBE850380,                 // s_mov_b32 s5, 0
         0xF4080302, 0xFA000000,     // s_load_dwordx4 s[12:15], s[4:5], 0
         0xF4080402, 0xFA000010,     // s_load_dwordx4 s[16:19], s[4:5], 16
         0xBF8CC07F,                 // s_waitcnt lgkmcnt(0)
         0x34180083,                 // v_lshlrev_b32 v12, 3, v0
+        0x34040082,                 // v_lshlrev_b32 v2, 2, v0
         0x7E020280,                 // v_mov_b32 v1, 0
         0xBE8003FF, 0x00000040,     // s_mov_b32 s0, 64
         // loop:
@@ -123,7 +125,7 @@ public sealed class MslGpuShaderTimeBenchTests(ITestOutputHelper output)
         0x81808100,                 // s_sub_i32 s0, s0, 1
         0xBF078000,                 // s_cmp_lg_u32 s0, 0
         0xBF85FFC7,                 // s_cbranch_scc1 loop
-        0xE0700000, 0x80020100,     // buffer_store_dword v1, off, s[8:11], 0
+        0xE0701010, 0x80020102,     // buffer_store_dword v1, v2, s[8:11], 0 offen offset:16
         0xBF810000,                 // s_endpgm
     ];
 
@@ -143,11 +145,6 @@ public sealed class MslGpuShaderTimeBenchTests(ITestOutputHelper output)
     [Fact]
     public void DeviceDescriptorRecordsPerDwordVersusPerLoad()
     {
-        if (!Enabled)
-        {
-            return;
-        }
-
         Gen5MslShader Record(bool shared)
         {
             var userData = new uint[16];
@@ -163,13 +160,34 @@ public sealed class MslGpuShaderTimeBenchTests(ITestOutputHelper output)
         }
 
         var (perDword, perLoad) = (Record(shared: false), Record(shared: true));
+        if (!Enabled)
+        {
+            return;
+        }
+
+        var bound = new byte[1024];
+        BitConverter.TryWriteBytes(bound, (uint)GuestBase);
         var (tables, _) = MetalNative.CreateGuestMapping(GuestBase, DeviceRecordTables(), faultWords: 0x1000);
+        byte[] Sums(Gen5MslShader shader)
+        {
+            Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
+            using var lease = MetalNative.Lease(library);
+            Assert.True(MetalNative.TryExecuteWithArgumentBuffer(library, shader.EntryPoint, bound, new byte[PushData.ByteSize],
+                shader.ArgumentLayout!, Threads, out var result, out var stepCaps, out var runError, tables: tables), runError);
+            Assert.Equal(0u, stepCaps);
+            return result;
+        }
+
+        // Both walk the same records: every thread's sum names its next one.
+        var sums = Sums(perDword);
+        Assert.Equal(sums, Sums(perLoad));
+        Assert.True(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(sums.AsSpan(16, (int)Threads * 4)).ToArray().Distinct().Count() > 48);
         for (var round = 0; round < 8; round++)
         {
             // In turns, so a clock that drifts does not favour one of them.
             var first = round % 2 == 0;
-            Time(first ? perDword : perLoad, first ? "device records, per dword" : "device records, per load", tables);
-            Time(first ? perLoad : perDword, first ? "device records, per load" : "device records, per dword", tables);
+            Time(first ? perDword : perLoad, first ? "device records, per dword" : "device records, per load", tables, bound: bound);
+            Time(first ? perLoad : perDword, first ? "device records, per load" : "device records, per dword", tables, bound: bound);
         }
     }
 
@@ -181,11 +199,11 @@ public sealed class MslGpuShaderTimeBenchTests(ITestOutputHelper output)
     }
 
     private MetalNative.BenchmarkResult Time(
-        Gen5MslShader shader, string label, IReadOnlyList<DeviceTable>? tables = null, nuint? mathMode = null)
+        Gen5MslShader shader, string label, IReadOnlyList<DeviceTable>? tables = null, nuint? mathMode = null, byte[]? bound = null)
     {
         Assert.True(
             MetalNative.TryBenchmark(
-                shader, new byte[1024], new byte[PushData.ByteSize], Groups, Threads, Iterations,
+                shader, bound ?? new byte[1024], new byte[PushData.ByteSize], Groups, Threads, Iterations,
                 out var result, out var error, tables, mathMode),
             error);
         output.WriteLine($"{label,-34} {result.GpuMilliseconds,9:F3} ms GPU   maxThreads {result.MaxThreadsPerThreadgroup}");
