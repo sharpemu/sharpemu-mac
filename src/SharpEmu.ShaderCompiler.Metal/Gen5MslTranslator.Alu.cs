@@ -181,10 +181,17 @@ public static partial class Gen5MslTranslator
                     // Under wave64 sharpemu_lane is the full 0..63 index, so only the
                     // one matching lane writes; wave32 has 32 lanes. The lane is the guest wave's:
                     // one past the threads here matches none of them (GuestLaneSlots).
-                    StoreVector(
-                        destination,
-                        $"(sharpemu_lane == (({lane}) & {GuestLaneMask}u)) ? ({source}) : v[{destination}]",
-                        guardWithExec: false);
+                    if (LanePlan is not { } lanes || !lanes.CopyOnlyWrites.Contains(instruction.Pc))
+                    {
+                        var parked = LanePlan?.ParkedMasks.Contains(instruction.Pc) == true
+                            ? Temp("uint", $"sharpemu_ballot((({source}) & 1u) != 0u)")
+                            : source;
+                        StoreVector(
+                            destination,
+                            $"(sharpemu_lane == (({lane}) & {GuestLaneMask}u)) ? ({parked}) : v[{destination}]",
+                            guardWithExec: false);
+                    }
+
                     StoreGuestLaneSlots(instruction, destination, source, lane);
                     if (LaneSpillPlan() is { } spills &&
                         spills.CopyWrites.TryGetValue(instruction.Pc, out var spillCopy))

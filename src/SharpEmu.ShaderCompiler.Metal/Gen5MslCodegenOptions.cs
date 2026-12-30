@@ -547,6 +547,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_PIXEL_LANE_BITS=0 keeps the ballots in these programs.</summary>
     public bool PixelLaneBits { get; init; } = true;
 
+    /// <summary>A wave32 compute program keeps each lane's own bit in its mask registers where the same analysis can follow
+    /// them, and its lanes take a branch over a body that needs no other lane on their own. The wave is asked, by a ballot or
+    /// simd_any, only where an instruction reads a mask as a number or another lane (Gen5MslTranslator.ComputeLaneBits.cs).
+    /// SHARPEMU_MSL_COMPUTE_LANE_BITS=0 keeps the ballots in every compute program.</summary>
+    public bool ComputeLaneBits { get; init; } = true;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -640,6 +646,7 @@ public sealed record Gen5MslCodegenOptions(
             "always" => Gen5MslLabelledFlow.Always,
             _ => Gen5MslLabelledFlow.AsLastResort,
         },
+        ComputeLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_COMPUTE_LANE_BITS") != "0",
         PixelLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_LANE_BITS") != "0",
         SinglePixelLanes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_SINGLE_LANE") != "0",
         ShaderClockWideStep = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHADER_CLOCK_STEP") != "0",

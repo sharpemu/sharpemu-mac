@@ -44,7 +44,8 @@ public static partial class Gen5MslTranslator
     /// <summary>Whether a block's MSL needs the other fragments of the SIMD-group or the quad there.</summary>
     internal static bool NeedsOtherLanes(string text) =>
         text.Contains("simd_", StringComparison.Ordinal) || text.Contains("quad_", StringComparison.Ordinal) ||
-        text.Contains("sharpemu_ballot(", StringComparison.Ordinal) || text.Contains("sharpemu_present_lane(", StringComparison.Ordinal);
+        text.Contains("sharpemu_ballot(", StringComparison.Ordinal) || text.Contains("sharpemu_present_lane(", StringComparison.Ordinal) ||
+        text.Contains("threadgroup_barrier(", StringComparison.Ordinal);
 
     /// <summary>Whether a block's MSL asks for the quad's derivatives, itself or for a level of detail.</summary>
     internal static bool TakesDerivatives(string text)
@@ -109,7 +110,9 @@ public static partial class Gen5MslTranslator
             PlanLanes(_options.SinglePixelLanes, crossLanes: false, null, out reason);
 
         private Gen5SingleLanePlan? PlanLaneBits(IReadOnlySet<uint> waveBranches, out string? reason) =>
-            PlanLanes(_options.PixelLaneBits, crossLanes: true, waveBranches, out reason);
+            _stage == Gen5MslStage.Compute
+                ? PlanComputeLaneBits(waveBranches, out reason)
+                : PlanLanes(_options.PixelLaneBits, crossLanes: true, waveBranches, out reason);
 
         private Gen5SingleLanePlan? PlanLanes(bool enabled, bool crossLanes, IReadOnlySet<uint>? waveBranches, out string? reason)
         {
@@ -183,7 +186,7 @@ public static partial class Gen5MslTranslator
             var depth = _laneConstructs.Count;
             for (var block = 0; block < body.Length; block++)
             {
-                if (body[block])
+                if (body[block] && !StaysInItsRound(block, body))
                 {
                     EnterLaneBranch(block);
                 }
@@ -221,7 +224,11 @@ public static partial class Gen5MslTranslator
         // Called for every copy of a block the structured body gets.
         private void NoteStructuredBlock(int block)
         {
-            if (_laneConstructs.Count != 0 && NeedsFragmentsTogether(block))
+            if (_stage == Gen5MslStage.Compute)
+            {
+                NoteStructuredComputeBlock(block);
+            }
+            else if (_laneConstructs.Count != 0 && NeedsFragmentsTogether(block))
             {
                 BranchesForTheWave.UnionWith(_laneConstructs);
                 SingleLaneRefusal ??= $"block {block} needs its quad or wave and was written where fragments may be alone";

@@ -2549,12 +2549,13 @@ public static partial class Gen5MslTranslator
             var waveReductions = FindWaveReductions(block);
             FindWaveScans(blocks);
             _waveScanResults.Clear();
+            BeginLaneUses(blockIndex, instructions[block.StartIndex].Pc);
             for (var index = block.StartIndex; index < block.EndIndex; index++)
             {
                 var instruction = instructions[index];
                 var isTerminator = index == block.EndIndex - 1;
                 // A reduction's V_CNDMASK stays out of an EXEC run: its kept result is read after the run would close.
-                var inExecRun = IsExecRunInstruction(instruction) &&
+                var inExecRun = IsExecRunInstruction(instruction) && !ConvertsMasks(instruction) &&
                     !IsUnobservedAluInstruction(instruction) &&
                     !(!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1])) &&
                     !IsWaveScanInstruction(instruction) &&
@@ -2755,6 +2756,8 @@ public static partial class Gen5MslTranslator
                     OpenExecRun();
                 }
 
+                var convertedFrom = _body.Length;
+                var converted = ConvertMasks(instruction);
                 var emittedFrom = _body.Length;
                 if (IsWaveScanInstruction(instruction))
                 {
@@ -2783,6 +2786,8 @@ public static partial class Gen5MslTranslator
                 }
                 else
                 {
+                    RestoreConvertedMasks(converted);
+                    NoteLaneUse(blockIndex, instruction, convertedFrom);
                     EmitInterpolationRewrites(instruction.Pc);
                     ReleaseGuestLaneSlots(instruction);
                     if (waveReductions is not null)

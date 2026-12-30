@@ -146,11 +146,12 @@ public static partial class Gen5MslTranslator
             {
                 waveBranches.UnionWith(context.BranchesForTheWave);
             }
-            else if (context.MasksHoldLaneBits)
+            else if (context.MasksHoldLaneBits &&
+                (request.Stage != ShaderStage.Compute || (context.ExactLanesRefusal is null && !context.ExecRunRefused)))
             {
                 Interlocked.Increment(ref _laneBitsRefused);
                 Console.Error.WriteLine($"[MSL][LANE-BITS] 0x{request.Hash:X16} retranslated with ballots: {error}");
-                options = options with { PixelLaneBits = false };
+                options = options with { PixelLaneBits = false, ComputeLaneBits = false };
             }
             else if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
             {
