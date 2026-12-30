@@ -806,7 +806,7 @@ static inline bool sharpemu_step_capped(device atomic_uint* report)
     v2 = sharpemu_local_id.z;
     s106 = 0u;
     s107 = 0u;
-    s126 = sharpemu_ballot(active);
+    s126 = (active) ? 1u : 0u;
     s127 = 0u;
 
     if (!active)

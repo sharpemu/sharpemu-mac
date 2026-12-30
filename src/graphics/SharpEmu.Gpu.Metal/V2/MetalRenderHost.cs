@@ -3784,7 +3784,7 @@ internal sealed partial class MetalRenderHost :
             .Append(" cp_overlay_reads=").Append(TakeOverlayReads())
             .Append(CompletionStoreCounterText())
             .Append(EncodedAfterCommitText())
-            .Append(' ').Append(_deviceAddressTableVersions?.TakeCounters() ?? "da_fine_index=[off]")
+            .Append(' ').Append(_flatAddressTable?.TakeCounters() ?? _deviceAddressTableVersions?.TakeCounters() ?? "da_fine_index=[off]")
             .Append(" label_overlay_hits=").Append(TakeLabelOverlayHits())
             .Append(TakeLabelReaderCounters())
             .Append(SharpEmu.ShaderCompiler.WorkerScratch.TakeCounters())
@@ -4241,6 +4241,7 @@ internal sealed partial class MetalRenderHost :
             _stagedRanges?.Dispose();
             DisposeIndirectMeshlets();
             _deviceAddressTableVersions?.Dispose();
+            _flatAddressTable?.Dispose();
             _guestMemory.Dispose();
         }
 

@@ -14,7 +14,7 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 /// against the decoder that emits every component at the load: a program that walks random V#s, each with its own format,
 /// destination selectors, stride, swizzle, OOB_SELECT and alignment, stores the same words in both forms.
 /// </summary>
-public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
+public sealed partial class MslDeviceFormatFetchTests(ITestOutputHelper output)
 {
     private const int Lanes = 32;
     private const int Page = 1 << DeviceAddressPaging.PageBits;
@@ -61,7 +61,9 @@ public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
     public void ATypedLoadThatReadsItsElementOnce_StoresWhatEveryComponentOnItsOwnDid(uint opcode, uint format) =>
         AssertSameWords(0xE8003000 | (format << 19) | (opcode << 16), (int)(100 + opcode));
 
-    private void AssertSameWords(uint load, int seed)
+    private void AssertSameWords(uint load, int seed) => AssertSameWords(load, seed, Once, EachComponent);
+
+    private void AssertSameWords(uint load, int seed, Gen5MslCodegenOptions shared, Gen5MslCodegenOptions alone, uint[]? loads = null)
     {
         const int records = 1024;
         const int descriptorPages = records * RecordBytes / Page;
@@ -70,16 +72,18 @@ public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
         var guest = new byte[(descriptorPages + dataPages) * Page];
         random.NextBytes(guest);
         var data = GuestBase + descriptorPages * Page;
-        var accesses = Enumerable.Range(0, records).Select(_ => RandomAccess(random, data, dataPages)).ToArray();
+        var accesses = Enumerable.Range(0, records).Select(_ => loads is null ? RandomAccess(random, data, dataPages) : RandomScalarAccess(random, data, dataPages)).ToArray();
 
-        var once = Run(accesses, load, guest, Once, out _);
-        var each = Run(accesses, load, guest, EachComponent, out _);
+        var once = Run(accesses, load, guest, shared, out var faults, loads: loads);
+        var each = Run(accesses, load, guest, alone, out var eachFaults, loads: loads);
         if (once is null || each is null) return;
+        var raw = shared.SharedLoadTests != alone.SharedLoadTests;
         var wrong = new List<string>();
         var read = 0;
         for (var at = 0; at < once.Length; at += 4)
         {
-            read += each.AsSpan(at, 4).IndexOfAnyExcept(0u, 1u, 0x3F800000u) >= 0 ? 1 : 0;
+            // A raw load of two or three dwords leaves what the other registers held: its first dword counts.
+            read += each.AsSpan(at, raw ? 1 : 4).IndexOfAnyExcept(0u, 1u, 0x3F800000u) >= 0 ? 1 : 0;
             if (!once.AsSpan(at, 4).SequenceEqual(each.AsSpan(at, 4)))
             {
                 var access = accesses[at / 4 / Lanes];
@@ -91,6 +95,16 @@ public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
 
         output.WriteLine($"{read} of {once.Length / 4} loads returned data");
         Assert.True(wrong.Count == 0, $"{wrong.Count} differ\n{string.Join('\n', wrong.Take(8))}");
+        if (raw)
+        {
+            Assert.Equal(eachFaults, faults);
+        }
+        else
+        {
+            // The decoder of every component also looks up those no destination selects and those of an element it then drops.
+            Assert.All(faults!.Zip(eachFaults!), static pair => Assert.Equal(0u, pair.First & ~pair.Second));
+        }
+
         Assert.True(read > once.Length / 4 / 5, $"only {read} of {once.Length / 4} loads returned data");
     }
 
@@ -200,7 +214,7 @@ public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
             Enumerable.Range(0, Lanes).Select(_ => random.Next(12) == 0 ? 0xFFFFFFFFu - (uint)random.Next(24) : (uint)Pick(0, 0, 4, 8, random.Next(20))).ToArray());
     }
 
-    private static uint[] Program(int records, uint load, bool onlyLaneZero = false)
+    private static uint[] Program(int records, uint load, bool onlyLaneZero = false, uint[]? loads = null)
     {
         var words = new List<uint>
         {
@@ -231,9 +245,9 @@ public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
             words.Add(0x7DA40080);                  // v_cmpx_eq_u32 0, v0
         }
 
+        words.AddRange(loads ?? [load, 0x10030806]); // the load of v[8:11] at v[6:7] through s[12:15], s16 idxen offen
         words.AddRange(
         [
-            load, 0x10030806,                       // the load of v[8:11] at v[6:7] through s[12:15], s16 idxen offen
             0xBF8C3F70,                             // s_waitcnt vmcnt(0)
             0x8F148906,                             // s_lshl_b32 s20, s6, 9
             0x4A0A0414,                             // v_add_nc_u32 v5, s20, v2
@@ -260,17 +274,19 @@ public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
         userData[11] = Identity | (20u << 12);
         var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Compute, localSizeX: Lanes,
             runtimeInputs: new ResourceRuntimeInputs { UserData = userData });
-        Assert.Contains(request.Memory.Entries, static access => access.DeviceDescriptor);
+        // A scalar load through such a V# has no resource instead.
+        Assert.Contains(request.Memory.Entries, static access => access.DeviceDescriptor ||
+            access is { Kind: MemoryResourceKind.ScalarBuffer, PlanningOnly: false, Resource: MemoryAccessInfo.NoResource });
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, options), error);
         return shader!;
     }
 
     /// <summary>The four registers of every lane after the load through each V#, and the fault bitmap.</summary>
     private uint[]? Run(Access[] accesses, uint load, byte[] guest, Gen5MslCodegenOptions options,
-        out uint[]? faults, bool onlyLaneZero = false)
+        out uint[]? faults, bool onlyLaneZero = false, uint[]? loads = null, int? countedPage = null)
     {
         faults = null;
-        var shader = Compile(Program(accesses.Length, load, onlyLaneZero), accesses.Length, options);
+        var shader = Compile(Program(accesses.Length, load, onlyLaneZero, loads), accesses.Length, options);
         if (!RequireDevice()) return null;
 
         guest = (byte[])guest.Clone();
@@ -288,7 +304,7 @@ public sealed class MslDeviceFormatFetchTests(ITestOutputHelper output)
             }
         }
 
-        var (tables, faultBuffer) = MetalNative.CreateGuestMapping(GuestBase, guest, FaultWords);
+        var (tables, faultBuffer) = MetalNative.CreateGuestMapping(GuestBase, guest, FaultWords, countedPage: countedPage);
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);
         try
         {

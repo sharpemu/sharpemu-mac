@@ -151,9 +151,11 @@ pages for that command buffer, so the windows are kept small:
   (`MetalStagingPool`, `MetalStagedStorage`, `MetalStagedRangeCache`).
 - Windows are `hazardTrackingModeUntracked`. A submission names only the windows
   its own resolves touched.
-- Shader programs that follow raw 64-bit device addresses search a sorted range
-  table (`MetalDeviceAddressTable`, `sharpemu_resolve_device_address` in
-  `Templates/resource_prelude.msl`). `MetalRenderHost.DeviceAddressReach.cs`
+- Shader programs that follow raw 64-bit device addresses translate them with two
+  loads from a flat table (`MetalFlatAddressTable`, `DeviceAddressFlatLayout`,
+  `Templates/address_flat_prelude.msl`), made from the sorted ranges of
+  `MetalDeviceAddressTable`. `SHARPEMU_MSL_FLAT_ADDRESSES=0` searches those ranges
+  instead (`Templates/address_search_prelude.msl`). `MetalRenderHost.DeviceAddressReach.cs`
   learns which windows such programs reach and names them in later submissions.
 
 The guest backing itself is chunked purgeable memory by default

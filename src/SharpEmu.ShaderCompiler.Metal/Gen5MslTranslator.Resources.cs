@@ -32,10 +32,10 @@ public static partial class Gen5MslTranslator
     public const uint MaxAddressRangeCount = 65536;
 
     /// <summary>The device-address helpers every program with a page table carries, for device tests.</summary>
-    internal static string DeviceAddressPrelude()
+    internal static string DeviceAddressPrelude(bool flat = false)
     {
         var source = new StringBuilder();
-        CompilationContext.EmitResourcePreludeForTests(source);
+        CompilationContext.EmitResourcePreludeForTests(source, flat);
         return source.ToString();
     }
 
@@ -146,11 +146,23 @@ public static partial class Gen5MslTranslator
             {
                 waveBranches.UnionWith(context.BranchesForTheWave);
             }
-            else if (context.MasksHoldLaneBits)
+            else if (context.MasksHoldLaneBits &&
+                (request.Stage != ShaderStage.Compute || (context.ExactLanesRefusal is null && !context.ExecRunRefused)))
             {
                 Interlocked.Increment(ref _laneBitsRefused);
                 Console.Error.WriteLine($"[MSL][LANE-BITS] 0x{request.Hash:X16} retranslated with ballots: {error}");
-                options = options with { PixelLaneBits = false };
+                options = options with { PixelLaneBits = false, ComputeLaneBits = false };
+            }
+            else if (context.TakesLaneSkips && context.SingleLaneRefusal is not null)
+            {
+                // The half takes these branches, as without the option.
+                Interlocked.Increment(ref _laneSkipsRefused);
+                if (context.BranchesForTheWave.IsSubsetOf(waveBranches))
+                {
+                    options = options with { LaneSkips = false };
+                }
+
+                waveBranches.UnionWith(context.BranchesForTheWave);
             }
             else if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
             {
@@ -191,6 +203,11 @@ public static partial class Gen5MslTranslator
         else if (shader.MasksHoldLaneBits)
         {
             Interlocked.Increment(ref _laneBitPrograms);
+        }
+        else if (shader.WaveLanesReason is { } reason)
+        {
+            Interlocked.Increment(ref _ballotPrograms);
+            Console.Error.WriteLine($"[MSL][BALLOTS] 0x{request.Hash:X16} keeps its ballots: {reason}");
         }
 
         NoteStandInClock(request);
@@ -322,6 +339,7 @@ public static partial class Gen5MslTranslator
             IReadOnlySet<uint> waveBranches)
         {
             _refusedHalfBranches = refusedHalfBranches;
+            _refusedLaneSkips = waveBranches;
             _request = request;
             _options = options;
             _sharedCalls = sharedCalls;
@@ -551,7 +569,8 @@ public static partial class Gen5MslTranslator
             return imageClass.Resources.Any(resource => resource < _ownPixelImages.Length && _ownPixelImages[resource]);
         }
 
-        internal static void EmitResourcePreludeForTests(StringBuilder source) => EmitResourcePrelude(source);
+        internal static void EmitResourcePreludeForTests(StringBuilder source, bool flat) =>
+            EmitResourcePrelude(source, flatDeviceAddresses: flat);
 
         // The Metal form of #1138's compact device-address lowering. A single-dword device-address
         // access calls sharpemu_load_device_dword / sharpemu_store_device_dword: one call in the MSL,
@@ -563,9 +582,10 @@ public static partial class Gen5MslTranslator
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
         private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false,
-            bool deviceFallbackCalls = false) =>
+            bool deviceFallbackCalls = false, bool flatDeviceAddresses = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
+                ("resolve_device_address", ResolveDeviceAddress(flatDeviceAddresses)),
                 ("device_address_linkage", DeviceAddressLinkage(outOfLineDeviceAddresses)),
                 ("device_fallbacks", deviceFallbackCalls ? DeviceFallbackHelpers : string.Empty),
                 ("missing_device_word", MissingDeviceWord(walksBvh)),
@@ -1584,6 +1604,17 @@ public static partial class Gen5MslTranslator
                     return true;
                 }
 
+                if (control.DwordCount is 2 or 3 or 4 && !control.SplitDescriptorFormat && SharesDeviceLoadTests(control.Glc))
+                {
+                    var dwords = DeviceElementDwords(descriptor, descriptorWord3, recordIndex, records, soffset, indexStride, placedAddress.Base, control.DwordCount);
+                    for (uint index = 0; index < control.DwordCount; index++)
+                    {
+                        StoreVector(control.VectorData + index, $"{dwords}[{index}]");
+                    }
+
+                    return true;
+                }
+
                 for (uint index = 0; index < control.DwordCount; index++)
                 {
                     StoreVector(control.VectorData + index, DeviceDescriptorWord(descriptor, byteOffset.At(index * sizeof(uint)), control.Glc, perLane: true));
@@ -1839,12 +1870,29 @@ public static partial class Gen5MslTranslator
                         return false;
                     }
 
-                    var descriptorOffset = Temp(
-                        "uint",
-                        $"({dynamicOffset} + {FormatUInt(unchecked((uint)control.ImmediateOffsetBytes + ((uint)component * sizeof(uint))))})");
-                    // Snapshot the V# before the first destination store: SDATA may overlap SBASE.
-                    deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
-                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: false);
+                    // Four dwords of the load at a time share their range test and lookup (Gen5MslTranslator.SharedLoads.cs).
+                    var sharesRun = TryDeviceDwordRun(instruction, component, control.Glc, out var deviceRun);
+                    if (sharesRun && component != deviceRun.First)
+                    {
+                        value = Temp("uint", $"{scalarRun}[{component - deviceRun.First}]");
+                    }
+                    else
+                    {
+                        var descriptorOffset = Temp(
+                            "uint",
+                            $"({dynamicOffset} + {FormatUInt(unchecked((uint)control.ImmediateOffsetBytes + ((uint)component * sizeof(uint))))})");
+                        // Snapshot the V# before the first destination store: SDATA may overlap SBASE.
+                        deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
+                        if (sharesRun)
+                        {
+                            scalarRun = DeviceDescriptorDwords(deviceDescriptor.Value, descriptorOffset, deviceRun.Count, perLane: PerLaneScalars(instruction.Pc));
+                            value = Temp("uint", $"{scalarRun}[0]");
+                        }
+                        else
+                        {
+                            value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: PerLaneScalars(instruction.Pc));
+                        }
+                    }
                 }
                 else if (entry.Kind == MemoryResourceKind.ScalarBuffer &&
                          TryScalarBufferRun(component, out var run))

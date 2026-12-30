@@ -697,9 +697,11 @@ public static partial class Gen5MslTranslator
             };
 
         /// <summary>What an instruction may read and write among the scalar registers and SCC,
-        /// over-approximated both ways.</summary>
-        private static (UInt128 Reads, bool ReadsScc, UInt128 Writes, bool WritesScc) ScalarEffects(Gen5ShaderInstruction instruction)
+        /// over-approximated both ways. singleMasks: a mask a vector instruction or a branch reads is one register, as
+        /// in a guest wave32 (<see cref="MasksAreSingleWrites"/>).</summary>
+        private static (UInt128 Reads, bool ReadsScc, UInt128 Writes, bool WritesScc) ScalarEffects(Gen5ShaderInstruction instruction, bool singleMasks = false)
         {
+            var maskWidth = singleMasks ? 1u : 2u;
             var opcode = instruction.Opcode;
             UInt128 reads = 0;
             var readsScc = false;
@@ -708,14 +710,15 @@ public static partial class Gen5MslTranslator
                 var source = instruction.Sources[sourceIndex];
                 if (source.Kind == Gen5OperandKind.ScalarRegister)
                 {
-                    reads |= Bits(source.Value, Ir.Gen5SourceOperands.Width(instruction, sourceIndex));
+                    var registers = Ir.Gen5SourceOperands.Width(instruction, sourceIndex);
+                    reads |= Bits(source.Value, sourceIndex == 2 && ReadsMaskOperand(opcode) ? Math.Min(registers, maskWidth) : registers);
                 }
                 else if (source.Kind == Gen5OperandKind.EncodedConstant)
                 {
                     readsScc |= source.Value == 253;
                     if (source.Value == 251)
                     {
-                        reads |= Bits(VccLoRegister, 2);
+                        reads |= Bits(VccLoRegister, maskWidth);
                     }
                 }
             }
@@ -724,7 +727,7 @@ public static partial class Gen5MslTranslator
                     "VSubrevCoCiU32" && instruction.Sources.Count <= 2) ||
                 opcode.StartsWith("VDivFmas", StringComparison.Ordinal) || opcode is "SCbranchVccz" or "SCbranchVccnz")
             {
-                reads |= Bits(VccLoRegister, 2);
+                reads |= Bits(VccLoRegister, maskWidth);
             }
 
             // The registers a linked call's test, entry and fault read are in their control.
@@ -791,6 +794,10 @@ public static partial class Gen5MslTranslator
                 Gen5ShaderEncoding.Sopc or Gen5ShaderEncoding.Sopk;
             return (reads, readsScc, writes, writesScc);
         }
+
+        /// <summary>Whether the third operand is a mask of lanes: the select of V_CNDMASK, the carry an addition takes in.</summary>
+        private static bool ReadsMaskOperand(string opcode) =>
+            opcode is "VCndmaskB32" or "VAddcU32" or "VSubbU32" or "VSubbrevU32" or "VAddCoCiU32" or "VSubCoCiU32" or "VSubrevCoCiU32";
 
         /// <summary>S_CMPK compares the register in its destination field with an immediate and writes SCC only.</summary>
         private static bool IsSopkCompare(Gen5ShaderInstruction instruction) =>

@@ -271,8 +271,9 @@ internal static partial class CorpusCommand
                 }
             }
 
-            // SHARPEMU_CORPUS_LANES=1: whether each pixel record runs fragment by fragment, or why it needs its wave.
-            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LANES") == "1" && request.Stage == SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel)
+            // SHARPEMU_CORPUS_LANES=1: whether each pixel record runs fragment by fragment, a compute one keeps lane bits, or why it needs its wave.
+            if (Environment.GetEnvironmentVariable("SHARPEMU_CORPUS_LANES") == "1" &&
+                request.Stage is SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel or SharpEmu.ShaderCompiler.Resources.ShaderStage.Compute)
             {
                 Console.WriteLine($"lanes {Path.GetFileNameWithoutExtension(file)} 0x{request.Hash:X16}: " +
                     (shader.RunsSingleLanes ? "single" : shader.MasksHoldLaneBits ? "bits" : $"wave: {shader.WaveLanesReason ?? "not analysed"}"));

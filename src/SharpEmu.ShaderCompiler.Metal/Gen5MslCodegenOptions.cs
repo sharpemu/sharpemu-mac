@@ -229,7 +229,7 @@ public sealed record Gen5MslCodegenOptions(
     /// <item>V_SQRT_F32 as the fast form and one Newton step: exact for squares, within two ulp for all;</item>
     /// <item>V_MIN, V_MAX, V_MIN3, V_MAX3 and V_MED3_F32 with two constants as fmin and fmax, while FLOAT_MODE flushes f32 input
     /// denormals: a NaN still gives the other operand, but either zero may come out of two, and a denormal may stay one;</item>
-    /// <item>V_CVT_PKRTZ_F16_F32 with halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
+    /// <item>V_CVT_PKRTZ_F16_F32 without <see cref="PackHalfStep"/>: halves below 2^-14 rounded to the nearest step of 2^-24, not toward zero;</item>
     /// <item>an output scale without the positive zero it makes of a negative one;</item>
     /// <item>V_CUBESC_F32 and V_CUBETC_F32 without the flush of their operands: a denormal may stay one.</item>
     /// </list>
@@ -260,6 +260,34 @@ public sealed record Gen5MslCodegenOptions(
     /// <summary>The fast path of a formatted load tests with one comparison that its run of dwords is aligned and inside the
     /// binding (Gen5MslTranslator.RunTests.cs). SHARPEMU_MSL_ROTATED_RUN_TESTS=0 makes the three tests.</summary>
     public bool RotatedRunTests { get; init; } = true;
+
+    /// <summary>V_CVT_PKRTZ_F16_F32 as half() and one step back where that rounded away from zero: the guest's bits for every
+    /// input, without a clamp or a test for infinity (Gen5MslTranslator.HalfTowardZero.cs).
+    /// SHARPEMU_MSL_PACK_HALF_STEP=0 keeps the clamp and the bit mask.</summary>
+    public bool PackHalfStep { get; init; } = true;
+
+    /// <summary>A wave64 compute group of at most 32 threads that must run as one wave, and whose EXEC never holds a lane the
+    /// launch left off, runs as one simdgroup and not as two with the upper one idle (Gen5MslTranslator's PadsToOneSimdgroup).
+    /// SHARPEMU_MSL_NARROW_PARTIAL_WAVES=0 pads it to 64 threads.</summary>
+    public bool NarrowPartialWaves { get; init; } = true;
+
+    /// <summary>What the bound images and samplers decide - a store's channel order and range, a comparison's function and view -
+    /// is a function constant beside the buffer words (<see cref="BufferWordConstants"/>, Gen5MslTranslator.StateWords.cs).
+    /// SHARPEMU_MSL_STATE_WORD_CONSTANTS=0 has the program read it.</summary>
+    public bool StateWordConstants { get; init; } = true;
+
+    /// <summary>A texel address is compared with its extent once, as unsigned. SHARPEMU_MSL_UNSIGNED_TEXEL_GUARDS=0 compares
+    /// it with zero and with the extent.</summary>
+    public bool UnsignedTexelGuards { get; init; } = true;
+
+    /// <summary>A pixel program that asks its wave something asks its quad: which fragments share a wave is not the program's to
+    /// know, and a wave of one quad is one the guest makes (Gen5MslTranslator.QuadWaves.cs). SHARPEMU_MSL_QUAD_WAVES=0 makes the
+    /// SIMD-group the wave.</summary>
+    public bool QuadWaves { get; init; } = true;
+
+    /// <summary>What a pixel program with host interpolants interpolates lies in as few vectors as hold it
+    /// (Gen5InterpolantPacking). Its vertex stage follows the process-wide setting, so only a test sets it here.</summary>
+    public bool PackInterpolants { get; init; } = Gen5InterpolantPacking.Enabled;
 
     /// <summary>Values that choose between two results compute both and select (sharpemu_pick, sharpemu_fmax_f32 and
     /// sharpemu_element_in_range in Templates/prelude.msl): V_MIN/MAX/SQRT/RSQ/FRACT/CVT_F32, the first set bit of a mask
@@ -340,6 +368,11 @@ public sealed record Gen5MslCodegenOptions(
     /// of those records; unbounded it is a switch over every register the program names, which keeps all of them alive up
     /// to it. SHARPEMU_MSL_MOVREL_SELECTS=0 leaves such a move unbounded.</summary>
     public bool SelectedRelativeMoves { get; init; } = true;
+
+    /// <summary>A waterfall loop, which goes round once for each descriptor or register index the lanes hold, runs once with
+    /// each lane's own (<see cref="Ir.Gen5OnePassWaterfallAnalysis"/>, Gen5MslTranslator.OnePassWaterfalls.cs).
+    /// SHARPEMU_MSL_ONE_PASS_WATERFALLS=0 keeps the loops.</summary>
+    public bool OnePassWaterfalls { get; init; } = true;
 
     /// <summary>The unobserved-write elision for every stage but multi-wave mesh shaders.
     /// The analysis follows lanes, not simdgroups: a value an inactive lane never reads
@@ -492,6 +525,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_BVH_FLOAT_BOXES=0 computes every plane with integers.</summary>
     public bool FloatBvhBoxes { get; init; } = true;
 
+    /// <summary>The ray intersection instructions through one node lookup and one box test without out-of-line
+    /// functions and arrays (Templates/bvh_node_prelude.msl): the stack those need slows every trip of a traversal,
+    /// also where they never run. The same result bit for bit. SHARPEMU_MSL_BVH_NODE_TEST=0 keeps the test of bvh_prelude.msl,
+    /// as does SHARPEMU_MSL_BVH_FLOAT_BOXES=0.</summary>
+    public bool InlineBvhNodeTest { get; init; } = true;
+
     /// <summary>In a bridged multi-wave compute group, meet at a threadgroup barrier for the
     /// exchanges of blocks every wave runs alike, instead of at the wave's pair barrier
     /// (Gen5MslTranslator.GroupWaves.cs). SHARPEMU_MSL_GROUP_BARRIERS=0 keeps the pair barriers.</summary>
@@ -531,6 +570,18 @@ public sealed record Gen5MslCodegenOptions(
     /// the cap complete. The PC dispatcher keeps its one counter. SHARPEMU_SHADER_MAX_STEPS_PER_LOOP=0 charges every
     /// structured loop of an invocation against one shared counter again.</summary>
     public bool PerLoopStepCounters { get; init; } = true;
+
+    /// <summary>An access through a guest pointer translates the address with two loads from a flat table the host puts
+    /// in front of the sorted ranges (<see cref="Resources.DeviceAddressFlatLayout"/>, address_flat_prelude.msl), instead of a
+    /// remembered range, a granule index and a binary search at every access: one program of 4,563 guest instructions had
+    /// 72,550 native ones, 34,000 this way. Words, dropped stores and what is reported are the same.
+    /// SHARPEMU_MSL_FLAT_ADDRESSES=0 searches again; the host reads the same variable and leaves the flat table out.</summary>
+    public bool FlatDeviceAddresses { get; init; } = true;
+
+    /// <summary>The dwords of a BUFFER_LOAD_DWORDXn or an S_BUFFER_LOAD_DWORDXn through a V# the program loads itself share one range
+    /// test, one placement and one look into the flat table, four at a time (Gen5MslTranslator.SharedLoads.cs), instead of one each.
+    /// Words and reports are the same. Needs <see cref="FlatDeviceAddresses"/>. SHARPEMU_MSL_SHARED_LOAD_TESTS=0 emits each dword on its own.</summary>
+    public bool SharedLoadTests { get; init; } = true;
 
     /// <summary>The per-dword path of a multi-dword device-address access whose span did not resolve whole (it
     /// crosses a 16 KB page or is unmapped; <see cref="DeviceAddressSpans"/>) calls out-of-line copies of the dword load
@@ -572,6 +623,30 @@ public sealed record Gen5MslCodegenOptions(
     /// branch with such an instruction behind it is taken by the whole wave, by simd_any of the bit.
     /// SHARPEMU_MSL_PIXEL_LANE_BITS=0 keeps the ballots in these programs.</summary>
     public bool PixelLaneBits { get; init; } = true;
+
+    /// <summary>A wave32 compute program keeps each lane's own bit in its mask registers where the same analysis can follow
+    /// them, and its lanes take a branch over a body that needs no other lane on their own. The wave is asked, by a ballot or
+    /// simd_any, only where an instruction reads a mask as a number or another lane (Gen5MslTranslator.ComputeLaneBits.cs).
+    /// SHARPEMU_MSL_COMPUTE_LANE_BITS=0 keeps the ballots in every compute program.</summary>
+    public bool ComputeLaneBits { get; init; } = true;
+
+    /// <summary>A body each half of a wave64 compute wave may skip alone is skipped by each lane on its own, if nothing in it
+    /// asks for a lane that is off (Gen5MslTranslator.LaneSkips.cs). SHARPEMU_MSL_LANE_SKIPS=0 leaves it to the half.</summary>
+    public bool LaneSkips { get; init; } = true;
+
+    /// <summary>For both of these, scalars a pixel program parks in the lanes of a VGPR, saved masks among them, are followed
+    /// there and back as the copies they are (Gen5SingleLaneAnalysis.Spills.cs) instead of counting as a use of another lane.
+    /// SHARPEMU_MSL_PIXEL_LANE_SPILLS=0 keeps the ballots in every program that parks one.</summary>
+    public bool PixelLaneSpills { get; init; } = true;
+
+    /// <summary>For both of these, a mask read as a number is no reason to keep the ballots when nothing asks for what is made
+    /// of it. SHARPEMU_MSL_PIXEL_UNREAD_MASKS=0 judges every read.</summary>
+    public bool PixelUnreadMasks { get; init; } = true;
+
+    /// <summary>With <see cref="PixelLaneBits"/>, a scalar instruction that reads a mask as a number gets a ballot of its own, and
+    /// the rest of the program keeps the lane's bits. SHARPEMU_MSL_PIXEL_MASK_NUMBERS=0 keeps the ballots in these
+    /// programs.</summary>
+    public bool PixelMaskNumbers { get; init; } = true;
 
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
@@ -618,6 +693,11 @@ public sealed record Gen5MslCodegenOptions(
         RotatedRunTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ROTATED_RUN_TESTS") != "0",
         LeanComputeEntry = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LEAN_ENTRY") != "0",
         NativeFloatEdges = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NATIVE_FLOAT_EDGES") != "0",
+        PackHalfStep = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PACK_HALF_STEP") != "0",
+        StateWordConstants = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STATE_WORD_CONSTANTS") != "0",
+        UnsignedTexelGuards = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNSIGNED_TEXEL_GUARDS") != "0",
+        NarrowPartialWaves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_NARROW_PARTIAL_WAVES") != "0",
+        QuadWaves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_QUAD_WAVES") != "0",
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
         WaveUniformValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_UNIFORM") != "0",
@@ -627,6 +707,7 @@ public sealed record Gen5MslCodegenOptions(
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
         ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
+        OnePassWaterfalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ONE_PASS_WATERFALLS") != "0",
         SelectedRelativeMoves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MOVREL_SELECTS") != "0",
         SpilledMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_SPILLED") != "0",
         GeometryOutputCapacity = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GEOMETRY_CAPACITY") == "1",
@@ -647,6 +728,8 @@ public sealed record Gen5MslCodegenOptions(
         StaticScratchSlots = Environment.GetEnvironmentVariable("SHARPEMU_MSL_STATIC_SCRATCH") != "0",
         MeshExitJoin = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_EXIT_JOIN") == "1",
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
+        FlatDeviceAddresses = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FLAT_ADDRESSES") != "0",
+        SharedLoadTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SHARED_LOAD_TESTS") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",
         AliasComputeBridgeIntoLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ALIAS_BRIDGE_LDS") != "0",
@@ -657,6 +740,7 @@ public sealed record Gen5MslCodegenOptions(
         LaneMaskPairs = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MASK_PAIRS") != "0",
         BridgePartialComputeGroups = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BRIDGE_PARTIAL_GROUPS") != "0",
         FloatBvhBoxes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BVH_FLOAT_BOXES") != "0",
+        InlineBvhNodeTest = Environment.GetEnvironmentVariable("SHARPEMU_MSL_BVH_NODE_TEST") != "0",
         GroupUniformBarriers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_BARRIERS") != "0",
         HalfLocalWaveLoops = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_LOOPS") != "0",
         LimitWaitingGroups = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_WAITS") != "0",
@@ -670,7 +754,12 @@ public sealed record Gen5MslCodegenOptions(
             "always" => Gen5MslLabelledFlow.Always,
             _ => Gen5MslLabelledFlow.AsLastResort,
         },
+        ComputeLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_COMPUTE_LANE_BITS") != "0",
+        LaneSkips = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LANE_SKIPS") != "0",
         PixelLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_LANE_BITS") != "0",
+        PixelLaneSpills = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_LANE_SPILLS") != "0",
+        PixelMaskNumbers = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_MASK_NUMBERS") != "0",
+        PixelUnreadMasks = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_UNREAD_MASKS") != "0",
         SinglePixelLanes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_SINGLE_LANE") != "0",
         ShaderClockWideStep = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHADER_CLOCK_STEP") != "0",
         PerLoopStepCounters = Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS_PER_LOOP") != "0",

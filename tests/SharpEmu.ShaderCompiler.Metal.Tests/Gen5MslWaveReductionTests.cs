@@ -120,12 +120,16 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     {
         foreach (var stage in new[] { ShaderStage.Compute, ShaderStage.Pixel })
         {
-            var source = Translate(Decode(Program(operation, Reads.Both, stage == ShaderStage.Pixel)), stage, true);
+            var program = Decode(Program(operation, Reads.Both, stage == ShaderStage.Pixel));
+            var source = Translate(program, stage, true, quads: false);
             Assert.Equal(2, Occurrences(source, call));
             Assert.Equal(signed ? 2 : 0, Occurrences(source, "as_type<uint>(simd_"));
             Assert.Contains($"select({identity}, ", source, StringComparison.Ordinal);
             Assert.Contains("(sharpemu_lane >> 4u) == 0u)", source, StringComparison.Ordinal);
             Assert.Contains("(sharpemu_lane >> 4u) == 1u)", source, StringComparison.Ordinal);
+            // By default a pixel program's wave is one quad, and so is what it reduces over.
+            Assert.Equal(stage == ShaderStage.Pixel ? 2 : 0,
+                Occurrences(Translate(program, stage, true), call.Replace("simd_", "quad_", StringComparison.Ordinal)));
         }
     }
 
@@ -254,10 +258,10 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     {
         if (SkipWithoutMetalDevice("the wave64 reduction pixel test")) return;
 
-        foreach (var form in new[] { "Halves", "SpilledEntry", "Rows" })
+        foreach (var (form, quads) in new[] { ("Halves", true), ("SpilledEntry", true), ("Rows", true), ("Halves", false), ("SpilledEntry", false), ("Rows", false) })
         {
             var program = Placed(Wave64Program(operation, form));
-            var on = Texel(Render(program, subgroupArithmetic: true, wave32: false), 1, 1);
+            var on = Texel(Render(program, subgroupArithmetic: true, wave32: false, quads), 1, 1);
             Assert.NotEqual(0u, on.A);
             // Only s80 leaves lanes 19 and up out; the spilled entry EXEC holds every running lane.
             var lanes = form == "SpilledEntry" ? 32u : 19u;
@@ -290,8 +294,42 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     [InlineData("SpilledHalvesSwapped", 0)]
     public void Wave64RowScan_OnlyTheExactScanIsReduced(string variant, int reductions)
     {
-        var source = Translate(Placed(Wave64Program("VMaxU32", variant)), ShaderStage.Pixel, true, pixelGuestWave32: false);
+        var program = Placed(Wave64Program("VMaxU32", variant));
+        var source = Translate(program, ShaderStage.Pixel, true, pixelGuestWave32: false, quads: false);
         Assert.Equal(reductions, Occurrences(source, "simd_max("));
+
+        // The wave is one quad only where each read of a lane past it became a reduction: lane 31 of a scan that is left as it
+        // is has the wave's value in a full SIMD-group, and in a quad the reader's own.
+        var quads = Translate(program, ShaderStage.Pixel, true, pixelGuestWave32: false);
+        Assert.Equal(reductions, Occurrences(quads, "quad_max("));
+        Assert.Contains(reductions != 0 ? "[[thread_index_in_quadgroup]]" : "[[thread_index_in_simdgroup]]", quads, StringComparison.Ordinal);
+    }
+
+    // The same without the host's subgroup arithmetic, where no scan is reduced: over a full target every lane of a SIMD-group
+    // reads one value from lane 31, the fold of all of them.
+    [Theory]
+    [MemberData(nameof(OperationData))]
+    public void AScanThatIsNotReducedKeepsItsWave(string operation)
+    {
+        if (SkipWithoutMetalDevice("the unreduced scan's pixel test")) return;
+
+        var program = Decode(Program(operation, Reads.Both, pixel: true));
+        Assert.Contains("[[thread_index_in_simdgroup]]", Translate(program, ShaderStage.Pixel, false), StringComparison.Ordinal);
+        var texels = Render(program, subgroupArithmetic: false, wave32: true, triangle: [-1f, -1f, 3f, -1f, -1f, 3f]);
+        var full = 0;
+        for (var y = 0u; y < TargetSize; y++)
+        {
+            for (var x = 0u; x < TargetSize; x++)
+            {
+                var texel = Texel(texels, x, y);
+                if (texel.A != uint.MaxValue) continue;
+                full++;
+                Assert.Equal(Expected(operation, Reads.Both, texel.A), (texel.R, texel.G));
+            }
+        }
+
+        output.WriteLine($"{operation}: {full} pixels in full SIMD-groups");
+        Assert.True(full > 0, "no SIMD-group was full");
     }
 
     // A wave32 program has no _B64 masks. A wave64 compute program meets its other half: its scan is one reduction in each,
@@ -463,11 +501,14 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     public void TheReductionCompilesInAFragmentFunction()
     {
         var program = Decode(Program("VXorB32", Reads.Both, pixel: true));
-        var partial = Translate(program, ShaderStage.Pixel, true);
+        var partial = Translate(program, ShaderStage.Pixel, true, quads: false);
+        var quads = Translate(program, ShaderStage.Pixel, true);
         Assert.Equal(2, Occurrences(partial, "simd_xor("));
+        Assert.Equal(2, Occurrences(quads, "quad_xor("));
         if (SkipWithoutMetalDevice("the partial-lane reduction compile")) return;
 
         Assert.True(MetalNative.CompilesOnDevice(partial + VertexSource, out var error), $"{error}\n{partial}");
+        Assert.True(MetalNative.CompilesOnDevice(quads + VertexSource, out error), $"{error}\n{quads}");
     }
 
     // ---- the guest program ----
@@ -634,10 +675,11 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
             subgroupArithmetic: subgroupArithmetic);
 
     private static string Translate(Gen5ShaderProgram program, ShaderStage stage, bool subgroupArithmetic,
-        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool pixelGuestWave32 = true)
+        uint waveLaneCount = 32, uint localSizeX = 32, bool enableGraphicsSubgroupOperations = true, bool pixelGuestWave32 = true,
+        bool quads = true)
     {
         var request = Request(program, stage, subgroupArithmetic, waveLaneCount, localSizeX, enableGraphicsSubgroupOperations, pixelGuestWave32);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions { QuadWaves = quads }), error);
         return shader.Source;
     }
 
@@ -687,16 +729,16 @@ public sealed class Gen5MslWaveReductionTests(ITestOutputHelper output)
     private static byte[] Render(string operation, Reads reads, bool subgroupArithmetic) =>
         Render(Decode(Program(operation, reads, pixel: true)), subgroupArithmetic, wave32: true);
 
-    private static byte[] Render(Gen5ShaderProgram program, bool subgroupArithmetic, bool wave32)
+    private static byte[] Render(Gen5ShaderProgram program, bool subgroupArithmetic, bool wave32, bool quads = true, float[]? triangle = null)
     {
         var request = Request(program, ShaderStage.Pixel, subgroupArithmetic, pixelGuestWave32: wave32);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions { QuadWaves = quads }), error);
         Assert.True(
             MetalNative.TryCompileLibrary(shader.Source + VertexSource, out var library, out error),
             $"Metal rejected the wave reduction MSL: {error}\n{shader.Source}");
 
-        // Covers only the center of pixel (1,1) of the 8x8 target.
-        var triangle = new[] { -0.8f, 0.8f, -0.4f, 0.8f, -0.8f, 0.4f };
+        // By default covers only the center of pixel (1,1) of the 8x8 target.
+        triangle ??= new[] { -0.8f, 0.8f, -0.4f, 0.8f, -0.8f, 0.4f };
         var positions = new byte[triangle.Length * sizeof(float)];
         Buffer.BlockCopy(triangle, 0, positions, 0, positions.Length);
         var resources = new byte[Math.Max(shader.ArgumentLayout?.ByteSize ?? 0, 256)];

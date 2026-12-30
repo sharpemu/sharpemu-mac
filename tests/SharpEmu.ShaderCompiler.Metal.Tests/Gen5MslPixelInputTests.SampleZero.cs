@@ -199,11 +199,11 @@ public sealed partial class Gen5MslPixelInputTests
     [InlineData("position", "0FF68EA9CBA5F76D318F408BD9FBA479C484B1094515F59EACA0CB1A3EB15D41")]
     public void WithoutState_SourceIsByteIdentical(string program, string expectedDigest)
     {
-        // The digests are of the wave form, which none of these programs needs (Gen5SingleLaneAnalysis),
-        // of the guest's float rules in the shared prelude and of the three run tests there.
+        // The digests are of the wave form, which none of these programs needs (Gen5SingleLaneAnalysis), with the
+        // SIMD-group as the wave, of the guest's float rules in the shared prelude and of the three run tests there.
         var ballots = new Gen5MslCodegenOptions
         {
-            SinglePixelLanes = false, PixelLaneBits = false, NativeFloatEdges = false, RotatedRunTests = false,
+            SinglePixelLanes = false, PixelLaneBits = false, NativeFloatEdges = false, RotatedRunTests = false, QuadWaves = false,
         };
         var shader = program switch
         {

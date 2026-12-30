@@ -16,6 +16,10 @@ public static partial class Gen5MslTranslator
         private bool UsesBvhPrelude() =>
             _request.Program.Instructions.Any(static instruction => instruction.Control is Gen5RayIntersectControl);
 
+        // The node test of Templates/bvh_node_prelude.msl in place of bvh_prelude.msl's, for the same bits. The switch that keeps
+        // every box on the integer planes keeps the old test, which is where it acts.
+        private bool UsesBvhNodeTest => _options.InlineBvhNodeTest && _options.FloatBvhBoxes;
+
         // VADDR (RDNA2 ISA Table 48): node_pointer (two dwords for BVH64), ray_extent,
         // ray_origin.xyz, then ray_dir.xyz and ray_inv_dir.xyz as floats, or with A16 as six
         // halves in three dwords, low half first: {dir.x, dir.y}, {dir.z, inv.x},
@@ -59,7 +63,7 @@ public static partial class Gen5MslTranslator
             _indent++;
             var result = Temp(
                 "uint4",
-                $"sharpemu_bvh_intersect_ray({DeviceArguments}, {descriptor}, {pointer}, {Float(origin - 1)}, " +
+                $"{(UsesBvhNodeTest ? "sharpemu_bvh4_intersect_ray" : "sharpemu_bvh_intersect_ray")}({DeviceArguments}, {descriptor}, {pointer}, {Float(origin - 1)}, " +
                 $"float3({Float(origin)}, {Float(origin + 1)}, {Float(origin + 2)}), {Vector(0)}, {Vector(3)})");
             for (var component = 0u; component < Gen5RayIntersectControl.ResultDwords; component++)
             {

@@ -806,7 +806,7 @@ static inline bool sharpemu_step_capped(device atomic_uint* report)
     v2 = sharpemu_local_id.z;
     s106 = 0u;
     s107 = 0u;
-    s126 = sharpemu_ballot(active);
+    s126 = (active) ? 1u : 0u;
     s127 = 0u;
 
     if (!active)
@@ -838,18 +838,18 @@ static inline bool sharpemu_step_capped(device atomic_uint* report)
         uint t10 = (0x8u + 0u + 0u + (0u * 0u));
         sharpemu_store_dword(b0, sharpemu_resources.buffer_bytes[0], t10 + 0u, v6);
         uint t11 = 0u;
-        uint t12 = t11;
+        uint t12 = (t11) & 1u;
         s126 = t12;
-        exec = ((t12) >> sharpemu_lane & 1u) != 0u;
+        exec = ((t12) >> 0u & 1u) != 0u;
         uint t13 = (0xCu + 0u + 0u + (0u * 0u));
         if (exec)
         {
             sharpemu_store_dword(b0, sharpemu_resources.buffer_bytes[0], t13 + 0u, v2);
         }
         uint t14 = 0xFFFFFFFFu;
-        uint t15 = t14;
+        uint t15 = (t14) & 1u;
         s126 = t15;
-        exec = ((t15) >> sharpemu_lane & 1u) != 0u;
+        exec = ((t15) >> 0u & 1u) != 0u;
         uint t16 = (0x10u + 0u + 0u + (0u * 0u));
         sharpemu_store_dword(b0, sharpemu_resources.buffer_bytes[0], t16 + 0u, v0);
     }

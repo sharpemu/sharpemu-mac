@@ -263,7 +263,8 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
     public void ARecordedRowScanReplaysWithTheHostsSubgroupArithmetic(bool pixelSubgroupArithmetic)
     {
         var drawn = RecordDraw(mipStatistics: false, RowScan, pixelSubgroupArithmetic);
-        Assert.Equal(pixelSubgroupArithmetic ? 2 : 0, drawn.Split("simd_sum(").Length - 1);
+        // A pixel program's wave is its quad (Gen5MslCodegenOptions.QuadWaves).
+        Assert.Equal(pixelSubgroupArithmetic ? 2 : 0, drawn.Split("quad_sum(").Length - 1);
         Assert.Equal(drawn, Replay(mipStatistics: false));
     }
 }

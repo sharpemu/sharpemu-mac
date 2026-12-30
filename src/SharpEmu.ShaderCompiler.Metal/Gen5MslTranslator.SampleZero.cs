@@ -97,6 +97,11 @@ public static partial class Gen5MslTranslator
         // One channel of a host interpolant as an f32.
         private string InterpolantInput(uint location, Gen5InterpolantKind kind, uint channel)
         {
+            if (PackedInput(location, kind, channel) is { } packed)
+            {
+                return packed;
+            }
+
             var interpolant = _manualInterpolation!.Interpolants.First(interpolant =>
                 interpolant.Location == location && interpolant.Kind == kind);
             var field = InterpolantField(location, kind);

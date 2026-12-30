@@ -87,7 +87,8 @@ public sealed partial class Gen5MslWaveStoreWaitTests
             0x36020081, 0x34040082, 0x7D840281, 0xBE98246A, 0xBF880008, 0xE0701000, 0x80020002, wait,
             0xE0301004, 0x80020302, 0xBF8C3F70, 0xE0701400, 0x80020302, 0xBEFE0418,
         ]);
-        Assert.Equal(halfLocal, source.Contains(HalfLocalTest, StringComparison.Ordinal));
+        // By the half's lanes, or by each lane on its own.
+        Assert.Equal(halfLocal, source.Contains(HalfLocalTest, StringComparison.Ordinal) || source.Contains("(!exec)", StringComparison.Ordinal));
     }
 
     // An all-reduce over the wave in six passes: each lane stores its value to its place in the pass's 0x400 bytes, waits

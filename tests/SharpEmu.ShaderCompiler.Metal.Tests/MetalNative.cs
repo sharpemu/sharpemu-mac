@@ -348,7 +348,7 @@ internal static partial class MetalNative
                         // the caller supplies the binding's table.
                         BitConverter.TryWriteBytes(
                             arguments.AsSpan((int)field.ByteOffset),
-                            FindTable(tables, field.Kind) is { } table ? SendULong(table.Buffer, Selector("gpuAddress")) : SharedTableAddress());
+                            FindTable(tables, field.Kind) is { } table ? SendULong(table.Buffer, Selector("gpuAddress")) + table.Offset : SharedTableAddress());
                         break;
                     case MslArgumentFieldKind.Word:
                         BitConverter.TryWriteBytes(
@@ -812,10 +812,11 @@ internal static partial class MetalNative
     private const uint SharedTableDwords = 256;
 
     private static readonly Lazy<nint> SharedTable =
-        new(() => SharedBuffer(new byte[SharedTableDwords * sizeof(uint)]));
+        new(() => SharedBuffer(new byte[SharpEmu.ShaderCompiler.Resources.DeviceAddressFlatLayout.TopBytes + (SharedTableDwords * sizeof(uint))]));
 
+    // Zeros lie in front too, where a program looks for the flat table: nothing is mapped.
     private static ulong SharedTableAddress() =>
-        SendULong(SharedTable.Value, Selector("gpuAddress"));
+        SendULong(SharedTable.Value, Selector("gpuAddress")) + SharpEmu.ShaderCompiler.Resources.DeviceAddressFlatLayout.TopBytes;
 
     private static nint Made(List<nint> made, nint created)
     {

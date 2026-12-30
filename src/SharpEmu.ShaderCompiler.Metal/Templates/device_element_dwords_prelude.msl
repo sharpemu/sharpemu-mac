@@ -1,0 +1,53 @@
+// The dwords of a BUFFER_LOAD_DWORDXn, placed and checked as an element (sharpemu_element_in_range, sharpemu_buffer_offset).
+__attribute__((noinline)) static uint4 sharpemu_load_device_element_apart(
+    device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words,
+    ulong base, uint word3, uint index, uint records, uint soffset, uint stride, uint index_stride, uint offset, uint count)
+{
+    Gen5RangeCache cache = { 0ul, 0ul, nullptr };
+    uint4 result = uint4(0u);
+    for (uint dword = 0u; dword < count; dword++)
+    {
+        uint at = offset + dword * 4u;
+        if (sharpemu_element_in_range(word3, index, records, soffset, stride, index_stride != 0u, at, 4u, false))
+        {
+            uint placed = sharpemu_offset_add(soffset, sharpemu_buffer_offset(index, at, stride, index_stride));
+            result[dword] = sharpemu_load_device_dword(ranges, range_count, faults, fault_words, cache, (base + (ulong)placed) & {{word_mask}});
+        }
+    }
+    return result;
+}
+
+// The offsets sharpemu_element_in_range lets a dword of an unformatted access through a V# without swizzle have are those below
+// this limit, whatever the OOB_SELECT: the dwords of an access share it.
+static inline uint sharpemu_element_limit(uint word3, uint index, uint records, uint soffset, uint stride)
+{
+    uint mode = (word3 >> 28u) & 3u;
+    uint indexed = index < records ? 0xFFFFFFFFu : 0u;
+    uint bound = records != 0u ? 0xFFFFFFFFu : 0u;
+    uint raw = subsat(records, addsat(soffset, 3u));
+    uint limit = mode == 0u ? indexed & stride : mode == 1u ? indexed : mode == 2u ? bound : raw;
+    return ((word3 >> 12u) & 0x7Fu) != 0u ? limit : 0u;
+}
+
+template <int N>
+{{device_address_linkage}} uint4 sharpemu_load_device_element(
+    device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words,
+    bool on, ulong base, uint word3, uint index, uint records, uint soffset, uint stride, uint index_stride, uint offset)
+{
+    uint left = subsat(sharpemu_element_limit(word3, index, records, soffset, stride), offset);
+    uint placed = sharpemu_offset_add(soffset, sharpemu_index_offset(offset, index, stride));
+    // Not one behind the other: swizzled, or an offset less than 16 bytes from 2^32, whose next dwords wrap. The limit on
+    // placed keeps every dword short of where sharpemu_offset_add saturates.
+    bool apart = (index_stride != 0u) | (offset >= 0xFFFFFFF0u);
+    bool wanted = on & (left != 0u) & !apart & (placed < 0xFFFFFE00u);
+    bool good = false;
+    device const uint* span = sharpemu_device_dword_span(ranges, (base + (ulong)placed) & {{word_mask}}, N * 4u, wanted, good);
+    uint4 result = select(uint4(0u), sharpemu_read_dword_span<N>(span), uint4(0u, 4u, 8u, 12u) < (good ? left : 0u));
+    if (on & (apart | (left != 0u)) & !good)
+    {
+        result = sharpemu_load_device_element_apart(
+            ranges, range_count, faults, fault_words, base, word3, index, records, soffset, stride, index_stride, offset, N);
+    }
+    return result;
+}
+

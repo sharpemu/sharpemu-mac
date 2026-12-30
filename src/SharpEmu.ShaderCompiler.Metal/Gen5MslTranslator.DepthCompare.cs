@@ -38,7 +38,7 @@ public static partial class Gen5MslTranslator
             }
 
             var sampler = (uint)_compareSampler;
-            word = Temp("uint", $"{ShaderDataDword(layout.CompareSamplersDword + sampler / 8)} >> {sampler % 8 * 4}u");
+            word = Temp("uint", $"{StateWord(layout.CompareSamplersDword + sampler / 8)} >> {sampler % 8 * 4}u");
             error = string.Empty;
             return true;
         }
@@ -117,7 +117,7 @@ public static partial class Gen5MslTranslator
                 return true;
             }
 
-            var mask = Temp("uint", ShaderDataDword(request.Bindings.CompareImagesDword + view / 32));
+            var mask = Temp("uint", StateWord(request.Bindings.CompareImagesDword + view / 32));
             Line($"if (({mask} & {1u << (int)(view % 32)}u) != 0u)");
             var failure = string.Empty;
             if (EmitView(color))

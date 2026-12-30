@@ -629,8 +629,9 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
             0));
 
         // Registers may be emitted as s[4] or promoted to a local s4.
-        Assert.Matches(@"s\[?4\]? = sharpemu_ballot\(", shader.Source);
-        Assert.DoesNotMatch(@"s\[?106\]? = sharpemu_ballot\(", shader.Source);
+        // The mask is the wave's ballot, or the lane's own bit.
+        Assert.Matches(@"s\[?4\]? = (sharpemu_ballot\(|\(\w+\) \? 1u : 0u)", shader.Source);
+        Assert.DoesNotMatch(@"s\[?106\]? = (sharpemu_ballot\(|\(\w+\) \? 1u : 0u)", shader.Source);
     }
 
     [Theory]

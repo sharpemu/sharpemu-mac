@@ -150,6 +150,7 @@ public static partial class Gen5MslTranslator
         private void BeginInstruction(Gen5ShaderInstruction instruction)
         {
             _execKnownFull = _execRunOpen || IsExecKnownFull(instruction.Pc);
+            _quadIsWhole = instruction.Control is Gen5DppControl && QuadIsWholeAt(instruction.Pc);
             _unobservedAluWrites = default;
             if (IsUnobservedAluInstruction(instruction))
             {

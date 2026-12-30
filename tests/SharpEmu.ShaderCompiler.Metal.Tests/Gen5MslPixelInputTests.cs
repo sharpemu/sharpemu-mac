@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Text.RegularExpressions;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -551,12 +552,13 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         bool fromPrimitive = false,
         ulong sampleZeroState = 0,
         bool supportsPerVertex = true,
-        uint sampleCount = 1)
+        uint sampleCount = 1,
+        Gen5MslCodegenOptions? options = null)
     {
         var shader = Compile(pixelWords, inputs, cntl: cntl ?? [0, 1], outputKind: outputKind,
             frontFaceAllBits: frontFaceAllBits, customMask: customMask,
             supportsPerVertex: supportsPerVertex && !manualInterpolation && !fromPrimitive,
-            manualInterpolation: manualInterpolation, fromPrimitive: fromPrimitive, sampleZeroState: sampleZeroState);
+            manualInterpolation: manualInterpolation, fromPrimitive: fromPrimitive, sampleZeroState: sampleZeroState, options: options);
         Assert.True(MetalNative.TryCompileLibrary(vertexSource, out var vertexLibrary, out var error), error);
         nint fragmentLibrary;
         Assert.True(
@@ -961,6 +963,85 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
             return out;
         }
         """;
+
+    // Param 0's low and high halves by hand (channel 0 and channel 1), and channels 0 and 2 of param 1 as plain
+    // interpolations: three vectors, four components.
+    private static readonly uint[] InterpolationsOfThreeVectors =
+    [
+        Interp(4, 2, 0, 0, 2), Interp(5, 2, 0, 0, 0), Interp(6, 2, 0, 0, 1),
+        Vop1(OpCvtF32F16, 4, V4), Vop1(OpCvtF32F16, 5, V4 + 1), Vop1(OpCvtF32F16, 6, V4 + 2),
+        Vop2(OpSubF32, 5, V4 + 1, 4), Vop2(OpSubF32, 6, V4 + 2, 4),
+        Vop2(OpMacF32, 4, V0, 5), Vop2(OpMacF32, 4, V1, 6),
+        Interp(7, 2, 0, 1, 2), Interp(8, 2, 0, 1, 0), Interp(9, 2, 0, 1, 1),
+        .. HighHalfWords(7, V4 + 3), .. HighHalfWords(8, V4 + 4), .. HighHalfWords(9, V4 + 5),
+        Vop2(OpSubF32, 8, V4 + 4, 7), Vop2(OpSubF32, 9, V4 + 5, 7),
+        Vop2(OpMacF32, 7, V0, 8), Vop2(OpMacF32, 7, V1, 9),
+        Interp(10, 0, 1, 0, 0), Interp(10, 1, 1, 0, 1),
+        Interp(11, 0, 1, 2, 0), Interp(11, 1, 1, 2, 1),
+        .. ExportAndEnd(4, 7, 10, 11),
+    ];
+
+    [Fact]
+    public void WhatAProgramInterpolatesSharesOneVector()
+    {
+        var shader = Compile(InterpolationsOfThreeVectors, PerspCenter, cntl: [0x400, 1], customMask: 1u, supportsPerVertex: false,
+            manualInterpolation: true);
+
+        Assert.Equal(1, Regex.Count(shader.Source, @"\[\[user\("));
+        Assert.Contains("float4 pack0 [[user(pack0)]];", shader.Source, StringComparison.Ordinal);
+        AssertCompiles(shader);
+
+        var apart = Compile(InterpolationsOfThreeVectors, PerspCenter, cntl: [0x400, 1], customMask: 1u, supportsPerVertex: false,
+            manualInterpolation: true, options: new Gen5MslCodegenOptions { PackInterpolants = false });
+        Assert.Equal(3, Regex.Count(apart.Source, @"\[\[user\("));
+        Assert.DoesNotContain("pack0", apart.Source, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("float4(corners[id], 0.5, 1.0)")]
+    [InlineData("float4(corners[id] * float3(1.0, 7.0, 0.3)[id], 0.1, float3(1.0, 7.0, 0.3)[id])")] // perspective
+    [InlineData("float4(corners[id], 0.5, 1.0) - float4(0.0, 0.0, 0.0, id == 1u ? 1.5 : 0.0)")] // a vertex behind the eye
+    public void PackedInterpolantsHaveTheBitsOfTheirOwnVectors(string position)
+    {
+        if (SkipWithoutMetalDevice("the packed interpolant render test")) return;
+
+        // One vertex stage writes both forms, so both pixel programs link to it. The components' order is Pack's.
+        var vertex = $$"""
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VsOut
+            {
+                float4 position [[position]];
+                float4 param1 [[user(locn1)]];
+                half4 interp0_1 [[user(locn0_h1)]];
+                half4 interp0_2 [[user(locn0_h2)]];
+                float4 pack0 [[user(pack0)]];
+            };
+            vertex VsOut packed_vs(uint id [[vertex_id]])
+            {
+                const float2 corners[3] = { float2(-1.0, -1.0), float2(-1.0, 3.0), float2(3.0, -1.0) };
+                const float a = float3(0.1, 7.3, -2.7)[id], b = float3(1.0, 0.3333, 0.017)[id];
+                VsOut out;
+                out.position = {{position}};
+                out.param1 = float4(a * 1.7, 9.0, b * -3.1, 9.0);
+                out.interp0_1 = half4(half(a), 9.0h, 9.0h, 9.0h);
+                out.interp0_2 = half4(9.0h, half(b), 9.0h, 9.0h);
+                out.pack0 = float4(out.param1[0], out.param1[2], float(out.interp0_1[0]), float(out.interp0_2[1]));
+                return out;
+            }
+            """;
+        uint[] Texels(bool packed) => Render(vertex, "packed_vs", 3, InterpolationsOfThreeVectors, PerspCenter,
+            Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0x400, 1], customMask: 1u, manualInterpolation: true,
+            options: new Gen5MslCodegenOptions { PackInterpolants = packed });
+
+        var apart = Texels(false);
+        Assert.True(apart.Distinct().Count() > 32, $"only {apart.Distinct().Count()} values drawn");
+        Assert.Equal(apart, Texels(true));
+    }
+
+    // v_cvt_f32_f16 of a register's high half (op_sel[0]).
+    private static uint[] HighHalfWords(uint destination, uint source) =>
+        [0xD4000000u | ((0x180 + OpCvtF32F16) << 16) | (1u << 11) | destination, source];
 
     [Fact]
     public void ManualInterpolationRendersTheGuestsInterpolation()

@@ -16,7 +16,7 @@ namespace SharpEmu.ShaderCompiler;
 public static class ManualInterpolationCache
 {
     internal const string Extension = ".interpolation";
-    private const int Version = 1;
+    private const int Version = 2;
 
     private sealed record Result(uint[] Controls, uint CustomMask, uint InputAddress, bool Wave32, bool Precise,
         Gen5ManualInterpolationPlan? Plan, string Reason);
@@ -144,6 +144,14 @@ public static class ManualInterpolationCache
                     writer.Write(interpolant.Barycentric);
                 }
 
+                writer.Write(plan.SmoothInputs.Count);
+                foreach (var input in plan.SmoothInputs)
+                {
+                    writer.Write(input.Location);
+                    writer.Write(input.Channels);
+                    writer.Write(input.Barycentric);
+                }
+
                 writer.Write(plan.Rewrites.Count);
                 foreach (var rewrite in plan.Rewrites)
                 {
@@ -191,6 +199,12 @@ public static class ManualInterpolationCache
                 interpolants[index] = new(reader.ReadUInt32(), (Gen5InterpolantKind)reader.ReadByte(), reader.ReadUInt32());
             }
 
+            var smooth = new Gen5SmoothInput[checked((int)reader.ReadUInt32())];
+            for (var index = 0; index < smooth.Length; index++)
+            {
+                smooth[index] = new(reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32());
+            }
+
             var rewrites = new List<Gen5InterpolationRewrite>();
             for (var left = reader.ReadInt32(); left > 0; left--)
             {
@@ -203,6 +217,7 @@ public static class ManualInterpolationCache
                 Attributes = attributes,
                 UnreadAttributes = unread,
                 Interpolants = interpolants,
+                SmoothInputs = smooth,
                 Rewrites = rewrites,
                 Barycentrics = barycentrics,
                 LeavesFirstPhases = leavesFirstPhases,

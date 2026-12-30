@@ -20,6 +20,7 @@ namespace SharpEmu.ShaderCompiler.Metal;
 // lane's bit there. A branch with such an instruction, or a derivative, behind it is taken by the wave, by simd_any of the bit;
 // S_WQM asks quad_any. Bit 0 of a mask is the lane's; the bits above it are those of the lanes that never ran, which all have
 // the same: a ballot leaves them 0 and a NOT sets them. sharpemu_guest_exec takes them from there (AbsentLanes).
+// A scalar instruction that needs the wave's mask as a number gets it from a ballot around that one instruction (MaskNumbers).
 public static partial class Gen5MslTranslator
 {
     private static long _singleLanePrograms;
@@ -41,10 +42,17 @@ public static partial class Gen5MslTranslator
     /// <summary>The same as <see cref="SingleLanesRefused"/> for those that could not be planned again with more branches of the wave, logged as [MSL][LANE-BITS].</summary>
     public static long LaneBitsRefused => Interlocked.Read(ref _laneBitsRefused);
 
+    private static long _ballotPrograms;
+
+    /// <summary>Pixel programs that keep a ballot for every mask because neither form holds for them. Each is logged as
+    /// [MSL][BALLOTS] with what stood in the way (<see cref="Gen5MslShader.WaveLanesReason"/>).</summary>
+    public static long BallotPrograms => Interlocked.Read(ref _ballotPrograms);
+
     /// <summary>Whether a block's MSL needs the other fragments of the SIMD-group or the quad there.</summary>
     internal static bool NeedsOtherLanes(string text) =>
         text.Contains("simd_", StringComparison.Ordinal) || text.Contains("quad_", StringComparison.Ordinal) ||
-        text.Contains("sharpemu_ballot(", StringComparison.Ordinal) || text.Contains("sharpemu_present_lane(", StringComparison.Ordinal);
+        text.Contains("sharpemu_ballot(", StringComparison.Ordinal) || text.Contains("sharpemu_present_lane(", StringComparison.Ordinal) ||
+        text.Contains("threadgroup_barrier(", StringComparison.Ordinal);
 
     /// <summary>Whether a block's MSL asks for the quad's derivatives, itself or for a level of detail.</summary>
     internal static bool TakesDerivatives(string text)
@@ -109,7 +117,9 @@ public static partial class Gen5MslTranslator
             PlanLanes(_options.SinglePixelLanes, crossLanes: false, null, out reason);
 
         private Gen5SingleLanePlan? PlanLaneBits(IReadOnlySet<uint> waveBranches, out string? reason) =>
-            PlanLanes(_options.PixelLaneBits, crossLanes: true, waveBranches, out reason);
+            _stage == Gen5MslStage.Compute
+                ? PlanComputeLaneBits(waveBranches, out reason)
+                : PlanLanes(_options.PixelLaneBits, crossLanes: true, waveBranches, out reason);
 
         private Gen5SingleLanePlan? PlanLanes(bool enabled, bool crossLanes, IReadOnlySet<uint>? waveBranches, out string? reason)
         {
@@ -127,12 +137,65 @@ public static partial class Gen5MslTranslator
 
             var plan = Gen5SingleLaneAnalysis.Analyze(
                 _request.Program,
-                new Gen5SingleLaneAnalysis.MaskLayout(MaskIsOneRegister, VccIsLowHalfOnly, EntryExecIsFull: !PixelExecExcludesHelpers, crossLanes),
+                new Gen5SingleLaneAnalysis.MaskLayout(
+                    MaskIsOneRegister, VccIsLowHalfOnly, EntryExecIsFull: !PixelExecExcludesHelpers, crossLanes,
+                    FollowsSpills: _options.PixelLaneSpills, SkipsUnread: _options.PixelUnreadMasks, BallotsNumbers: _options.PixelMaskNumbers),
                 out reason,
-                waveBranches);
+                waveBranches,
+                // The copies LaneSpillPlan() keeps in this form.
+                _options.PixelLaneSpills && (!crossLanes || _options.LaneSpillCopies) ? Gen5LaneSpillAnalysis.Analyze(_request.Program) : null,
+                MoveRelativeOffsets);
             reason = plan is null ? reason : null;
             return plan;
         }
+
+        /// <summary>Whether registers have to be converted around the instruction, which no EXEC run may hold.</summary>
+        private bool ConvertsMasks(Gen5ShaderInstruction instruction) =>
+            _laneBits is { } plan && (plan.MaskNumbers.ContainsKey(instruction.Pc) || plan.NumberMasks.ContainsKey(instruction.Pc));
+
+        /// <summary>Puts the form the instruction reads into the registers it needs converted: the wave's mask for one it reads
+        /// as a number, the lane's bit for a number it reads as a mask. Returns the lines that put back what they held.</summary>
+        private List<string> ConvertMasks(Gen5ShaderInstruction instruction)
+        {
+            List<string> restores = [];
+            if (_laneBits is not { } plan)
+            {
+                return restores;
+            }
+
+            foreach (var (register, isOverwritten) in plan.MaskNumbers.GetValueOrDefault(instruction.Pc) ?? [])
+            {
+                var name = Keep(register, isOverwritten);
+                Line(register == SccNumber ? "scc = simd_any(scc);" : $"{name} = sharpemu_ballot(({name} & 1u) != 0u);");
+            }
+
+            foreach (var (register, isOverwritten) in plan.NumberMasks.GetValueOrDefault(instruction.Pc) ?? [])
+            {
+                var name = Keep(register, isOverwritten);
+                Line($"{name} = ({name} >> sharpemu_lane) & 1u;");
+                if (register == VccLoRegister)
+                {
+                    // Nothing reads the bool while VCC holds a number, so it stays.
+                    Line($"vcc = {name} != 0u;");
+                }
+            }
+
+            return restores;
+
+            string Keep(int register, bool isOverwritten)
+            {
+                var name = register == SccNumber ? "scc" : $"s[{register}]";
+                if (!isOverwritten)
+                {
+                    restores.Add($"{name} = {Temp(register == SccNumber ? "bool" : "uint", name)};");
+                }
+
+                return name;
+            }
+        }
+
+        // Gen5MaskNumber.Register of SCC.
+        private const int SccNumber = 128;
 
         /// <summary>SCC of the bitwise result <paramref name="value"/>: whether it is not 0, or in the single-lane form of a
         /// lane mask whether this lane's bit is set. The bits above it are no lanes, and a NOT sets them.</summary>
@@ -147,6 +210,11 @@ public static partial class Gen5MslTranslator
                 ? instruction.Opcode == "SCbranchVccz" ? "!vcc" : "vcc"
                 : null;
 
+        // Whether VCC has any bit set, those of lanes that never ran included: all bits above the lane's own are theirs.
+        private string VccOfAbsentLanes =>
+            $"simd_any(vcc) || {(VccIsLowHalfOnly ? "" : $"s[{VccHiRegister}] != 0u || ")}" +
+            $"((s[{VccLoRegister}] >> 31) != 0u && sharpemu_ballot(true) != 0xFFFFFFFFu)";
+
         /// <summary>The condition of a branch the wave takes by masks that hold lane bits; null for any other.</summary>
         private string? WaveBranchCondition(Gen5ShaderInstruction instruction) =>
             _laneBits is { } plan && plan.WaveBranches.Contains(instruction.Pc)
@@ -154,8 +222,8 @@ public static partial class Gen5MslTranslator
                 {
                     "SCbranchExecz" => "!simd_any(exec)",
                     "SCbranchExecnz" => "simd_any(exec)",
-                    "SCbranchVccz" => "!simd_any(vcc)",
-                    "SCbranchVccnz" => "simd_any(vcc)",
+                    "SCbranchVccz" => plan.AbsentBranches.Contains(instruction.Pc) ? $"!({VccOfAbsentLanes})" : "!simd_any(vcc)",
+                    "SCbranchVccnz" => plan.AbsentBranches.Contains(instruction.Pc) ? VccOfAbsentLanes : "simd_any(vcc)",
                     "SCbranchScc0" => "!simd_any(scc)",
                     "SCbranchScc1" => "simd_any(scc)",
                     _ => null,
@@ -163,7 +231,7 @@ public static partial class Gen5MslTranslator
                 : null;
 
         private bool IsLaneBranch(int block) =>
-            LanePlan is { } plan && _blockTerminators[block] is { Kind: TerminatorKind.CondJump, BranchPc: { } pc } &&
+            IsLaneSkip(block) || LanePlan is { } plan && _blockTerminators[block] is { Kind: TerminatorKind.CondJump, BranchPc: { } pc } &&
             plan.LaneBranches.Contains(pc);
 
         // Opens a conditional or, with its blocks, a loop; what it returns goes to LeaveLaneConstruct.
@@ -183,7 +251,7 @@ public static partial class Gen5MslTranslator
             var depth = _laneConstructs.Count;
             for (var block = 0; block < body.Length; block++)
             {
-                if (body[block])
+                if (body[block] && !StaysInItsRound(block, body) && !SkipsInItsRound(block, body))
                 {
                     EnterLaneBranch(block);
                 }
@@ -221,7 +289,15 @@ public static partial class Gen5MslTranslator
         // Called for every copy of a block the structured body gets.
         private void NoteStructuredBlock(int block)
         {
-            if (_laneConstructs.Count != 0 && NeedsFragmentsTogether(block))
+            if (TakesLaneSkips)
+            {
+                NoteLaneSkipBlock(block);
+            }
+            else if (_stage == Gen5MslStage.Compute)
+            {
+                NoteStructuredComputeBlock(block);
+            }
+            else if (_laneConstructs.Count != 0 && NeedsFragmentsTogether(block))
             {
                 BranchesForTheWave.UnionWith(_laneConstructs);
                 SingleLaneRefusal ??= $"block {block} needs its quad or wave and was written where fragments may be alone";
@@ -233,6 +309,12 @@ public static partial class Gen5MslTranslator
         {
             // What an attempt at the structured form found went with that attempt.
             ResetLaneConstructs();
+            if (TakesLaneSkips)
+            {
+                RefuseLaneSkips(form);
+                return;
+            }
+
             if (LanePlan is not { LaneBranches: { Count: > 0 } branches })
             {
                 return;

@@ -11,6 +11,9 @@ namespace SharpEmu.ShaderCompiler.Metal.Tests;
 public sealed class MslHalfLocalLivenessSoundnessTests
 {
     private const string HalfLocalTest = "sharpemu_ballot(exec) == 0u";
+
+    // What a half skips alone, a lane may too, by another test (MslLaneSkipTests).
+    private static readonly Gen5MslCodegenOptions HalfSkips = new() { LaneSkips = false };
     private const uint AddFiveToV5 = 0x4A0A0085;        // v_add_nc_u32 v5, 5, v0
 
     private static uint[] IfProgram(uint[] pre, uint[] body, uint[] after) =>
@@ -36,7 +39,7 @@ public sealed class MslHalfLocalLivenessSoundnessTests
     {
         var fixture = new Gen5ComputeFixture($"half-branch-liveness-{name}", program, 8, 64 * 4);
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, HalfSkips), error);
         Assert.DoesNotContain(HalfLocalTest, shader.Source);
     }
 
