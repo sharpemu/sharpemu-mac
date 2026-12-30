@@ -209,8 +209,8 @@ public sealed class MslArgumentBufferDeclarationTests
         Assert.DoesNotContain("sharpemu_local_id.y) <", shader.Source);
         Assert.Equal(64u, shader.ThreadgroupSizeX);
 
-        var both = Compile(new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 100, ThreadCountY = 7 });
-        Assert.Contains("(sharpemu_group_id.y * 1u + sharpemu_local_id.y) < 0x7u", both.Source);
+        var both = Compile(new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 100, ThreadCountY = 100 });
+        Assert.Contains("(sharpemu_group_id.y * 1u + sharpemu_local_id.y) < 0x64u", both.Source);
     }
 
     [Fact]
