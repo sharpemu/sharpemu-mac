@@ -217,6 +217,129 @@ public sealed class HostDirectoryIndexTests : IDisposable
             HostDirectoryIndex.Describe(hidden).Verdict);
     }
 
+    // The bulk call and .NET's enumerator have to describe a directory alike: more entries than one buffer holds, every kind, names
+    // outside ASCII, dot files, and a file whose bytes the volume keeps compressed.
+    [Fact]
+    public void TheBulkListingSaysWhatTheEnumeratorSays()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        for (var i = 0; i < 1500; i++)
+        {
+            File.WriteAllBytes(Path.Combine(_root, $"a_rather_long_asset_name_{i:D6}_albedo.texture"), new byte[i % 7]);
+        }
+
+        File.WriteAllBytes(Path.Combine(_root, "\u30c6\u30af\u30b9\u30c1\u30e3_\u00e9.bin"), new byte[11]);
+        File.WriteAllBytes(Path.Combine(_root, ".hidden"), new byte[5]);
+        Directory.CreateDirectory(Path.Combine(_root, "folder"));
+        File.CreateSymbolicLink(Path.Combine(_root, "link"), ".hidden");
+        File.CreateSymbolicLink(Path.Combine(_root, "broken"), "/nowhere/at/all");
+        Directory.CreateSymbolicLink(Path.Combine(_root, "folder_link"), "folder");
+        AssertListsAlike(_root, 1506);
+        AssertListsAlike(Path.Combine(_root, "folder"), 0);
+        // System files are stored compressed; stat reports what a read returns.
+        AssertListsAlike("/usr/bin", null);
+    }
+
+    private static void AssertListsAlike(string directory, int? count)
+    {
+        var listed = new Dictionary<string, HostDirectoryIndex.Entry>();
+        Assert.True(HostBulkListing.TryList(directory, (name, entry) =>
+        {
+            Assert.True(listed.TryAdd(name, entry), name);
+            return true;
+        }));
+        var expected = new DirectoryInfo(directory)
+            .EnumerateFileSystemInfos("*", new EnumerationOptions { AttributesToSkip = 0 })
+            .ToDictionary(info => info.Name, info =>
+                (info.Attributes & FileAttributes.ReparsePoint) != 0 ? new HostDirectoryIndex.Entry(HostDirectoryIndex.Verdict.Symlink, 0)
+                : info is FileInfo file ? new HostDirectoryIndex.Entry(HostDirectoryIndex.Verdict.File, file.Length)
+                : new HostDirectoryIndex.Entry(HostDirectoryIndex.Verdict.Directory, 0));
+        Assert.Equal(count ?? expected.Count, listed.Count);
+        Assert.Equal(expected.OrderBy(entry => entry.Key, StringComparer.Ordinal), listed.OrderBy(entry => entry.Key, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void TheBulkListingRefusesWhatIsNoDirectory()
+    {
+        if (!OperatingSystem.IsMacOS())
+        {
+            return;
+        }
+
+        var file = Path.Combine(_root, "file.bin");
+        File.WriteAllBytes(file, [1]);
+        Assert.False(HostBulkListing.TryList(file, (_, _) => true));
+        Assert.False(HostBulkListing.TryList(Path.Combine(_root, "missing"), (_, _) => true));
+    }
+
+    // A volume may leave an attribute out; a length of zero in its place would be a guess.
+    [Fact]
+    public void AnEntryWithoutItsLengthOrKindIsRefused()
+    {
+        byte[] Entry(uint common, uint file)
+        {
+            var bytes = new byte[56];
+            void Put(int at, uint value) => System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(at), value);
+            Put(0, 56);
+            Put(4, common);
+            Put(16, file);
+            Put(24, 20);
+            Put(28, 2);
+            Put(32, 1);
+            Put(36, 77);
+            bytes[44] = (byte)'n';
+            return bytes;
+        }
+
+        Assert.True(HostBulkListing.TryParse(Entry(0x80000009, 0x200), out var name, out var entry));
+        Assert.Equal("n", name);
+        Assert.Equal(new HostDirectoryIndex.Entry(HostDirectoryIndex.Verdict.File, 77), entry);
+        Assert.False(HostBulkListing.TryParse(Entry(0x80000009, 0), out _, out _));
+        Assert.False(HostBulkListing.TryParse(Entry(0x80000001, 0x200), out _, out _));
+    }
+
+    // Several threads list the tree: every directory once, and none of it missing when the walk returns.
+    [Fact]
+    public void TheWalkListsEveryDirectoryOfABroadAndDeepTree()
+    {
+        var tree = Path.Combine(_root, "tree");
+        var deep = tree;
+        for (var i = 0; i < 40; i++)
+        {
+            deep = Path.Combine(deep, $"d{i}");
+        }
+
+        Directory.CreateDirectory(deep);
+        File.WriteAllBytes(Path.Combine(deep, "leaf.bin"), new byte[9]);
+        for (var i = 0; i < 300; i++)
+        {
+            Directory.CreateDirectory(Path.Combine(tree, $"broad{i}"));
+            File.WriteAllBytes(Path.Combine(tree, $"broad{i}", "x.bin"), new byte[i]);
+        }
+
+        var snapshot = Path.Combine(_root, "walk.idx");
+        Assert.False(HostDirectoryIndex.WarmCore(tree, snapshot, fingerprint: 5));
+        // Only what the walk listed can describe the tree now, first from memory and then from what it saved.
+        Directory.Delete(tree, recursive: true);
+        Directory.CreateDirectory(tree);
+        for (var pass = 0; pass < 2; pass++)
+        {
+            Assert.Equal(9, HostDirectoryIndex.Describe(Path.Combine(deep, "leaf.bin")).Length);
+            for (var i = 0; i < 300; i++)
+            {
+                Assert.Equal(new HostDirectoryIndex.Entry(HostDirectoryIndex.Verdict.File, i),
+                    HostDirectoryIndex.Describe(Path.Combine(tree, $"broad{i}", "x.bin")));
+            }
+
+            HostDirectoryIndex.ClearForTests();
+            Assert.True(HostDirectoryIndex.WarmCore(tree, snapshot, fingerprint: 5));
+        }
+    }
+
     private bool HostFoldsCase()
     {
         var name = $"probe_{Guid.NewGuid():N}";

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Concurrent;
-using System.Collections.Frozen;
 using System.Diagnostics;
 using System.IO.Enumeration;
 using System.Runtime.InteropServices;
@@ -63,10 +62,15 @@ internal static partial class HostDirectoryIndex
 
     private sealed class DirectoryListing
     {
-        public required FrozenDictionary<string, Entry> Ordinal { get; init; }
+        // Plain dictionaries, never written after the listing is made: a frozen one takes longer to build than a title's few
+        // questions about one directory save.
+        public required Dictionary<string, Entry> Ordinal { get; init; }
 
-        /// <summary>Non-null only where the host filesystem folds case.</summary>
-        public FrozenDictionary<string, Entry>? IgnoreCase { get; init; }
+        /// <summary>
+        /// Non-null only where the host filesystem folds case; the same dictionary as <see cref="Ordinal"/> unless two names
+        /// differ by case alone.
+        /// </summary>
+        public Dictionary<string, Entry>? IgnoreCase { get; init; }
 
         /// <summary>
         /// False when the listing could not be completed (I/O error, entry cap),
@@ -76,7 +80,7 @@ internal static partial class HostDirectoryIndex
 
         public static readonly DirectoryListing Incomplete = new()
         {
-            Ordinal = FrozenDictionary<string, Entry>.Empty,
+            Ordinal = [],
             Complete = false,
         };
     }
@@ -132,7 +136,7 @@ internal static partial class HostDirectoryIndex
             return entry;
         }
 
-        if (listing.IgnoreCase is { } folded && folded.TryGetValue(name, out entry))
+        if (listing.IgnoreCase is { } folded && folded != listing.Ordinal && folded.TryGetValue(name, out entry))
         {
             return entry;
         }
@@ -175,7 +179,7 @@ internal static partial class HostDirectoryIndex
             return true;
         }
 
-        if (listing.IgnoreCase is { } folded &&
+        if (listing.IgnoreCase is { } folded && folded != listing.Ordinal &&
             folded.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(name, out entry))
         {
             return true;
@@ -407,42 +411,140 @@ internal static partial class HostDirectoryIndex
             return true;
         }
 
-        ThrottleThreadIo();
-        var walked = snapshotPath is null ? null : new List<(string Relative, DirectoryListing Listing)>();
-        var complete = true;
-        // Breadth-first so the shallow directories a title opens first are ready
-        // before the deep asset trees it streams later.
-        var pending = new Queue<(string Directory, string Relative)>();
-        pending.Enqueue((root, string.Empty));
-        while (pending.Count > 0)
+        var walk = new TreeWalk(root, keepListings: snapshotPath is not null);
+        // The slow part of a listing is the volume's answer, and it answers several at once.
+        var helpers = HostBulkListing.Enabled ? Math.Clamp(Environment.ProcessorCount / 2, 1, 4) - 1 : 0;
+        var threads = new Thread[helpers];
+        for (var i = 0; i < helpers; i++)
         {
-            if (Volatile.Read(ref _indexedEntries) >= MaxIndexedEntries)
-            {
-                complete = false;
-                break;
-            }
-
-            var (directory, relative) = pending.Dequeue();
-            var listing = GetListing(directory);
-            complete &= listing.Complete;
-            walked?.Add((relative, listing));
-            foreach (var (name, entry) in listing.Ordinal)
-            {
-                if (entry.Verdict == Verdict.Directory)
-                {
-                    pending.Enqueue((
-                        Path.Combine(directory, name),
-                        relative.Length == 0 ? name : relative + "/" + name));
-                }
-            }
+            threads[i] = new Thread(walk.Run) { IsBackground = true, Name = "dir-index-warm", Priority = ThreadPriority.BelowNormal };
+            threads[i].Start();
         }
 
-        if (walked is not null && complete)
+        walk.Run();
+        foreach (var thread in threads)
+        {
+            thread.Join();
+        }
+
+        walk.ThrowIfFailed();
+        if (walk.Listings is { } walked && walk.Complete)
         {
             TrySaveSnapshot(root, snapshotPath!, fingerprint, walked);
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Every directory below a root, listed by whoever calls <see cref="Run"/>. Breadth-first, so the shallow directories a title
+    /// opens first are ready before the deep asset trees it streams later; the root's listing is the first of
+    /// <see cref="Listings"/>.
+    /// </summary>
+    private sealed class TreeWalk
+    {
+        private readonly object _gate = new();
+        private readonly Queue<(string Directory, string Relative)> _pending = new();
+        private int _listing;
+        private Exception? _failure;
+
+        public TreeWalk(string root, bool keepListings)
+        {
+            Listings = keepListings ? [] : null;
+            _pending.Enqueue((root, string.Empty));
+        }
+
+        public List<(string Relative, DirectoryListing Listing)>? Listings { get; }
+
+        /// <summary>False once a directory could not be listed whole, or the index is full.</summary>
+        public bool Complete { get; private set; } = true;
+
+        public void Run()
+        {
+            ThrottleThreadIo();
+            var below = new List<(string Directory, string Relative)>();
+            while (TryTake(out var next))
+            {
+                DirectoryListing? listing = null;
+                below.Clear();
+                try
+                {
+                    listing = GetListing(next.Directory);
+                    foreach (var (name, entry) in listing.Ordinal)
+                    {
+                        if (entry.Verdict == Verdict.Directory)
+                        {
+                            below.Add((
+                                Path.Combine(next.Directory, name),
+                                next.Relative.Length == 0 ? name : next.Relative + "/" + name));
+                        }
+                    }
+                }
+                catch (Exception exception)
+                {
+                    // Rethrown to whoever started the walk; an exception on a helper's own stack would end the process.
+                    lock (_gate)
+                    {
+                        _failure ??= exception;
+                    }
+                }
+
+                Finish(next.Relative, listing, below);
+            }
+        }
+
+        public void ThrowIfFailed()
+        {
+            if (_failure is not null)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(_failure);
+            }
+        }
+
+        private bool TryTake(out (string Directory, string Relative) next)
+        {
+            lock (_gate)
+            {
+                while (_pending.Count == 0 && _listing != 0)
+                {
+                    Monitor.Wait(_gate);
+                }
+
+                if (_pending.Count != 0 && (_failure is not null || Volatile.Read(ref _indexedEntries) >= MaxIndexedEntries))
+                {
+                    Complete = false;
+                    _pending.Clear();
+                }
+
+                if (!_pending.TryDequeue(out next))
+                {
+                    return false;
+                }
+
+                _listing++;
+                return true;
+            }
+        }
+
+        private void Finish(string relative, DirectoryListing? listing, List<(string Directory, string Relative)> below)
+        {
+            lock (_gate)
+            {
+                _listing--;
+                Complete &= listing is { Complete: true };
+                if (listing is not null)
+                {
+                    Listings?.Add((relative, listing));
+                }
+
+                foreach (var directory in below)
+                {
+                    _pending.Enqueue(directory);
+                }
+
+                Monitor.PulseAll(_gate);
+            }
+        }
     }
 
     private const uint SnapshotMagic = 0x31584944u; // 'DIX1'
@@ -691,6 +793,26 @@ internal static partial class HostDirectoryIndex
         }
 
         var entries = new Dictionary<string, Entry>(HostFsPath.Comparer);
+        if (HostBulkListing.Enabled)
+        {
+            var fits = true;
+            if (HostBulkListing.TryList(directory, (name, entry) =>
+                {
+                    fits = entries.Count < MaxDirectoryEntries;
+                    if (fits)
+                    {
+                        entries[name] = entry;
+                    }
+
+                    return fits;
+                }))
+            {
+                return fits ? CreateListing(entries, FoldsCase(directory)) : DirectoryListing.Incomplete;
+            }
+
+            entries.Clear();
+        }
+
         try
         {
             var enumerable = new FileSystemEnumerable<(string Name, Entry Entry)>(
@@ -744,24 +866,19 @@ internal static partial class HostDirectoryIndex
 
     private static DirectoryListing CreateListing(Dictionary<string, Entry> entries, bool foldsCase)
     {
-        var ordinal = entries.ToFrozenDictionary(HostFsPath.Comparer);
-        FrozenDictionary<string, Entry>? ignoreCase = null;
+        Dictionary<string, Entry>? ignoreCase = null;
         if (foldsCase)
         {
-            var folded = new Dictionary<string, Entry>(
-                entries.Count,
-                StringComparer.OrdinalIgnoreCase);
+            ignoreCase = new Dictionary<string, Entry>(entries.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var (name, entry) in entries)
             {
-                folded[name] = entry;
+                ignoreCase[name] = entry;
             }
-
-            ignoreCase = folded.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
         }
 
         return new DirectoryListing
         {
-            Ordinal = ordinal,
+            Ordinal = ignoreCase?.Count == entries.Count ? ignoreCase : entries,
             IgnoreCase = ignoreCase,
             Complete = true,
         };
