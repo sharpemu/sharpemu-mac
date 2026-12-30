@@ -181,8 +181,8 @@ public interface IShaderPipelineProvider
     int ResolveShardOf(RegisterBanks banks, bool compute) => 0;
 
     // The programs of a draw whose registers are those last was resolved from but for the user data words, made from last's; or
-    // null with why it is resolved as any other (ResolveDelta). checkIdentity: the stages' code may have been written since.
-    GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, bool checkIdentity, out ResolveDeltaRefusal refusal)
+    // null with why it is resolved as any other (ResolveDelta).
+    GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
     {
         refusal = ResolveDeltaRefusal.Unsupported;
         return null;

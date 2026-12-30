@@ -329,7 +329,7 @@ public sealed partial class RenderExecutor
     }
 
     // The programs of a draw that differs from the one last describes in its user data words alone (ResolveDelta), or null.
-    internal GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, bool checkIdentity, out ResolveDeltaRefusal refusal)
+    internal GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
     {
         if (last.Programs!.MeshInput is not null || UsesMeshExecution(banks))
         {
@@ -337,7 +337,7 @@ public sealed partial class RenderExecutor
             return null;
         }
 
-        return _pipelines.TryResolveGraphicsDelta(banks, last, checkIdentity, out refusal);
+        return _pipelines.TryResolveGraphicsDelta(banks, last, out refusal);
     }
 
     internal GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, in GraphicsProgramInputs inputs)

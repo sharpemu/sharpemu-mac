@@ -144,7 +144,7 @@ public sealed class ResolveDeltaJobTests : IDisposable
         Assert.Same(_delta, second.Programs);
         Assert.Equal(first.Inputs, second.Inputs);
         Assert.Equal(1, Resolutions);
-        Assert.Equal([(first.Index, false)], _pipelines.DeltasAsked);
+        Assert.Equal([first.Index], _pipelines.DeltasAsked);
 
         // The delta is the next one's base.
         _pipelines.Delta = (_, last) =>
@@ -155,23 +155,8 @@ public sealed class ResolveDeltaJobTests : IDisposable
         MoveUserData();
         Draw();
         Idle();
-        Assert.Equal((second.Index, false), _pipelines.DeltasAsked[^1]);
+        Assert.Equal(second.Index, _pipelines.DeltasAsked[^1]);
         AssertReport(ResolveDelta.TakeReport(), ("marked", 2), ("taken", 2), ("unchanged", 1));
-    }
-
-    // Items that ran between the two resolutions may have written a program's code.
-    [Fact]
-    public void AGatedItemBetweenTheTwoHasTheCodeAskedAgain()
-    {
-        _pipelines.Delta = (_, _) => _delta;
-        Draw();
-        Idle();
-        MoveUserData();
-        var second = Draw(gate: 1);
-        _prefetch.AdvanceGate(1);
-        Idle();
-        Assert.Same(_delta, second.Programs);
-        Assert.Equal([(0L, true)], _pipelines.DeltasAsked);
     }
 
     [Fact]

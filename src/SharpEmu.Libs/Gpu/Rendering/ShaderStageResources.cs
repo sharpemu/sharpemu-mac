@@ -64,6 +64,10 @@ public class ShaderProgramInfo
     public uint UserDataCount { get; init; }
     internal Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
     internal ShaderResourcePlan? Plan { get; init; }
+
+    // What the permutation is compiled for (ProgramPermutation.Specialization). A draw with null image slots may have been handed
+    // it with another specialization of its own (ShaderProgramCache.ServesNullSlots).
+    internal ResourceSpecialization? Specialization { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
     internal bool PixelProvokingVertexLast { get; init; }

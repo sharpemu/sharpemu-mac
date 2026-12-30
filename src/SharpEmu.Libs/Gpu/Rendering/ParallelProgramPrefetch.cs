@@ -2140,7 +2140,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
 
             if (keepsLast)
             {
-                last.Keep(job.Index, job.Programs!, in job.Inputs, job.ProgramState, job.ExecutedAtStart, delta);
+                last.Keep(job.Index, job.Programs!, in job.Inputs, job.ProgramState, delta);
             }
             else if (last.Programs is not null)
             {

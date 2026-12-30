@@ -74,13 +74,10 @@ public sealed partial class ParallelProgramPrefetch
             return false;
         }
 
-        // Between two draws no gated item ran between, nothing the command stream orders before the second could have written
-        // a program's code: it is asked again only when one did.
-        var checkIdentity = last.ExecutedAtStart != job.ExecutedAtStart;
         GraphicsPrograms? programs;
         try
         {
-            programs = _executor.TryResolveGraphicsDelta(job.Banks, last, checkIdentity, out refusal);
+            programs = _executor.TryResolveGraphicsDelta(job.Banks, last, out refusal);
         }
         catch (Exception exception) when (exception is GpuFatal.AbandonedWorkException or SerialResolveRequiredException)
         {

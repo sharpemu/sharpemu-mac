@@ -1101,7 +1101,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                         {
                             ResourceMaterializer.RebuildRefusal.Evaluate => ResolveMemoRebuildRefusal.Evaluate,
                             ResourceMaterializer.RebuildRefusal.Failed => ResolveMemoRebuildRefusal.Failed,
-                            ResourceMaterializer.RebuildRefusal.Specialization or ResourceMaterializer.RebuildRefusal.NullSlot => ResolveMemoRebuildRefusal.Specialization,
+                            ResourceMaterializer.RebuildRefusal.Specialization => ResolveMemoRebuildRefusal.Specialization,
+                            ResourceMaterializer.RebuildRefusal.NullSlot => ResolveMemoRebuildRefusal.NullSlot,
                             _ => ResolveMemoRebuildRefusal.Refused,
                         });
                     }

@@ -677,7 +677,7 @@ internal sealed partial class ShaderProgramCache
         ResourceSnapshot? snapshot;
         try
         {
-            fast = ResourceMaterializer.RevalidateOrRebuildFast(stage.Resources, out snapshot);
+            fast = ResourceMaterializer.RevalidateOrRebuildFast(stage.Resources, stage.Program.Specialization, out snapshot);
         }
         catch (ResourceMaterializer.ReadProofMismatchException mismatch)
         {
@@ -716,7 +716,7 @@ internal sealed partial class ShaderProgramCache
         refusal = ResolveDeltaRefusal.Count;
         using var kept = HLE.GuestMemory.GuestReadContext.EnterKeptStage(StageNames[(int)stage.Program!.Stage]);
         var started = MaterializationTally.StartTiming();
-        var fast = ResourceMaterializer.RebuildFast(stage.Resources, userData, _bindingWritePending, out var snapshot);
+        var fast = ResourceMaterializer.RebuildFast(stage.Resources, stage.Program.Specialization, userData, _bindingWritePending, out var snapshot);
         if (fast != ResourceMaterializer.FastRevalidation.Rebuilt)
         {
             MaterializationTally.Note(ResourceMaterializer.LastRevalidateRefused ? MaterializationTally.Outcome.RevalidateRefused : MaterializationTally.Outcome.KeptStale,
@@ -742,6 +742,7 @@ internal sealed partial class ShaderProgramCache
         fast == ResourceMaterializer.FastRevalidation.NotFast ? ResolveDeltaRefusal.NotFast
         : ResourceMaterializer.LastRebuildRefusal switch
         {
+            ResourceMaterializer.RebuildRefusal.Refused => ResolveDeltaRefusal.NotFast,
             ResourceMaterializer.RebuildRefusal.Failed => ResolveDeltaRefusal.Failed,
             ResourceMaterializer.RebuildRefusal.Specialization => ResolveDeltaRefusal.Specialization,
             ResourceMaterializer.RebuildRefusal.NullSlot => ResolveDeltaRefusal.NullSlot,
@@ -3739,7 +3740,7 @@ internal sealed partial class ShaderProgramCache
         CompiledShaderDump.Write(source.Label, source.Address, source.Hash, compiled, program);
         var id = Interlocked.Increment(ref _nextProgramId);
         var module = _host.CreateShaderModule(compiled, source.Stage, source.Hash, id);
-        var info = CreateProgramInfo(source, entry, resources, layout, request, compiled.InputLocationMask, compiled.FlattenedTableMinimumWords);
+        var info = CreateProgramInfo(source, entry, resources, specialization, layout, request, compiled.InputLocationMask, compiled.FlattenedTableMinimumWords);
         if (source.Stage != ShaderStage.Compute &&
             _host.GraphicsPrewarm is { } graphicsPrewarm &&
             _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var graphicsCapture))
@@ -4785,6 +4786,7 @@ internal sealed partial class ShaderProgramCache
         ShaderSource source,
         ProgramSourceEntry entry,
         SpecializedResourceInfo resources,
+        ResourceSpecialization specialization,
         BindingLayout layout,
         ShaderCompileRequest request, uint? inputLocationMask, uint flattenedTableMinimumWords = 0)
     {
@@ -4823,6 +4825,7 @@ internal sealed partial class ShaderProgramCache
 
         return new ShaderProgramInfo
         {
+            Specialization = specialization,
             Stage = source.Stage switch
             {
                 ShaderStage.Vertex => ShaderStageKind.Vertex,

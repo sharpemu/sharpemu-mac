@@ -710,7 +710,7 @@ public static partial class ResourceMaterializer
         Failed,
         // The words specialize the program otherwise: another permutation may be the draw's.
         Specialization,
-        // An image slot that was null holds an image now (FillsNullSlot).
+        // An image slot that was null holds an image now, and the program is compiled for another (FillsNullSlot).
         NullSlot,
     }
 
@@ -722,23 +722,29 @@ public static partial class ResourceMaterializer
     // RevalidateFast; and when the snapshot's own draw values evaluate to other words, the snapshot MaterializeFast
     // makes for that draw now, built from this one evaluation instead of reading the words again, when it keeps the
     // snapshot's specialization (so the permutation, and the program a lookup hands out, stay the snapshot's).
+    // compiledFor: the specialization of the program the snapshot is used with, when the caller has one; without it no slot
+    // that was null is filled.
     public static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, out ResourceSnapshot? rebuilt) =>
-        RevalidateOrRebuildFast(snapshot, null, null, out rebuilt);
+        RevalidateOrRebuildFast(snapshot, null, out rebuilt);
+
+    public static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, ResourceSpecialization? compiledFor,
+        out ResourceSnapshot? rebuilt) =>
+        RevalidateOrRebuildFast(snapshot, compiledFor, null, null, out rebuilt);
 
     // The snapshot MaterializeFast makes for the same stage with these user data words, as many as the snapshot's, when it keeps
     // the snapshot's specialization; never Current. The snapshot's proof says nothing of other words, and theirs is not
     // recorded: a draw that comes back with them has a snapshot of its own.
     // bindingPending: DeviceBindingPlan.LearnPending before the words are read, as a lookup of the draw does.
-    internal static FastRevalidation RebuildFast(ResourceSnapshot snapshot, uint[] userData, Func<ulong, bool>? bindingPending,
-        out ResourceSnapshot? rebuilt) =>
-        RevalidateOrRebuildFast(snapshot, userData, bindingPending, out rebuilt);
+    internal static FastRevalidation RebuildFast(ResourceSnapshot snapshot, ResourceSpecialization? compiledFor, uint[] userData,
+        Func<ulong, bool>? bindingPending, out ResourceSnapshot? rebuilt) =>
+        RevalidateOrRebuildFast(snapshot, compiledFor, userData, bindingPending, out rebuilt);
 
     // The plan a fast snapshot was made from, or null.
     internal static ShaderResourcePlan? FastPlanOf(ResourceSnapshot snapshot) => (snapshot.Origin as FastOrigin)?.Plan;
 
     // A slot whose descriptor was null holds an image now. A null slot takes whatever permutation differs from its
     // specialization in that slot alone (ShaderProgramCache.ServesNullSlots), so the same specialization does not mean that the
-    // snapshot's permutation declares what the image needs.
+    // snapshot's permutation declares what the image needs: only the permutation's own does.
     private static bool FillsNullSlot(uint[][] before, uint[][] after)
     {
         if (ReferenceEquals(before, after))
@@ -759,8 +765,8 @@ public static partial class ResourceMaterializer
     }
 
     // other: user data words to rebuild the snapshot for in place of its own (RebuildFast).
-    private static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, uint[]? other, Func<ulong, bool>? bindingPending,
-        out ResourceSnapshot? rebuilt)
+    private static FastRevalidation RevalidateOrRebuildFast(ResourceSnapshot snapshot, ResourceSpecialization? compiledFor, uint[]? other,
+        Func<ulong, bool>? bindingPending, out ResourceSnapshot? rebuilt)
     {
         rebuilt = null;
         _lastRebuildRefusal = RebuildRefusal.None;
@@ -857,7 +863,7 @@ public static partial class ResourceMaterializer
                 return FastRevalidation.Stale;
             }
 
-            if (FillsNullSlot(snapshot.Images, next.Images))
+            if (FillsNullSlot(snapshot.Images, next.Images) && (compiledFor is null || !specialization.Equals(compiledFor)))
             {
                 _lastRebuildRefusal = RebuildRefusal.NullSlot;
                 return FastRevalidation.Stale;

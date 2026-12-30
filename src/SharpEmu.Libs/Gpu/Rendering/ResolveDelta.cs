@@ -23,9 +23,9 @@ public enum ResolveDeltaRefusal
     Kind,
     /// <summary>A stage has shader calls: what they reach depends on the user data.</summary>
     Calls,
-    /// <summary>A stage's snapshot does not come from the fast materialization, which is the only one that is rebuilt.</summary>
+    /// <summary>A stage's snapshot does not come from a fast materialization that can be made again for other words.</summary>
     NotFast,
-    /// <summary>Gated items ran since the base was resolved, and a stage's code is no longer what it was.</summary>
+    /// <summary>A stage's code is no longer what the base's program was made from.</summary>
     Identity,
     /// <summary>Another number of user data words, which a program is planned for.</summary>
     WordCount,
@@ -38,7 +38,7 @@ public enum ResolveDeltaRefusal
     Failed,
     /// <summary>The words specialize a program otherwise.</summary>
     Specialization,
-    /// <summary>An image slot that was null is not any more: the program may have been picked for the null slot alone.</summary>
+    /// <summary>An image slot that was null is not any more, and the program was picked for the null slot: it is built for another image.</summary>
     NullSlot,
     /// <summary>The snapshot names enough images for the program to be planned again with heap records.</summary>
     HeapRecords,
@@ -61,8 +61,6 @@ public sealed class ResolveDeltaBase
     public GraphicsProgramInputs Inputs { get; private set; }
     /// <summary>The program cache state its resolution began under.</summary>
     public ProgramStateStamp State { get; private set; }
-    /// <summary>The gated items that had run when its resolution began.</summary>
-    public long ExecutedAtStart { get; private set; }
 
     // What the provider found out about Programs for the first delta (ShaderPipelineCache.ResolveDelta.cs). It follows from the
     // registers and the program cache state, so it stands for the deltas of that delta.
@@ -74,14 +72,12 @@ public sealed class ResolveDeltaBase
     // What the tables of the last delta held.
     internal VertexLayoutMemo? Layout;
 
-    internal void Keep(long index, GraphicsPrograms programs, in GraphicsProgramInputs inputs, ProgramStateStamp state, long executedAtStart,
-        bool delta)
+    internal void Keep(long index, GraphicsPrograms programs, in GraphicsProgramInputs inputs, ProgramStateStamp state, bool delta)
     {
         Index = index;
         Programs = programs.Available ? programs : null;
         Inputs = inputs;
         State = state;
-        ExecutedAtStart = executedAtStart;
         Described &= delta;
     }
 
@@ -101,7 +97,7 @@ public sealed class ResolveDeltaBase
 /// <item>unset or 1: on.</item>
 /// <item>0: off, no job is marked and none is remembered.</item>
 /// <item>verify: each such draw is resolved the usual way as well. A difference is a verify failure (GpuFatal.VerifyFailed: fatal,
-/// or on a resolving thread reported, counted and the job abandoned) unless guest memory moved between the two.</item>
+/// or on a resolving thread reported, counted and the job abandoned) unless guest memory or the program cache state moved between the two.</item>
 /// </list>
 /// </summary>
 public static class ResolveDelta
@@ -130,6 +126,7 @@ public static class ResolveDelta
     private static readonly ThreadCounter _unchanged = new();
     private static readonly ThreadCounter _verified = new();
     private static readonly ThreadCounter _raced = new();
+    private static readonly ThreadCounter _replanned = new();
     private static readonly ThreadCounter[] _refused = Array.ConvertAll(RefusalNames, _ => new ThreadCounter());
 
     internal static void NoteMarked() => _marked.Increment();
@@ -150,12 +147,15 @@ public static class ResolveDelta
 
     internal static void NoteRaced() => _raced.Increment();
 
+    // The two differ, and the program cache state moved between them: not told apart, and the take refuses the job.
+    internal static void NoteVerifyReplanned() => _replanned.Increment();
+
     public static string TakeReport()
     {
         var text = new StringBuilder();
         text.Append(CultureInfo.InvariantCulture,
             $"resolve_delta=(mode={Mode.ToString().ToLowerInvariant()},marked={_marked.Take()},taken={_taken.Take()},unchanged={_unchanged.Take()},");
-        text.Append(CultureInfo.InvariantCulture, $"verified={_verified.Take()},verify_raced={_raced.Take()},refused_by=(");
+        text.Append(CultureInfo.InvariantCulture, $"verified={_verified.Take()},verify_raced={_raced.Take()},verify_replanned={_replanned.Take()},refused_by=(");
         for (var index = 0; index < _refused.Length; index++)
         {
             text.Append(index == 0 ? "" : ",").Append(RefusalNames[index]).Append('=').Append(_refused[index].Take());

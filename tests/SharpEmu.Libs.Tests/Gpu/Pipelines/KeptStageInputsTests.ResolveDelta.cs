@@ -18,22 +18,22 @@ public sealed partial class KeptStageInputsTests
     private ResolveDeltaBase DeltaBase(ShaderPipelineCache cache, GraphicsPrograms programs, long index = 0)
     {
         var last = new ResolveDeltaBase();
-        last.Keep(index, programs, new GraphicsProgramInputs { PixelActive = true }, cache.ProgramState, 0, delta: false);
+        last.Keep(index, programs, new GraphicsProgramInputs { PixelActive = true }, cache.ProgramState, delta: false);
         return last;
     }
 
     private GraphicsPrograms Delta(ShaderPipelineCache cache, ResolveDeltaBase last)
     {
-        var programs = cache.TryResolveGraphicsDelta(_banks, last, checkIdentity: false, out var refusal);
+        var programs = cache.TryResolveGraphicsDelta(_banks, last, out var refusal);
         Assert.Equal(ResolveDeltaRefusal.Count, refusal);
         Assert.NotNull(programs);
         Assert.Null(GraphicsProgramsComparer.Difference(programs, Programs(cache, pixelActive: true)));
         return programs;
     }
 
-    private void AssertRefused(ShaderPipelineCache cache, ResolveDeltaBase last, ResolveDeltaRefusal expected, bool checkIdentity = false)
+    private void AssertRefused(ShaderPipelineCache cache, ResolveDeltaBase last, ResolveDeltaRefusal expected)
     {
-        Assert.Null(cache.TryResolveGraphicsDelta(_banks, last, checkIdentity, out var refusal));
+        Assert.Null(cache.TryResolveGraphicsDelta(_banks, last, out var refusal));
         Assert.Equal(expected, refusal);
     }
 
@@ -48,9 +48,9 @@ public sealed partial class KeptStageInputsTests
 
         // The second such draw reads through the proof the first left, and allocates nothing.
         PointVertexAt(ShapeDescriptor(0));
-        _ = cache.TryResolveGraphicsDelta(_banks, last, checkIdentity: false, out _);
+        _ = cache.TryResolveGraphicsDelta(_banks, last, out _);
         var before = GC.GetAllocatedBytesForCurrentThread();
-        var again = cache.TryResolveGraphicsDelta(_banks, last, checkIdentity: false, out _);
+        var again = cache.TryResolveGraphicsDelta(_banks, last, out _);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.Same(first, again);
         Assert.Equal(0, allocated);
@@ -70,7 +70,7 @@ public sealed partial class KeptStageInputsTests
         Assert.Same(first.PixelInput.InterpolatorSettings, pixel.PixelInput.InterpolatorSettings);
 
         // A delta of the delta, in the other stage.
-        last.Keep(1, pixel, last.Inputs, cache.ProgramState, 0, delta: true);
+        last.Keep(1, pixel, last.Inputs, cache.ProgramState, delta: true);
         PointVertexAt(ShapeDescriptor(2));
         var vertex = Delta(cache, last);
         Assert.Contains(vertex.VertexInput.Stage.Resources.Buffers, words => words[0] == ShapeBuffer(2));
@@ -139,14 +139,14 @@ public sealed partial class KeptStageInputsTests
     }
 
     [Fact]
-    public void ResolveDelta_AsksForTheCodeAgainOnlyWhenTold()
+    public void ResolveDelta_RefusesCodeWrittenSinceTheBase()
     {
         var cache = ShapeCache(ResolveMemoMode.On);
         var last = DeltaBase(cache, ShapeDraw(cache, 0, 0));
-        Assert.NotNull(cache.TryResolveGraphicsDelta(_banks, last, checkIdentity: true, out _));
+        Assert.NotNull(cache.TryResolveGraphicsDelta(_banks, last, out _));
         // Rewritten where it is, with no registration.
         _guest.WriteWords(LoadingPixelAddress, 0xBF800000, 0xBF810000);
-        AssertRefused(cache, last, ResolveDeltaRefusal.Identity, checkIdentity: true);
+        AssertRefused(cache, last, ResolveDeltaRefusal.Identity);
     }
 
     [Fact]
@@ -224,10 +224,24 @@ public sealed partial class KeptStageInputsTests
         Assert.Contains(Delta(cache, last).PixelInput.Stage.Resources.Images, words => words[0] == 0x60);
         BindImages(0x20, 0x60, GuestImageFormat.Format32Uint);
         AssertRefused(cache, last, ResolveDeltaRefusal.Specialization);
-        // A null slot's program stands for it alone.
+        // A null slot asks for the program of a 2D float image, which this one is: another such image takes it too.
         BindImages(0x20, 0);
-        var empty = Delta(cache, last);
-        last.Keep(1, empty, last.Inputs, cache.ProgramState, 0, delta: true);
+        last.Keep(1, Delta(cache, last), last.Inputs, cache.ProgramState, delta: true);
+        BindImages(0x20, 0x40);
+        Assert.Contains(Delta(cache, last).PixelInput.Stage.Resources.Images, words => words[0] == 0x40);
+    }
+
+    // The program of an integer image, handed to a draw with a null slot there, is not one for a float image.
+    [Fact]
+    public void ResolveDelta_RefusesAnImageInTheNullSlotItsProgramWasPickedFor()
+    {
+        var cache = ImageCache();
+        BindImages(0x20, 0x40, GuestImageFormat.Format32Uint);
+        var integer = Programs(cache, pixelActive: true);
+        BindImages(0x20, 0);
+        var empty = Programs(cache, pixelActive: true);
+        Assert.Equal(integer.Pixel, empty.Pixel);
+        var last = DeltaBase(cache, empty);
         BindImages(0x20, 0x40);
         AssertRefused(cache, last, ResolveDeltaRefusal.NullSlot);
     }
@@ -241,7 +255,7 @@ public sealed partial class KeptStageInputsTests
         ResolveDelta.TakeReport();
         PointPixelAt(ShapeDescriptor(1));
         GraphicsPrograms Usual() => Programs(cache, pixelActive: true);
-        var delta = cache.TryResolveGraphicsDelta(_banks, last, checkIdentity: false, out _)!;
+        var delta = cache.TryResolveGraphicsDelta(_banks, last, out _)!;
         Assert.Same(delta, cache.VerifyGraphicsDelta(_banks, last, delta, Usual));
         Assert.Contains("verified=1,verify_raced=0,", ResolveDelta.TakeReport());
 
@@ -252,7 +266,7 @@ public sealed partial class KeptStageInputsTests
         Assert.Contains("verified=1,verify_raced=1,", ResolveDelta.TakeReport());
 
         // The words came and went: the usual resolution made again agrees with the delta.
-        delta = cache.TryResolveGraphicsDelta(_banks, last, checkIdentity: false, out _)!;
+        delta = cache.TryResolveGraphicsDelta(_banks, last, out _)!;
         var asked = 0;
         Assert.Same(delta, cache.VerifyGraphicsDelta(_banks, last, delta, () => asked++ == 0 ? first : Usual()));
         Assert.Contains("verified=1,verify_raced=1,", ResolveDelta.TakeReport());
@@ -262,10 +276,58 @@ public sealed partial class KeptStageInputsTests
         {
             Vertex = first.Vertex, Pixel = new ShaderProgram(first.Pixel.Id + 1000), PositionStream = first.PositionStream,
         });
-        delta = cache.TryResolveGraphicsDelta(_banks, wrong, checkIdentity: false, out _)!;
+        delta = cache.TryResolveGraphicsDelta(_banks, wrong, out _)!;
         var fatal = Assert.ThrowsAny<Exception>(() => cache.VerifyGraphicsDelta(_banks, wrong, delta, Usual));
         Assert.Contains("[GPU][RESOLVE_DELTA] verify mismatch", fatal.Message);
         Assert.Contains("verified=1,verify_raced=0,", ResolveDelta.TakeReport());
+    }
+
+    // The delta made again is refused. It is a race only when what refuses it is read from guest memory: the same checks let the
+    // delta through a moment ago, so whatever follows from the registers and the base cannot refuse it now.
+    [Fact]
+    public void ResolveDelta_VerifyTakesARefusedSecondDeltaForARaceOnlyWhenGuestMemoryMoved()
+    {
+        var cache = ShapeCache(ResolveMemoMode.On);
+        var last = DeltaBase(cache, ShapeDraw(cache, 0, 0));
+        ResolveDelta.TakeReport();
+        PointPixelAt(ShapeDescriptor(1));
+        var delta = cache.TryResolveGraphicsDelta(_banks, last, out _)!;
+        GraphicsPrograms Usual() => Programs(cache, pixelActive: true);
+
+        // The program cache state moved: the take refuses the job, and it is no race.
+        var other = ShapeDraw(cache, 0, 2);
+        PointPixelAt(ShapeDescriptor(1));
+        GraphicsPrograms Replanned()
+        {
+            ShaderHeaderRegistry.NoteRegistration();
+            return other;
+        }
+
+        Assert.Same(other, cache.VerifyGraphicsDelta(_banks, last, delta, Replanned));
+        Assert.Contains("verified=1,verify_raced=0,verify_replanned=1,", ResolveDelta.TakeReport());
+
+        // Another number of user data words: nothing in guest memory says so.
+        last = DeltaBase(cache, Usual());
+        delta = last.Programs!;
+        _banks.Shader.Pixel.UserScalars.Set(5, 1, UserScalarKind.Unknown);
+        AssertRefused(cache, last, ResolveDeltaRefusal.WordCount);
+        var fatal = Assert.ThrowsAny<Exception>(() => cache.VerifyGraphicsDelta(_banks, last, delta, Usual));
+        Assert.Contains("refused_WordCount", fatal.Message);
+        Assert.Contains("verified=1,verify_raced=0,verify_replanned=0,", ResolveDelta.TakeReport());
+    }
+
+    [Fact]
+    public void ResolveDelta_VerifyTakesCodeWrittenAfterTheDeltaForARace()
+    {
+        var cache = ShapeCache(ResolveMemoMode.On);
+        var last = DeltaBase(cache, ShapeDraw(cache, 0, 0));
+        ResolveDelta.TakeReport();
+        PointPixelAt(ShapeDescriptor(1));
+        var delta = cache.TryResolveGraphicsDelta(_banks, last, out _)!;
+        _guest.WriteWords(LoadingPixelAddress, 0xBF800000, 0xBF810000);
+        var usual = cache.VerifyGraphicsDelta(_banks, last, delta, () => Programs(cache, pixelActive: true));
+        Assert.NotEqual(delta.Pixel, usual.Pixel);
+        Assert.Contains("verified=1,verify_raced=1,verify_replanned=0,", ResolveDelta.TakeReport());
     }
 
     // The memo's rebuild asks the same question (ResourceMaterializer.FillsNullSlot): a program picked for a null slot alone is not
@@ -294,7 +356,20 @@ public sealed partial class KeptStageInputsTests
         var integer = Draw();
         Image(0, 0);
         Assert.Equal(integer, Draw());
+        Report();
         Image(0x60, Format8x4Unorm);
-        Assert.NotEqual(integer, Draw());
+        var colour = Draw();
+        Assert.NotEqual(integer, colour);
+        Assert.Contains("specialization=0,null_slot=1,", Report());
+
+        // With the program of a float image picked for the null slot, one that fills it is rebuilt.
+        Image(0, 0);
+        Assert.Equal(colour, Draw());
+        Report();
+        Image(0x80, Format8x4Unorm);
+        Assert.Equal(colour, Draw());
+        var report = Report();
+        Assert.Contains("null_slot=0,", report);
+        Assert.Contains("words_rebuilt=1,", report);
     }
 }

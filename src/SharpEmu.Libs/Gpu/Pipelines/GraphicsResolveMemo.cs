@@ -79,6 +79,8 @@ internal enum ResolveMemoRebuildRefusal
     Failed,
     // The words specialize the program otherwise.
     Specialization,
+    // An image slot that was null holds an image, and the program was picked for the null slot (ShaderProgramInfo.Specialization).
+    NullSlot,
     // Device data loads were learned while the words were read.
     Generation,
     Count,
@@ -553,7 +555,7 @@ internal sealed class GraphicsResolveMemo
         "miss_by=(" + Take(_misses, "new", "epoch", "header", "identity", "tables", "semantics", "words", "generation") + ")," +
         FormattableString.Invariant($"words_rebuilt={_rebuilt.Take()},rebuild={(DefaultRebuild ? 1 : 0)},") +
         FormattableString.Invariant($"rebuilt_not_kept={_rebuildHeld.Take()},hold_churn={(DefaultHoldChurn ? 1 : 0)},") +
-        "rebuild_refused_by=(" + Take(_rebuildRefused, "origin", "refused", "evaluate", "failed", "specialization", "generation") + ")," +
+        "rebuild_refused_by=(" + Take(_rebuildRefused, "origin", "refused", "evaluate", "failed", "specialization", "null_slot", "generation") + ")," +
         "key_miss=(" + Take(_keyMisses, "new", "user_data_only", "regs_only") + ")," +
         "uncacheable_by=(" + Take(_uncacheable, "frontend", "mesh", "tess", "calls", "unavailable", "tables", "trace", "origin", "key", "changed", "raw") + ")," +
         FormattableString.Invariant($"first_miss_not_kept={_notAdmitted.Take()},admit_seen={(DefaultAdmitSeen ? 1 : 0)},") +

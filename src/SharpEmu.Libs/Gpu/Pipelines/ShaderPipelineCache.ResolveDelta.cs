@@ -17,10 +17,10 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 // - content epoch, table generation, learned device loads, the header record at each address (_registry.Require) and with it
 //   the pixel input semantics (a record is replaced only when a shader is registered): all four are in the program state
 //   stamp, compared before (ParallelProgramPrefetch.TryResolveDelta) and after the words are read;
-// - the hash of each stage's code: only draws ran in between, else checkIdentity asks for it. The host is asked for the code's
-//   owner all the same: that answer is part of what the take checks;
 // - the permutation: the specialization is compared by the rebuild, and the pixel stage's push data comes first and is the
 //   same, so the lookup would find the same one.
+// The hash of each stage's code is not left out: what the stream queues between two draws without gating the second (a
+// WRITE_DATA, a DMA, a label) may write code, so no order of jobs says that it stands.
 // The words themselves are left out nowhere: vertex tables and descriptors are read again through the reads that note their
 // answers for the take, whether or not the user data moved.
 //
@@ -34,7 +34,7 @@ internal sealed partial class ShaderPipelineCache
     [ThreadStatic]
     private static List<uint>? t_baseLayout;
 
-    public GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, bool checkIdentity, out ResolveDeltaRefusal refusal)
+    public GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
     {
         var programs = last.Programs!;
         if (!last.Described && DescribeDeltaBase(banks, last, programs) is { } why)
@@ -46,14 +46,8 @@ internal sealed partial class ShaderPipelineCache
         var vertexShader = last.VertexShader!;
         var vertexInput = programs.VertexInput;
         var pixelInput = programs.PixelInput;
-        SynchronizeCode(vertexShader);
-        if (last.PixelShader is { } pixelShader)
-        {
-            SynchronizeCode(pixelShader);
-        }
-
-        if (checkIdentity && (HashOf(vertexShader, vertexShader.CodeAddress, "vertex") != vertexInput.Stage.Program!.Hash ||
-            (last.PixelShader is { } pixel && HashOf(pixel, pixel.CodeAddress, "pixel") != pixelInput.Stage.Program!.Hash)))
+        if (HashOf(vertexShader, vertexShader.CodeAddress, "vertex") != vertexInput.Stage.Program!.Hash ||
+            (last.PixelShader is { } pixel && HashOf(pixel, pixel.CodeAddress, "pixel") != pixelInput.Stage.Program!.Hash))
         {
             refusal = ResolveDeltaRefusal.Identity;
             return null;
@@ -254,19 +248,6 @@ internal sealed partial class ShaderPipelineCache
         }
     }
 
-    // HashOf's first half.
-    private void SynchronizeCode(RegisteredShader shader)
-    {
-        Span<(ulong Address, uint SizeBytes)> scratch = stackalloc (ulong, uint)[RegisteredShader.MaxCodeRanges];
-        ReadOnlySpan<(ulong Address, uint SizeBytes)> ranges = shader.CodeRangeCount <= RegisteredShader.MaxCodeRanges
-            ? scratch[..shader.CopyCodeRanges(scratch)]
-            : shader.CodeRanges;
-        foreach (var (address, sizeBytes) in ranges)
-        {
-            _host.SynchronizeShaderCode(address, sizeBytes);
-        }
-    }
-
     private static bool SameItems<T>(T[] left, T[] right) where T : IEquatable<T> =>
         ReferenceEquals(left, right) || left.AsSpan().SequenceEqual(right);
 
@@ -281,9 +262,17 @@ internal sealed partial class ShaderPipelineCache
         return CollectionsMarshal.AsSpan(first).SequenceEqual(CollectionsMarshal.AsSpan(second));
     }
 
-    // A difference is a race, not a hole, when the words moved between the two resolutions, told as VerifyResolveMemo tells it: a
-    // recorded GPU write superseded a read; or the delta made again is refused or another one; or the usual resolution made again
-    // answers what the delta did.
+    // Whether a delta made a moment ago can be refused for this only because guest memory, or who owns it, moved since. The same
+    // checks passed then, over the same registers, base and program cache state; these are the ones that read guest memory. The
+    // others follow from what did not move: a delta refused for one of them should not have been made.
+    private static bool ReadsGuestMemory(ResolveDeltaRefusal refusal) => refusal is ResolveDeltaRefusal.Identity or ResolveDeltaRefusal.Tables or
+        ResolveDeltaRefusal.Layout or ResolveDeltaRefusal.Evaluate or ResolveDeltaRefusal.Failed or ResolveDeltaRefusal.Specialization or
+        ResolveDeltaRefusal.NullSlot or ResolveDeltaRefusal.HeapRecords;
+
+    // A difference is a race, not a hole, when guest memory moved between the two resolutions, told as VerifyResolveMemo tells it: a
+    // recorded GPU write superseded a read; or the delta made again, by the same checks, is another one or is refused over what it
+    // reads (ReadsGuestMemory); or the usual resolution made again answers what the delta did. When the program cache state moved
+    // instead, nothing can be told and the take refuses the job for it: counted apart.
     public GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, Func<GraphicsPrograms> resolve)
     {
         var usual = resolve();
@@ -294,19 +283,41 @@ internal sealed partial class ShaderPipelineCache
         }
 
         var stages = GraphicsProgramsComparer.DescribeStages(delta, usual);
-        if (_host.ConcurrentReadsSuperseded() ||
-            TryResolveGraphicsDelta(banks, last, checkIdentity: true, out _) is not { } again ||
-            GraphicsProgramsComparer.Difference(delta, again) is not null)
+        if (_host.ConcurrentReadsSuperseded())
         {
             ResolveDelta.NoteRaced();
             return usual;
         }
 
-        var second = resolve();
-        if (GraphicsProgramsComparer.Difference(delta, second) is not { } stands)
+        string? stands;
+        if (TryResolveGraphicsDelta(banks, last, out var refusal) is { } again)
+        {
+            if (GraphicsProgramsComparer.Difference(delta, again) is not null)
+            {
+                ResolveDelta.NoteRaced();
+                return usual;
+            }
+
+            stands = GraphicsProgramsComparer.Difference(delta, resolve());
+            if (stands is null)
+            {
+                ResolveDelta.NoteRaced();
+                return delta;
+            }
+        }
+        else if (refusal == ResolveDeltaRefusal.ProgramState)
+        {
+            ResolveDelta.NoteVerifyReplanned();
+            return usual;
+        }
+        else if (ReadsGuestMemory(refusal))
         {
             ResolveDelta.NoteRaced();
-            return delta;
+            return usual;
+        }
+        else
+        {
+            stands = "refused_" + refusal;
         }
 
         var message = $"[GPU][RESOLVE_DELTA] verify mismatch field={difference} again={stands} vs=0x{banks.Shader.Vertex.ExportAddress:X16} " +

@@ -931,14 +931,14 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     // What the program cache's stamp reads (IShaderPipelineProvider.ProgramState); a test moves it as a re-plan does.
     public ProgramStateStamp ProgramState { get; set; }
 
-    // TryResolveGraphicsDelta: what it answers (null: refused as unsupported), and what it was asked.
+    // TryResolveGraphicsDelta: what it answers (null: refused as unsupported), and the bases it was asked with.
     internal Func<RegisterBanks, ResolveDeltaBase, GraphicsPrograms?>? Delta { get; set; }
 
-    internal List<(long Base, bool CheckIdentity)> DeltasAsked { get; } = [];
+    internal List<long> DeltasAsked { get; } = [];
 
-    public GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, bool checkIdentity, out ResolveDeltaRefusal refusal)
+    public GraphicsPrograms? TryResolveGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, out ResolveDeltaRefusal refusal)
     {
-        DeltasAsked.Add((last.Index, checkIdentity));
+        DeltasAsked.Add(last.Index);
         refusal = ResolveDeltaRefusal.Unsupported;
         return Delta?.Invoke(banks, last);
     }
