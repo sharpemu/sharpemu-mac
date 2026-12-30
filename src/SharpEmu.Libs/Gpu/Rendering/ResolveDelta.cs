@@ -136,11 +136,86 @@ public static class ResolveDelta
         set => LiveSwitches.ResolveDelta.SetNow((int)value);
     }
 
-    private static readonly string[] RefusalNames =
+    internal static readonly string[] RefusalNames =
     [
         "base", "unresolved", "program_state", "unsupported", "kind", "calls", "not_fast", "identity", "word_count", "tables", "layout",
         "evaluate", "failed", "specialization", "null_slot", "heap_records", "abandoned",
     ];
+
+    internal enum VerifyOutcome
+    {
+        Same,
+        // They differ because guest memory moved between them.
+        Raced,
+        // They differ, and the program cache state moved between them: nothing can be told.
+        Replanned,
+        // They differ, and nothing moved.
+        Differs,
+    }
+
+    internal delegate GraphicsPrograms? AgainDelta(out ResolveDeltaRefusal refusal);
+
+    // Whether a delta made a moment ago can be refused for this only because guest memory, or who owns it, moved since. The same
+    // checks passed then, over the same registers, base and program cache state; these are the ones that read guest memory. The
+    // others follow from what did not move: a delta refused for one of them should not have been made.
+    private static bool ReadsGuestMemory(ResolveDeltaRefusal refusal) => refusal is ResolveDeltaRefusal.Identity or ResolveDeltaRefusal.Tables or
+        ResolveDeltaRefusal.Layout or ResolveDeltaRefusal.Evaluate or ResolveDeltaRefusal.Failed or ResolveDeltaRefusal.Specialization or
+        ResolveDeltaRefusal.NullSlot or ResolveDeltaRefusal.HeapRecords;
+
+    // delta against the draw's usual resolution, and the programs to hand out. A difference is a race, not a hole, when guest
+    // memory moved between the two, told as VerifyResolveMemo tells it: a recorded GPU write superseded a read; or the delta made
+    // again, by the same checks, is another one or is refused over what it reads (ReadsGuestMemory); or the usual resolution made
+    // again answers what the delta did.
+    internal static GraphicsPrograms Settle(GraphicsPrograms delta, Func<GraphicsPrograms> resolve, Func<bool> superseded, AgainDelta again,
+        out VerifyOutcome outcome, out string? difference)
+    {
+        var usual = resolve();
+        difference = null;
+        outcome = VerifyOutcome.Same;
+        if (GraphicsProgramsComparer.Difference(delta, usual) is not { } field)
+        {
+            return delta;
+        }
+
+        outcome = VerifyOutcome.Raced;
+        if (superseded())
+        {
+            return usual;
+        }
+
+        string? stands;
+        if (again(out var refusal) is { } made)
+        {
+            if (GraphicsProgramsComparer.Difference(delta, made) is not null)
+            {
+                return usual;
+            }
+
+            stands = GraphicsProgramsComparer.Difference(delta, resolve());
+            if (stands is null)
+            {
+                return delta;
+            }
+        }
+        else if (refusal == ResolveDeltaRefusal.ProgramState)
+        {
+            outcome = VerifyOutcome.Replanned;
+            return usual;
+        }
+        else if (ReadsGuestMemory(refusal))
+        {
+            return usual;
+        }
+        else
+        {
+            stands = "refused_" + refusal;
+        }
+
+        outcome = VerifyOutcome.Differs;
+        difference = $"field={field} again={stands} delta_vs_usual=[{GraphicsProgramsComparer.DescribeStages(delta, usual)}] " +
+            $"differences=[{GraphicsProgramsComparer.Differences(delta, usual)}]";
+        return usual;
+    }
 
     private static readonly ThreadCounter _marked = new();
     private static readonly ThreadCounter _taken = new();

@@ -24,8 +24,12 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 // The words themselves are left out nowhere: vertex tables and descriptors are read again through the reads that note their
 // answers for the take, whether or not the user data moved.
 //
-// Off the shared tier, as a shard's shape is: nothing here belongs to that tier but the vertex table metadata, asked for once
-// per run of deltas under its gate.
+// Off the shared tier, as a shard's shape is: nothing here waits for it. The vertex table metadata is the tier's, but a lookup
+// needs no gate (VertexTableMetadataCache), and its generation is in the program state stamp.
+//
+// The GPU worker resolves a draw whose take refused its job the same way, with the job's own programs as the base
+// (ParallelProgramPrefetch.TakeRepair): the same draw, so nothing differs but what guest memory holds now, and all of that is
+// read again here.
 internal sealed partial class ShaderPipelineCache
 {
     [ThreadStatic]
@@ -171,18 +175,9 @@ internal sealed partial class ShaderPipelineCache
             return ResolveDeltaRefusal.Kind;
         }
 
-        VertexTableMetadata? tables;
-        EnterShared(SharedReason.Delta);
-        try
+        if (!_vertexTables.TryGet(vertexShader, vertexStage.Program.Hash, out var tables) || tables is null)
         {
-            if (!_vertexTables.TryGet(vertexShader, vertexStage.Program.Hash, out tables) || tables is null)
-            {
-                return ResolveDeltaRefusal.Tables;
-            }
-        }
-        finally
-        {
-            Monitor.Exit(_resolveGate);
+            return ResolveDeltaRefusal.Tables;
         }
 
         if (!ReferenceEquals(tables, last.Tables))
@@ -235,6 +230,12 @@ internal sealed partial class ShaderPipelineCache
 
             if (fast == ResourceMaterializer.FastRevalidation.Rebuilt)
             {
+                if (_programs.ReachesHeapRecords(stage, rebuilt.Resources))
+                {
+                    refusal = ResolveDeltaRefusal.HeapRecords;
+                    return false;
+                }
+
                 changed = rebuilt;
                 return true;
             }
@@ -262,67 +263,26 @@ internal sealed partial class ShaderPipelineCache
         return CollectionsMarshal.AsSpan(first).SequenceEqual(CollectionsMarshal.AsSpan(second));
     }
 
-    // Whether a delta made a moment ago can be refused for this only because guest memory, or who owns it, moved since. The same
-    // checks passed then, over the same registers, base and program cache state; these are the ones that read guest memory. The
-    // others follow from what did not move: a delta refused for one of them should not have been made.
-    private static bool ReadsGuestMemory(ResolveDeltaRefusal refusal) => refusal is ResolveDeltaRefusal.Identity or ResolveDeltaRefusal.Tables or
-        ResolveDeltaRefusal.Layout or ResolveDeltaRefusal.Evaluate or ResolveDeltaRefusal.Failed or ResolveDeltaRefusal.Specialization or
-        ResolveDeltaRefusal.NullSlot or ResolveDeltaRefusal.HeapRecords;
-
-    // A difference is a race, not a hole, when guest memory moved between the two resolutions, told as VerifyResolveMemo tells it: a
-    // recorded GPU write superseded a read; or the delta made again, by the same checks, is another one or is refused over what it
-    // reads (ReadsGuestMemory); or the usual resolution made again answers what the delta did. When the program cache state moved
-    // instead, nothing can be told and the take refuses the job for it: counted apart.
     public GraphicsPrograms VerifyGraphicsDelta(RegisterBanks banks, ResolveDeltaBase last, GraphicsPrograms delta, Func<GraphicsPrograms> resolve)
     {
-        var usual = resolve();
+        var settled = ResolveDelta.Settle(delta, resolve, _host.ConcurrentReadsSuperseded,
+            (out ResolveDeltaRefusal refusal) => TryResolveGraphicsDelta(banks, last, out refusal), out var outcome, out var difference);
         ResolveDelta.NoteVerified();
-        if (GraphicsProgramsComparer.Difference(delta, usual) is not { } difference)
+        switch (outcome)
         {
-            return delta;
-        }
-
-        var stages = GraphicsProgramsComparer.DescribeStages(delta, usual);
-        if (_host.ConcurrentReadsSuperseded())
-        {
-            ResolveDelta.NoteRaced();
-            return usual;
-        }
-
-        string? stands;
-        if (TryResolveGraphicsDelta(banks, last, out var refusal) is { } again)
-        {
-            if (GraphicsProgramsComparer.Difference(delta, again) is not null)
-            {
+            case ResolveDelta.VerifyOutcome.Raced:
                 ResolveDelta.NoteRaced();
-                return usual;
-            }
-
-            stands = GraphicsProgramsComparer.Difference(delta, resolve());
-            if (stands is null)
-            {
-                ResolveDelta.NoteRaced();
-                return delta;
-            }
-        }
-        else if (refusal == ResolveDeltaRefusal.ProgramState)
-        {
-            ResolveDelta.NoteVerifyReplanned();
-            return usual;
-        }
-        else if (ReadsGuestMemory(refusal))
-        {
-            ResolveDelta.NoteRaced();
-            return usual;
-        }
-        else
-        {
-            stands = "refused_" + refusal;
+                break;
+            case ResolveDelta.VerifyOutcome.Replanned:
+                ResolveDelta.NoteVerifyReplanned();
+                break;
+            case ResolveDelta.VerifyOutcome.Differs:
+                var message = $"[GPU][RESOLVE_DELTA] verify mismatch {difference} vs=0x{banks.Shader.Vertex.ExportAddress:X16} " +
+                    $"ps=0x{banks.Shader.Pixel.Address:X16} base={last.Index}.";
+                Console.Error.WriteLine(message);
+                throw GpuFatal.VerifyFailed(message);
         }
 
-        var message = $"[GPU][RESOLVE_DELTA] verify mismatch field={difference} again={stands} vs=0x{banks.Shader.Vertex.ExportAddress:X16} " +
-            $"ps=0x{banks.Shader.Pixel.Address:X16} base={last.Index} delta_vs_usual=[{stages}].";
-        Console.Error.WriteLine(message);
-        throw GpuFatal.VerifyFailed(message);
+        return settled;
     }
 }

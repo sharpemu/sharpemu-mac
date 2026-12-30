@@ -277,6 +277,10 @@ public static class LiveSwitches
     // the words reach (ResolveDelta). Read by the command thread when it submits the job and by the resolving threads.
     public static readonly LiveSwitch ResolveDelta = Add(Verified("SHARPEMU_RESOLVE_DELTA"));
 
+    // A draw whose take refused its job's programs is resolved on the worker from those programs instead of from nothing
+    // (ParallelProgramPrefetch.TakeRepair). Read by the worker alone, at the refusal.
+    public static readonly LiveSwitch TakeRepair = Add(Verified("SHARPEMU_TAKE_REPAIR"));
+
     // Memory the title has given back is cut out of the guest windows that stay wired (MetalGuestMemory.DeadPieces.cs). Read as a
     // command buffer begins; the windows follow within seconds, a few at a time.
     public static readonly LiveSwitch DeadPieces = Add(Verified("SHARPEMU_METAL_V2_DEAD_PIECES"));

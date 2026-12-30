@@ -429,7 +429,7 @@ public sealed partial class RenderExecutor
             return false;
         }
 
-        ResolveShaderPrograms(banks, ref state);
+        ResolveShaderPrograms(banks, ref state, DrawTakePath.Stores);
         var stage = state.Programs.VertexInput.Stage;
         return stage.Program is { } program && (WritesStorageImage(program) || HasBufferWrites(stage));
     }
@@ -475,7 +475,7 @@ public sealed partial class RenderExecutor
 
         state.PixelActive = true;
         state.Programs = null!;
-        ResolveShaderPrograms(banks, ref state);
+        ResolveShaderPrograms(banks, ref state, DrawTakePath.Stores);
         var available = state.Programs.Available;
         var stage = state.Programs.PixelInput.Stage;
         var writes = available && DrawWritesMemory(stage);
