@@ -587,6 +587,13 @@ public static class LiveSwitches
         ParseFrameTraceEnvironment(Environment.GetEnvironmentVariable(FrameTrace.Variable)),
         static text => ParseCount(text, 1000), static value => value.ToString(CultureInfo.InvariantCulture)));
 
+    public const string FrameRecordVariable = "SHARPEMU_FRAME_RECORD";
+
+    // Each value other than 0 records that many frames, once (docs/macos/frame-replay.md).
+    public static readonly LiveSwitch FrameRecord = Add(new LiveSwitch(FrameRecordVariable, LiveOwner.Immediate, "0..16",
+        ParseFrameRecordEnvironment(Environment.GetEnvironmentVariable(FrameRecordVariable)),
+        static text => ParseCount(text, 16), static value => value.ToString(CultureInfo.InvariantCulture)));
+
     // How often the performance overlay redraws its live values (OverlayHost.TargetHz).
     public static readonly LiveSwitch OverlayHz = Add(new LiveSwitch("SHARPEMU_OVERLAY_HZ", LiveOwner.Immediate, "1..60",
         ParseOverlayHzEnvironment(Environment.GetEnvironmentVariable("SHARPEMU_OVERLAY_HZ")),
@@ -709,6 +716,12 @@ public static class LiveSwitches
         string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
         : throw new InvalidOperationException(
             $"{FrameTrace.Variable}={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
+
+    /// <summary>The same for the frame recorder.</summary>
+    internal static int ParseFrameRecordEnvironment(string? value) =>
+        string.IsNullOrWhiteSpace(value) || value.Trim() == "0" ? 0
+        : throw new InvalidOperationException(
+            $"{FrameRecordVariable}={value} does nothing at start: give it while the game runs, through SHARPEMU_LIVE_CONTROL.");
 
     private static int? ParseCount(string text, int most, int least = 0) =>
         int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value >= least && value <= most ? value : null;

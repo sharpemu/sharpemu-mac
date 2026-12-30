@@ -1660,6 +1660,12 @@ public sealed unsafe partial class PhysicalVirtualMemory : IVirtualMemory, IGues
     public (ulong Base, ulong Size) BackingAliasRange =>
         !_disposed && _backedSpace is { } backed ? (backed.AliasBase, backed.BackingSize) : (0, 0);
 
+    public bool TrySnapshotViews(out SharpEmu.HLE.GuestMemory.ViewRecord[] views)
+    {
+        views = [];
+        return !_disposed && _backedSpace is { } backed && backed.TrySnapshotViews(out views);
+    }
+
     private bool HasBackingOwner() => !_disposed && _backedSpace != null;
 
     // A span may cross adjacent view records; the owner validates full coverage.

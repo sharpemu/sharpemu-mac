@@ -44,6 +44,8 @@ public static partial class Gen5ShaderTranslator
             }
         }
 
+        public IReadOnlyDictionary<ulong, FusedShaderParts> All => Volatile.Read(ref _programs);
+
         public bool Remove(ulong entryAddress)
         {
             lock (_gate)
@@ -64,6 +66,14 @@ public static partial class Gen5ShaderTranslator
         descriptor = parts?.Descriptor!;
         return parts is not null;
     }
+
+    /// <summary>Every fused program registered over <paramref name="memory"/>: for a recording of frames.</summary>
+    public static IEnumerable<(ulong Entry, ulong EntryHeader, ulong Continuation, ulong ContinuationHeader, FusedProgramDescriptor Descriptor)> FusedPrograms(ICpuMemory memory) =>
+        GetFusedPrograms(memory).All.Select(static entry => (entry.Key, entry.Value.EntryHeaderAddress, entry.Value.ContinuationAddress,
+            entry.Value.ContinuationHeaderAddress, entry.Value.Descriptor));
+
+    /// <summary>Another object after every change of <see cref="FusedPrograms"/>.</summary>
+    public static object FusedProgramsVersion(ICpuMemory memory) => GetFusedPrograms(memory).All;
 
     private sealed record FusedShaderParts(
         ulong EntryHeaderAddress,

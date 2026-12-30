@@ -114,6 +114,13 @@ public sealed class GuestGpuMemory : IDisposable
             return false;
         }
 
+        // The frame recorder keeps the page as it was and lets the store go. As above, the retried store reaches the others.
+        if (kind == FaultKind.Write && FrameRecordHooks.Guest is { } recorder && recorder.StoreFault(address))
+        {
+            TraceFault("recorded");
+            return true;
+        }
+
         // A chunk whose guest copy a texture holds (single-copy textures) is restored before
         // anything else sees the access; its read watch is what faulted.
         if (AddressSpace is IGuestBackedSpace { SingleCopy.Handler: { } singleCopy } && singleCopy.TryResolveFault(address, kind is FaultKind.Write or FaultKind.Unknown))
@@ -304,6 +311,7 @@ public sealed class GuestGpuMemory : IDisposable
         }
 
         Interlocked.MemoryBarrier();
+        FrameRecordHooks.Guest?.HostStored(address, size);
         if (Buffers is { } buffers)
         {
             foreach (var (runAddress, runSize) in changed) _ = buffers.NoteEmulatorWrite(runAddress, runSize);
@@ -420,12 +428,17 @@ public sealed class GuestGpuMemory : IDisposable
     {
         if (emulatorWrite)
         {
-            if (landed) NoteEmulatorWrite(address, size);
+            if (landed)
+            {
+                NoteEmulatorWrite(address, size);
+                FrameRecordHooks.Guest?.HostStored(address, size);
+            }
             else PrepareEmulatorWrite(address, size);
         }
         else if (landed)
         {
             MarkCpuWriteLanded(address, size);
+            FrameRecordHooks.Guest?.HostStored(address, size);
         }
         else
         {
@@ -697,6 +710,7 @@ public sealed class GuestGpuMemory : IDisposable
             _pages.Permissions.Set(address, size, protection);
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingRegisterReapply))
             _pages.Reapply(address, size);
+        FrameRecordHooks.Guest?.Mapped(address, size, protection);
         InvalidateMappedContent(address, size);
     }
 
@@ -804,6 +818,7 @@ public sealed class GuestGpuMemory : IDisposable
 
         _pages.Permissions.Set(address, size, protection);
         _pages.Reapply(address, size);
+        FrameRecordHooks.Guest?.Protected(address, size, protection);
         return true;
     }
 
@@ -812,6 +827,7 @@ public sealed class GuestGpuMemory : IDisposable
     {
         var start = address & ~(TrackerLayout.PageBytes - 1);
         var end = (address + size + TrackerLayout.PageBytes - 1) & ~(TrackerLayout.PageBytes - 1);
+        FrameRecordHooks.Guest?.Stack(start, end);
         if (!_pages.Stacks.Set(owner, start, end, out var previous))
         {
             return;
@@ -876,6 +892,7 @@ public sealed class GuestGpuMemory : IDisposable
         foreach (var range in ranges)
         {
             GuestGpuMemoryHook.Trace(range.Address, range.Size, "unmap-request");
+            FrameRecordHooks.Guest?.Unmapping(range.Address, range.Size);
         }
 
         for (;;)

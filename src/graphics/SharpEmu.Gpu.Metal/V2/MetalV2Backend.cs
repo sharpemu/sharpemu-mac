@@ -99,10 +99,6 @@ internal sealed partial class MetalV2Backend : IGuestGpuBackend
         uint pitchInPixel,
         ulong flipRequestId)
     {
-        _ = address;
-        _ = width;
-        _ = height;
-        _ = pitchInPixel;
         MetalShaderPrewarm.Gate.Wait("first flip");
         // A flip before any GPU submission creates the render host (a CPU-drawn frame is still a frame).
         if (MetalV2Presenter.HostForFlip() is not { } host)
@@ -111,6 +107,16 @@ internal sealed partial class MetalV2Backend : IGuestGpuBackend
         }
 
         Interlocked.Increment(ref _flipSubmissions);
+        return SharpEmu.Libs.Gpu.FrameState.FrameRecorder.Current is { } recorder
+            ? FlipRecorded(recorder, host, videoOutHandle, displayBufferIndex, address, width, height, pitchInPixel, flipRequestId)
+            : Flip(host, videoOutHandle, displayBufferIndex, flipRequestId);
+    }
+
+    private static bool FlipRecorded(SharpEmu.Libs.Gpu.FrameState.FrameRecorder recorder, MetalRenderHost host, int handle, int index, ulong address, uint width, uint height, uint pitchInPixel, ulong flipRequestId) =>
+        recorder.Flip(handle, index, address, width, height, pitchInPixel, flipRequestId, () => Flip(host, handle, index, flipRequestId));
+
+    private static bool Flip(MetalRenderHost host, int videoOutHandle, int displayBufferIndex, ulong flipRequestId)
+    {
         // The flip queues behind the graphics submissions before it.
         var stream = host.CommandStream;
         if (!stream.TryEnqueueFlipPreparation(videoOutHandle, displayBufferIndex, flipRequestId))
@@ -134,6 +140,22 @@ internal sealed partial class MetalV2Backend : IGuestGpuBackend
         MetalV2Presenter.EnsureStarted(1280, 720);
         MetalShaderPrewarm.Gate.Wait("first GPU submission");
         var host = MetalV2Presenter.EnsureHost();
+        if (SharpEmu.Libs.Gpu.FrameState.FrameRecorder.Current is { } recorder)
+        {
+            EnqueueRecorded(recorder, host, queue, address, dwordCount, submissionId, geometrySnapshots);
+            return;
+        }
+
+        Enqueue(host, queue, address, dwordCount, submissionId, geometrySnapshots);
+        _ = memory;
+    }
+
+    // The recorder's callers stand by themselves: a closure is made where a method begins.
+    private static void EnqueueRecorded(SharpEmu.Libs.Gpu.FrameState.FrameRecorder recorder, MetalRenderHost host, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots) =>
+        recorder.Submit(queue, address, dwordCount, submissionId, () => Enqueue(host, queue, address, dwordCount, submissionId, geometrySnapshots));
+
+    private static void Enqueue(MetalRenderHost host, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    {
         if (queue == 0)
         {
             host.CommandStream.EnqueueGraphics(address, dwordCount, submissionId, geometrySnapshots);
@@ -144,7 +166,6 @@ internal sealed partial class MetalV2Backend : IGuestGpuBackend
         }
 
         host.CommandStream.Wake();
-        _ = memory;
     }
 
     public IdleOutcome SubmitDone(ICpuMemory memory)
@@ -163,6 +184,13 @@ internal sealed partial class MetalV2Backend : IGuestGpuBackend
             return IdleOutcome.Completed;
         }
 
+        if (SharpEmu.Libs.Gpu.FrameState.FrameRecorder.Current is not null)
+        {
+            // The recorder knows a boundary by its beginning and its end.
+            var begun = BeginSubmitDone(memory, out var wait);
+            return wait is null ? begun : wait();
+        }
+
         // The guest's own view of the backend: how long its frame boundary blocks.
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var outcome = MetalV2Presenter.Host.CommandStream.Done();
@@ -178,6 +206,12 @@ internal sealed partial class MetalV2Backend : IGuestGpuBackend
             return SubmitDone(memory);
         }
 
+        return SharpEmu.Libs.Gpu.FrameState.FrameRecorder.Current is { } recorder ? recorder.Boundary(BeginSubmitDone, out wait) : BeginSubmitDone(out wait);
+    }
+
+    private static IdleOutcome BeginSubmitDone(out Func<IdleOutcome>? wait)
+    {
+        wait = null;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var commandStream = MetalV2Presenter.Host.CommandStream;
         var outcome = commandStream.BeginDone(out var ticket);
