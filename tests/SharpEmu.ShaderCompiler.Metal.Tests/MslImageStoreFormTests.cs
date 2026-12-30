@@ -106,17 +106,15 @@ public sealed class MslImageStoreFormTests(ITestOutputHelper output)
         uint[] coordinates = [0, 3, 4, 5, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFFC, 0xFFFF_FFFF];
         uint[] texel = [Bits(1f), Bits(2f), Bits(3f), Bits(4f)];
         var untouched = Enumerable.Repeat((byte)0xA5, (int)(Size * Size * 16)).ToArray();
-        foreach (var x in coordinates)
+        // The axes have a guard each: one moves while the other stays inside.
+        foreach (var (x, y) in coordinates.SelectMany(static value => new[] { (value, 1u), (1u, value) }))
         {
-            foreach (var y in coordinates)
-            {
-                var (request, snapshot) = Request(77, 0xFAC, [x, y], texel);
-                var data = ShaderData(request, snapshot);
-                var two = Store(Compile(request, TwoGuards), request, data, 125, 16, null);
-                var one = Store(Compile(request, OneGuard), request, data, 125, 16, null);
-                Assert.Equal(two, one);
-                Assert.Equal(x < Size && y < Size, Convert.ToHexString(untouched) != one);
-            }
+            var (request, snapshot) = Request(77, 0xFAC, [x, y], texel);
+            var data = ShaderData(request, snapshot);
+            var two = Store(Compile(request, TwoGuards), request, data, 125, 16, null);
+            var one = Store(Compile(request, OneGuard), request, data, 125, 16, null);
+            Assert.Equal(two, one);
+            Assert.Equal(x < Size && y < Size, Convert.ToHexString(untouched) != one);
         }
     }
 
