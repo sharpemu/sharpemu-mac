@@ -20,6 +20,8 @@ internal enum MetalRingOp : byte
     Drop,
     Release,
     Program,
+    ChangeResidencySet,
+    AddToResidencySet,
 
     // Command buffers.
     BlitEncoder,
@@ -108,6 +110,10 @@ internal readonly record struct RingOpen(nint Argument, nint TimesBuffer, int Ti
 internal readonly record struct RingMappings(nint Texture, nint Heap, nint Count);
 
 internal readonly record struct RingObject(nint Handle);
+
+internal readonly record struct RingSetChange(nint Set, nint Selector);
+
+internal readonly record struct RingSetAdd(nint Set, nint Selector, nint Count);
 
 internal readonly record struct RingValue(nuint Value);
 
@@ -540,6 +546,20 @@ internal sealed unsafe partial class MetalEncodeRing
             case MetalRingOp.Program:
                 _programs[slot] = As<RingValue>(arguments).Value;
                 break;
+            case MetalRingOp.ChangeResidencySet:
+            {
+                ref readonly var a = ref As<RingSetChange>(arguments);
+                MetalResidencySets.Change(a.Set, a.Selector);
+                break;
+            }
+
+            case MetalRingOp.AddToResidencySet:
+            {
+                ref readonly var a = ref As<RingSetAdd>(arguments);
+                MetalResidencySets.Change(a.Set, a.Selector, DataOf<RingSetAdd>(arguments), a.Count);
+                break;
+            }
+
             case MetalRingOp.BlitEncoder:
             case MetalRingOp.ComputeEncoder:
             case MetalRingOp.ComputeEncoderWithDispatchType:

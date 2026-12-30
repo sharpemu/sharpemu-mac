@@ -309,6 +309,43 @@ internal sealed unsafe partial class MetalEncodeRing
         }
     }
 
+    /// <summary>
+    /// Sends a residency set one of its own methods in its place among the records, so that the worker never waits for a
+    /// commit that is being played, which holds <see cref="MetalResidencySets.Gate"/>. False on a thread that does not
+    /// write here, whose caller sends it itself: that is in order only for a set no unplayed record names.
+    /// </summary>
+    public bool TryChangeSet(nint set, nint selector)
+    {
+        if (!Writes)
+        {
+            return false;
+        }
+
+        Write(MetalRingOp.ChangeResidencySet, 0, 0, new RingSetChange(set, selector));
+        return true;
+    }
+
+    /// <summary>The same for a method that takes allocations, as many records as they take.</summary>
+    public bool TryAddToSet(nint set, nint selector, ReadOnlySpan<nint> allocations)
+    {
+        if (!Writes)
+        {
+            return false;
+        }
+
+        var most = _capacity / 4 / sizeof(nint);
+        while (!allocations.IsEmpty)
+        {
+            var part = allocations[..Math.Min(most, allocations.Length)];
+            WriteWith(MetalRingOp.AddToResidencySet, 0, 0, new RingSetAdd(set, selector, part.Length), MemoryMarshal.AsBytes(part));
+            allocations = allocations[part.Length..];
+        }
+
+        return true;
+    }
+
+    private bool Writes => _writer == Thread.CurrentThread && !_stopped && !_playing;
+
     /// <summary>The encoder <paramref name="token"/> names ends; the value names nothing any more.</summary>
     public void End(nint token)
     {
@@ -1001,6 +1038,7 @@ internal sealed unsafe partial class MetalEncodeRing
             $"play_ms_frame={(now.PlayMs - _reported.PlayMs) * per:F2} " +
             $"worker_play_ms_frame={(now.PlayElsewhereMs - _reported.PlayElsewhereMs) * per:F2} " +
             $"wake_ms_frame={(now.WakeMs - _reported.WakeMs) * per:F2} wakes={now.Wakes - _reported.Wakes} " +
+            $"{MetalResidencySets.TakeWaits()} " +
             $"releases={now.ReleasesInOrder - _reported.ReleasesInOrder}+{now.ReleasesElsewhere - _reported.ReleasesElsewhere} drains={drains}]");
         _reported = now;
         return line;

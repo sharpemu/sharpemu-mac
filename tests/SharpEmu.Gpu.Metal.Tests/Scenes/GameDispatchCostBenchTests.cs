@@ -284,6 +284,7 @@ public sealed class GameDispatchCostBenchTests(ITestOutputHelper output) : Scene
         }
 
         ulong submission = 1000;
+        var arms = EncodeArms.Requested(variants, warm);
         var cpu = new List<double>();
         var instructionCounts = new List<double>();
         var cycleCounts = new List<double>();
@@ -308,6 +309,7 @@ public sealed class GameDispatchCostBenchTests(ITestOutputHelper output) : Scene
 
             // The resolver threads get ahead, as they do in a title, whose stream is queued long before it is recorded.
             Thread.Sleep(5);
+            arms?.Begin(rig.Host, round);
             // Only the worker's own steps count: between two of them the rig yields for as long as the queue needs, which a
             // title's worker does not.
             ulong instructions = 0, cycles = 0, spent = 0;
@@ -335,6 +337,7 @@ public sealed class GameDispatchCostBenchTests(ITestOutputHelper output) : Scene
             if (round >= warm) metered += measuredSteps;
             bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
             rig.Drain();
+            arms?.End(round, spent / 1e6, instructions);
             // The guest writes a few textures between frames: their next use uploads them, and moves what the memos stand on.
             for (var texture = 0; texture < 8; texture++)
             {
@@ -360,6 +363,7 @@ public sealed class GameDispatchCostBenchTests(ITestOutputHelper output) : Scene
         instructionCounts.Sort();
         cycleCounts.Sort();
         var median = cpu[cpu.Count / 2];
+        foreach (var arm in arms?.Report() ?? []) Output.WriteLine(arm);
         Output.WriteLine($"worker cpu {median:F3} us/dispatch, p25 {cpu[cpu.Count / 4]:F3}, min {cpu[0]:F3}; {allocated / (double)(rounds * dispatches):F0} B; checksum {checksum:X16}");
         File.WriteAllText(path, JsonSerializer.Serialize(new
         {

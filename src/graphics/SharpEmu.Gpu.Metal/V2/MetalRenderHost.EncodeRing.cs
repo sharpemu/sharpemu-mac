@@ -46,9 +46,18 @@ internal sealed partial class MetalRenderHost
 
             _encodeRing?.SetMode(mode);
             _encodeMode = mode;
+            ShareResidencyWithRing(mode == 0 ? null : _encodeRing);
         }
 
         return _encodeMode == 0 || buffer.IsNull ? buffer : _encodeRing!.Record(buffer);
+    }
+
+    private void ShareResidencyWithRing(MetalEncodeRing? ring)
+    {
+        if (_guestMemory.SubmissionResidency is { } residency)
+        {
+            residency.Ring = ring;
+        }
     }
 
     // Whether the ring's thread ended (none: true).
@@ -62,7 +71,9 @@ internal sealed partial class MetalRenderHost
 
         _completions.BeforeWait = null;
         _encodeMode = 0;
-        return ring.Stop();
+        var ended = ring.Stop();
+        ShareResidencyWithRing(null);
+        return ended;
     }
 
     private string DescribeEncodeWindow()

@@ -16,10 +16,39 @@ internal static class MetalResidencySets
     /// </summary>
     public static readonly Lock Gate = new();
 
+    private static long _waits;
+    private static long _waitTicks;
+
+    // The gate, with the time another thread kept it counted: a commit holds it for as long as Metal takes.
+    private static Lock.Scope Enter()
+    {
+        if (Gate.TryEnter())
+        {
+            try
+            {
+                return Gate.EnterScope();
+            }
+            finally
+            {
+                Gate.Exit();
+            }
+        }
+
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var scope = Gate.EnterScope();
+        Interlocked.Add(ref _waitTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        Interlocked.Increment(ref _waits);
+        return scope;
+    }
+
+    /// <summary>How often a change of a set waited for another thread, and for how long, reset.</summary>
+    internal static string TakeWaits() => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"residency_waits={Interlocked.Exchange(ref _waits, 0)} residency_wait_ms={Interlocked.Exchange(ref _waitTicks, 0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F2}");
+
     /// <summary>Sends a set one of its own methods.</summary>
     public static void Change(nint set, nint selector)
     {
-        lock (Gate)
+        using (Enter())
         {
             MetalNative.SendVoid(set, selector);
         }
@@ -27,7 +56,7 @@ internal static class MetalResidencySets
 
     public static void Change(nint set, nint selector, nint allocation)
     {
-        lock (Gate)
+        using (Enter())
         {
             MetalNative.SendVoid(set, selector, allocation);
         }
@@ -35,7 +64,7 @@ internal static class MetalResidencySets
 
     public static void Change(nint set, nint selector, nint allocations, nint count)
     {
-        lock (Gate)
+        using (Enter())
         {
             MetalNative.SendVoid(set, selector, allocations, count);
         }

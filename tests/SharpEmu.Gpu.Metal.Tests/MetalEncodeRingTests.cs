@@ -319,6 +319,72 @@ public sealed unsafe class MetalEncodeRingTests(ITestOutputHelper output)
     }
 
     // Playing at once is the worker's own business in this mode, but not from inside a release.
+    // A commit that is being played holds the sets' gate for as long as Metal takes. The worker names its next windows
+    // meanwhile and must not wait for it, and what it names, clears and names again happens in that order.
+    [Fact]
+    public void AChangeOfAResidencySetIsMadeInItsPlaceAndNeverWaitsForThePlayer()
+    {
+        using var rig = Rig.TryCreate(output, metal4: true);
+        if (rig is null || !MetalResidencySets.AreSupportedBy(rig.Device)) return;
+
+        using var ring = new Recorder(MetalEncodeRing.OnThread);
+        using var residency = MetalSubmissionResidency.TryCreate(rig.Device, keepsDeviceAddressWindows: false)!;
+        var first = rig.Buffer(4096);
+        var second = rig.Buffer(8192);
+        var commands = rig.NewCommandBuffer(ring.Ring);
+        ring.HoldPlayer();
+        residency.Ring = ring.Ring;
+        using var held = new ManualResetEventSlim();
+        using var letGo = new ManualResetEventSlim();
+        var holder = new Thread(() =>
+        {
+            lock (MetalResidencySets.Gate)
+            {
+                held.Set();
+                letGo.Wait();
+            }
+        });
+        holder.Start();
+        held.Wait();
+        try
+        {
+            residency.Begin(1, 0);
+            var set = residency.Current;
+            residency.Add([first]);
+            Assert.False(residency.CurrentContains(first));
+            Assert.Equal((1UL, 4096UL), residency.Attach(commands));
+
+            // Its serial has completed, as far as this class is told: the same set serves again.
+            residency.Begin(2, 1);
+            Assert.Equal(set, residency.Current);
+            residency.Add([second]);
+            Assert.Equal(0, ring.Ring.Counters.PlayMs + ring.Ring.Counters.PlayElsewhereMs);
+        }
+        finally
+        {
+            letGo.Set();
+            holder.Join();
+        }
+
+        commands.Commit();
+        commands.WaitUntilCompleted();
+        Assert.True(residency.CurrentContains(second));
+        Assert.False(residency.CurrentContains(first));
+        commands.Release();
+
+        // Another thread writes nothing into the ring: it empties the completed set itself, at once.
+        Assert.Equal(default, residency.Attach(default));
+        ring.Ring.Settle();
+        Assert.True(residency.SetCounts.InFlight == 1);
+        var records = ring.Ring.Counters.Records;
+        var recycler = new Thread(() => residency.RecycleCompleted(2));
+        recycler.Start();
+        recycler.Join();
+        Assert.Equal(records, ring.Ring.Counters.Records);
+        Assert.False(ring.Ring.HasUnplayed);
+        Assert.Equal((1L, 0, 1), residency.SetCounts);
+    }
+
     [Fact]
     public void AReleaseDoesNotPlayWhatTheWorkerIsToPlay()
     {
