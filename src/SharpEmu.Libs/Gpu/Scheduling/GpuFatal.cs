@@ -70,6 +70,35 @@ public static class GpuFatal
     }
 
     /// <summary>
+    /// Begins work that is not ahead of need, on a thread that may be in the middle of something else (a backend playing
+    /// recorded GPU work): until the scope is disposed a fatal condition is real, and <paramref name="describe"/> prints
+    /// what the work was in front of it.
+    /// </summary>
+    public static WorkScope EnterWork(Action describe)
+    {
+        var scope = new WorkScope(ThrowOnFatal, BeforeFatal);
+        var outer = BeforeFatal;
+        ThrowOnFatal = false;
+        BeforeFatal = outer is null ? describe : () =>
+        {
+            describe();
+            outer();
+        };
+        return scope;
+    }
+
+    /// <summary>What <see cref="EnterWork"/> puts back.</summary>
+    public readonly struct WorkScope : IDisposable
+    {
+        private readonly bool _throwOnFatal;
+        private readonly Action? _beforeFatal;
+
+        internal WorkScope(bool throwOnFatal, Action? beforeFatal) => (_throwOnFatal, _beforeFatal) = (throwOnFatal, beforeFatal);
+
+        public void Dispose() => (ThrowOnFatal, BeforeFatal) = (_throwOnFatal, _beforeFatal);
+    }
+
+    /// <summary>
     /// Run once on this thread before a fatal ends the process. <see cref="OnFatal"/> fails
     /// fast, so neither an exception filter nor a catch above the throw ever sees the fatal;
     /// the command stream worker registers what it has to print while it runs a slice.

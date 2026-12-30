@@ -698,7 +698,7 @@ internal sealed partial class MetalRenderHost
             }
 
             MetalNative.Send(texture, SelRetainObject);
-            MetalNative.SendVoid(_set, SelAddAllocation, texture);
+            MetalResidencySets.Change(_set, SelAddAllocation, texture);
             _dirty = true;
         }
 
@@ -709,7 +709,7 @@ internal sealed partial class MetalRenderHost
                 return;
             }
 
-            MetalNative.SendVoid(_set, SelCommit);
+            MetalResidencySets.Change(_set, SelCommit);
             _dirty = false;
         }
 
@@ -754,7 +754,7 @@ internal sealed partial class MetalRenderHost
 
                 if (_members.Remove(texture))
                 {
-                    MetalNative.SendVoid(_set, SelRemoveAllocation, texture);
+                    MetalResidencySets.Change(_set, SelRemoveAllocation, texture);
                     MetalNative.SendVoid(texture, SelReleaseObject);
                     _dirty = true;
                 }
@@ -776,13 +776,13 @@ internal sealed partial class MetalRenderHost
         {
             foreach (var member in _members)
             {
-                MetalNative.SendVoid(_set, SelRemoveAllocation, member);
+                MetalResidencySets.Change(_set, SelRemoveAllocation, member);
                 MetalNative.SendVoid(member, SelReleaseObject);
             }
 
             _members.Clear();
             _leaving.Clear();
-            MetalNative.SendVoid(_set, SelCommit);
+            MetalResidencySets.Change(_set, SelCommit);
             MetalNative.SendVoid(_set, SelReleaseObject);
         }
     }

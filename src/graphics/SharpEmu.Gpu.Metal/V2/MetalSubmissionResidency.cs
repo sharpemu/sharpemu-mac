@@ -39,6 +39,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
     private static readonly nint SelRelease = MetalNative.Selector("release");
     private static readonly nint SelAllocationCount = MetalNative.Selector("allocationCount");
     private static readonly nint SelAllocatedSize = MetalNative.Selector("allocatedSize");
+    private static readonly nint SelLength = MetalNative.Selector("length");
 
     private readonly nint _device;
     private readonly List<(nint Set, ulong Serial)> _inFlight = new();
@@ -48,6 +49,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
     private bool _currentDirty;
     private bool _currentAttached;
     private int _currentAdds;
+    private ulong _currentBytes;
     private bool _disposed;
 
     private long _setsCreated;
@@ -62,6 +64,17 @@ internal sealed class MetalSubmissionResidency : IDisposable
     {
         _device = device;
         Kept = keepsDeviceAddressWindows ? new MetalKeptResidency(CreateSet) : null;
+    }
+
+    /// <summary>The encoder ring the worker's command buffers are recorded into, which then takes this class's changes in order; else null.</summary>
+    internal MetalEncodeRing? Ring { get; set; }
+
+    private void Change(nint set, nint selector)
+    {
+        if (Ring?.TryChangeSet(set, selector) != true)
+        {
+            MetalResidencySets.Change(set, selector);
+        }
     }
 
     /// <summary>The set of the windows device-address programs name; null when they go into each command buffer's own.</summary>
@@ -109,6 +122,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
         _currentDirty = false;
         _currentAttached = false;
         _currentAdds = 0;
+        _currentBytes = 0;
     }
 
     /// <summary>
@@ -129,8 +143,9 @@ internal sealed class MetalSubmissionResidency : IDisposable
                 continue;
             }
 
-            MetalNative.SendVoid(set, SelRemoveAll);
-            MetalNative.SendVoid(set, SelCommit);
+            // Its command buffer has completed, so every record that names it was played: any thread may empty it.
+            Change(set, SelRemoveAll);
+            Change(set, SelCommit);
             Interlocked.Increment(ref _commits);
             Interlocked.Increment(ref _recycled);
             _free.Push(set);
@@ -173,9 +188,19 @@ internal sealed class MetalSubmissionResidency : IDisposable
             throw GpuFatal.Fatal("A guest window was named for a command buffer that has no residency set.");
         }
 
-        fixed (nint* allocations = buffers)
+        if (Ring?.TryAddToSet(_current, SelAddAllocations, buffers) == true)
         {
-            MetalNative.SendVoid(_current, SelAddAllocations, (nint)allocations, (nint)buffers.Length);
+            foreach (var buffer in buffers)
+            {
+                _currentBytes += MetalV2Native.SendValue64(buffer, SelLength);
+            }
+        }
+        else
+        {
+            fixed (nint* allocations = buffers)
+            {
+                MetalResidencySets.Change(_current, SelAddAllocations, (nint)allocations, (nint)buffers.Length);
+            }
         }
 
         _currentDirty = true;
@@ -203,7 +228,7 @@ internal sealed class MetalSubmissionResidency : IDisposable
 
         if (_currentDirty)
         {
-            MetalNative.SendVoid(_current, SelCommit);
+            Change(_current, SelCommit);
             Interlocked.Increment(ref _commits);
         }
 
@@ -215,7 +240,11 @@ internal sealed class MetalSubmissionResidency : IDisposable
                 commandBuffer.UseResidencySet(_current);
             }
 
-            attached = (MetalV2Native.SendValue64(_current, SelAllocationCount), MetalV2Native.SendValue64(_current, SelAllocatedSize));
+            // A set whose additions are still records does not know them: what was named is told instead, a buffer named
+            // twice counted twice (only the report of a submission that hangs reads this).
+            attached = Ring is not null
+                ? ((ulong)_currentAdds, _currentBytes)
+                : (MetalV2Native.SendValue64(_current, SelAllocationCount), MetalV2Native.SendValue64(_current, SelAllocatedSize));
             Interlocked.Increment(ref _attached);
         }
 
@@ -244,8 +273,12 @@ internal sealed class MetalSubmissionResidency : IDisposable
     }
 
     /// <summary>Whether the set being recorded holds <paramref name="allocation"/> (tests).</summary>
-    internal bool CurrentContains(nint allocation) =>
-        _current != 0 && (MetalNative.SendBool(_current, SelContains, allocation) || Kept?.CurrentContains(allocation) == true);
+    internal bool CurrentContains(nint allocation)
+    {
+        // The set knows what was played, not what is still a record.
+        Ring?.Settle();
+        return _current != 0 && (MetalNative.SendBool(_current, SelContains, allocation) || Kept?.CurrentContains(allocation) == true);
+    }
 
     /// <summary>The 2 s counters, reset.</summary>
     public string TakeCounters() =>

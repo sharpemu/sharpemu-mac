@@ -290,7 +290,24 @@ internal static partial class MetalNative
     public static partial double SendDouble(nint receiver, nint selector);
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
-    public static partial void SendVoid(nint receiver, nint selector);
+    private static partial void SendVoidNow(nint receiver, nint selector);
+
+    /// <remarks>
+    /// Every release of the backend comes through here. While an encoder ring holds work that may name the object, the
+    /// release is made behind that work (<see cref="V2.MetalEncodeRing.TryDefer(nint)"/>).
+    /// </remarks>
+    public static void SendVoid(nint receiver, nint selector)
+    {
+        if (selector == SelRelease && V2.MetalEncodeRing.TryDefer(receiver))
+        {
+            return;
+        }
+
+        SendVoidNow(receiver, selector);
+    }
+
+    /// <summary>Releases an object that no recorded work names any more.</summary>
+    internal static void ReleaseNow(nint handle) => SendVoidNow(handle, SelRelease);
 
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial void SendVoid(nint receiver, nint selector, nint argument);
@@ -548,6 +565,9 @@ internal static partial class MetalNative
     public static nint Selector(string name) => Selectors.TryGetValue(name, out var selector)
         ? selector
         : Selectors.GetOrAdd(name, static key => sel_registerName(key));
+
+    // Behind the table it is looked up in: static fields are set in the order they are written.
+    private static readonly nint SelRelease = Selector("release");
 
     /// <summary>Autoreleased NSString — only valid inside an autorelease pool
     /// unless the caller retains it.</summary>

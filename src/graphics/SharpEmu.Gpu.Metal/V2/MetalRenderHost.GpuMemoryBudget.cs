@@ -305,6 +305,9 @@ internal sealed partial class MetalRenderHost
         _imageCache.ReevaluateBudgetNow();
         _queue.ReleaseUnused();
         _hoistQueue.ReleaseUnused();
+        // With the encoder ring, the releases and the emptied residency sets that held what was released are records
+        // behind work that has not been played: they are made now, not when the ring gets there.
+        _encodeRing?.Settle();
         var after = _device == 0 ? 0UL : MetalV2Native.SendValue64(_device, SelDeviceCurrentAllocatedSize);
         return before > after ? before - after : 0;
     }

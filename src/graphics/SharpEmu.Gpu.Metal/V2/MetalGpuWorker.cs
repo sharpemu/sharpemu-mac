@@ -275,6 +275,12 @@ internal sealed class MetalCompletionQueue : IDisposable
         _thread = SharpEmu.HLE.Host.HostHelperThread.Start(ThreadName, 4 * 1024 * 1024, Run);
     }
 
+    /// <summary>
+    /// Runs on a thread about to wait for the GPU: what it waits for may be committed by the caller and not by the encoder
+    /// ring yet.
+    /// </summary>
+    public Action? BeforeWait { get; set; }
+
     /// <summary>Whether a committed command buffer should carry the wakeup handler.</summary>
     public bool WantsCompletionHandler => _handlerBound;
 
@@ -834,6 +840,11 @@ internal sealed class MetalCompletionQueue : IDisposable
         // same test here the wait becomes a hot spin that never ends: the worker
         // then misses its five-second shutdown deadline.
         var complainAfter = started + (System.Diagnostics.Stopwatch.Frequency * StallSeconds);
+        if (SignaledValue < serial)
+        {
+            BeforeWait?.Invoke();
+        }
+
         while (SignaledValue < serial && !_stopping && !WaitsCancelled)
         {
             WaitForSignal(serial, honourCancellation: true);
@@ -1064,6 +1075,11 @@ internal sealed class MetalCompletionQueue : IDisposable
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var spinDeadline = started + (frequency / 20000);
         var deadline = started + (frequency * timeoutMilliseconds / 1000);
+        if (!done())
+        {
+            BeforeWait?.Invoke();
+        }
+
         while (!done())
         {
             // Stopping or cancelled: the caller reads done() again and finds it false.
@@ -1111,6 +1127,7 @@ internal sealed class MetalCompletionQueue : IDisposable
             return true;
         }
 
+        BeforeWait?.Invoke();
         var frequency = System.Diagnostics.Stopwatch.Frequency;
         var deadline = System.Diagnostics.Stopwatch.GetTimestamp() + frequency * timeoutMilliseconds / 1000;
         while (!_stopping && !WaitsCancelled)
