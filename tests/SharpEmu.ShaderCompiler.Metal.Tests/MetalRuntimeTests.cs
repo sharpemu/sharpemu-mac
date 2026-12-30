@@ -269,6 +269,9 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         Assert.Equal(0x1234u, ReadDword(result, 0));
     }
 
+    // Wave64Broadcast's value is the same in every lane, which by default needs no bridge (Gen5MslTranslator.WaveUniform.cs).
+    private static readonly Gen5MslCodegenOptions BroadcastThroughTheBridge = new() { WaveUniformValues = false };
+
     [Fact]
     public void Wave64CrossLaneEmitsValidMsl()
     {
@@ -277,7 +280,7 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         // A wave64 program with a cross-lane op emits the threadgroup-scratch
         // bridge and its barriers; the runtime Metal compiler must accept it.
         var shader = Gen5ComputeFixtures.CompileRequestOrThrow(
-            Gen5ComputeFixtures.Wave64Broadcast, waveLaneCount: 64, localSizeX: 64);
+            Gen5ComputeFixtures.Wave64Broadcast, waveLaneCount: 64, localSizeX: 64, options: BroadcastThroughTheBridge);
         Assert.Contains("sharpemu_wave_scratch", shader.Source);
         Assert.Contains("threadgroup_barrier", shader.Source);
         Assert.True(
@@ -297,7 +300,7 @@ public sealed class MetalRuntimeTests(ITestOutputHelper output)
         // result is 42 — proving the bridge runs to completion and returns the
         // published value.
         var result = ExecuteRequestOrThrow(Gen5ComputeFixtures.Wave64Broadcast, new byte[16],
-            waveLaneCount: 64, localSizeX: 64, threadsPerThreadgroup: 64);
+            waveLaneCount: 64, localSizeX: 64, threadsPerThreadgroup: 64, options: BroadcastThroughTheBridge);
 
         Assert.Equal(42u, ReadDword(result, 0));
     }

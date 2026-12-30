@@ -19,7 +19,8 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
     private const string HalfLocalTest = "sharpemu_ballot(exec) == 0u";
     private const uint Vcc = 106, Exec = 126;
 
-    private sealed class Asm(Random rng, int waves)
+    /// <param name="uniform">Whether the programs also compute in v12-v15, mostly from scalars, and branch on compares of them.</param>
+    private sealed class Asm(Random rng, int waves, bool uniform = false)
     {
         /// <summary>The register an if compares: the lane, or in a group of several waves the lane plus eight for each
         /// wave before it, so the waves' halves empty at different ifs.</summary>
@@ -62,6 +63,12 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         private void Alu()
         {
             Removable.Add(_words.Count);
+            if (uniform && rng.Next(2) == 0)
+            {
+                Uniform();
+                return;
+            }
+
             switch (rng.Next(37))
             {
                 case 0 or 1: Sop1(0x03, Scalar(), Source()); break;                         // s_mov_b32
@@ -110,6 +117,39 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
                     }
 
                     break;
+            }
+        }
+
+        private uint Same() => 12u + (uint)rng.Next(4);
+
+        /// <summary>Work on v12-v15 and masks that is often, not always, the same in every lane of EXEC.</summary>
+        private void Uniform()
+        {
+            switch (rng.Next(12))
+            {
+                case 0 or 1: _words.Add(0x7E000200u | (Same() << 17) | Source()); break;     // v_mov_b32
+                case 2 or 3: Vop2(0x25, Same(), Source(), Same()); break;                   // v_add_nc_u32
+                case 4: Vop2(0x25, Same(), 256u + Same(), rng.Next(3) == 0 ? Vector() : Same()); break;
+                case 5: Vop2(0x01, Same(), Source(), Same()); break;                        // v_cndmask_b32, by VCC
+                case 6 or 7: _words.Add(0x7E000500u | (Scalar() << 17) | Same()); break;    // v_readfirstlane_b32
+                case 8: Compare(Pair()); break;
+                case 9: Sop2(0x0B, Pair(), rng.Next(2) == 0 ? Exec : 128u, rng.Next(2) == 0 ? Exec : 128u); break; // s_cselect_b64
+                case 10: Sop2((uint)(0x0F + (2 * rng.Next(4))), Pair(), Pair(), rng.Next(3) == 0 ? Exec : Pair()); break; // s_and/or/xor/andn2_b64
+                default: Vop2(0x25, Vector(), 256u + Same(), Vector()); break;              // v_add_nc_u32 into what is stored
+            }
+        }
+
+        // v_cmp_gt_u32 pair, of scalars or v12-v15, as VOP3 or SDWA
+        private void Compare(uint pair)
+        {
+            var (first, second) = (Source(), rng.Next(2) == 0 ? Source() : 256u + Same());
+            if (rng.Next(2) == 0)
+            {
+                Vop3(0xC4, pair, first, second);
+            }
+            else
+            {
+                _words.AddRange([0x7D8800F9u | ((second & 0xFF) << 9), 0x06868000u | (second < 256 ? 0x80000000u : 0) | (pair << 8) | first]);
             }
         }
 
@@ -173,6 +213,12 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         private void Skip(int depth)
         {
             uint[] branches = [0xBF840000, 0xBF850000, 0xBF860000, 0xBF870000, 0xBF890000];
+            if (uniform && rng.Next(4) != 0)
+            {
+                branches = [0xBF860000, 0xBF870000];
+                Compare(Vcc);
+            }
+
             var branch = _words.Count;
             _words.Add(0);
             Body(depth);
@@ -230,6 +276,11 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
                 Vop2(0x25, vector, 128u + (uint)rng.Next(64), 0);
             }
 
+            for (var vector = 12u; uniform && vector < 16; vector++)
+            {
+                _words.Add(0x7E000200u | (vector << 17) | (128u + (uint)rng.Next(64)));      // v_mov_b32
+            }
+
             foreach (var pair in Pairs)
             {
                 _words.AddRange([0xBE8003FFu | (pair << 16), (uint)rng.Next(), 0xBE8003FFu | ((pair + 1) << 16), (uint)rng.Next()]);
@@ -237,11 +288,21 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
 
             for (var ifs = rng.Next(1, 4); ifs > 0; ifs--)
             {
+                if (uniform && rng.Next(2) == 0)
+                {
+                    Skip(1);
+                }
+
                 If(1);
                 for (var count = rng.Next(0, 4); count > 0; count--)
                 {
                     Alu();
                 }
+            }
+
+            for (var vector = 12u; uniform && vector < 16; vector++)
+            {
+                Vop2(0x25, 5 + (vector % 3), 256 + vector, 5 + (vector % 3));
             }
 
             var (first, apart) = ((uint)Reserved(waves), (uint)waves * 256);
@@ -310,6 +371,47 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         Assert.True(alone * 5 >= count, $"only {alone} of {count} programs have a branch a half takes alone");
     }
 
+    // The same with values that are often one for the whole wave: compares and first-lane reads of them need no exchange
+    // (Gen5MslTranslator.WaveUniform.cs), and the text says so with fewer exchanges than without it.
+    [Theory]
+    [InlineData(1, 128)]
+    [InlineData(2, 48)]
+    public void WhatEveryLaneHas_LeavesWhatTheWholeWaveWould(int waves, int count)
+    {
+        var first = 1;
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_HALF_BRANCH_FUZZ") is { Length: > 0 } range)
+        {
+            var parts = range.Split(':');
+            (first, count) = (int.Parse(parts[0], CultureInfo.InvariantCulture), int.Parse(parts[1], CultureInfo.InvariantCulture));
+        }
+
+        static int Exchanges(Gen5MslShader shader) => shader.Source.Split("sharpemu_wave_set ^= 4u;").Length - 1;
+        var executes = Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1";
+        var (alone, wrong) = (0, new List<string>());
+        for (var seed = first; seed < first + count; seed++)
+        {
+            var asm = new Asm(new Random(seed), waves, uniform: true);
+            var words = asm.Program();
+            var threads = seed % 4 == 3 ? (uint)((waves - 1) * 64) + 20u + (uint)(seed % 40) : ShaderCompileRequest.UnboundedThreadCount;
+            var fixture = Fixture($"wave-uniform-fuzz-{seed}", words, waves);
+            if (Exchanges(Compile(fixture, new Gen5MslCodegenOptions(), threads, waves)) >=
+                Exchanges(Compile(fixture, new Gen5MslCodegenOptions { WaveUniformValues = false }, threads, waves)))
+            {
+                continue;
+            }
+
+            alone++;
+            if (executes && Difference(words, threads, waves) is not null)
+            {
+                wrong.Add($"seed {seed}: {Reduce(words, asm.Removable, threads, waves)}");
+            }
+        }
+
+        output.WriteLine($"{alone} of {count} programs lose an exchange");
+        Assert.True(wrong.Count == 0, $"{wrong.Count} of {alone} differ\n{string.Join('\n', wrong.Take(5))}");
+        Assert.True(alone * 3 >= count, $"only {alone} of {count} programs lose an exchange");
+    }
+
     /// <summary>The first stored word the two forms disagree on, or null.</summary>
     private static string? Difference(uint[] words, uint threads, int waves)
     {
@@ -317,7 +419,7 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         var half = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions(), threads, waves), waves);
         var whole = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false }, threads, waves), waves);
         var pairs = Execute(fixture, Compile(fixture,
-            new Gen5MslCodegenOptions(ExecGuardElision: false, DeadMaskBallotElision: false) { HalfLocalExecBranches = false }, threads, waves), waves);
+            new Gen5MslCodegenOptions(ExecGuardElision: false, DeadMaskBallotElision: false) { HalfLocalExecBranches = false, WaveUniformValues = false }, threads, waves), waves);
         if (pairs.AsSpan().SequenceEqual(half) && pairs.AsSpan().SequenceEqual(whole))
         {
             return null;

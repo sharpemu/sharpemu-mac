@@ -29,6 +29,9 @@ namespace SharpEmu.ShaderCompiler.Metal;
 //     registers it really reads: one for a 32-bit operand, a buffer resource's four);
 //   - the body is entered only through the branch and leaves only to the join, and every
 //     S_CBRANCH_EXECZ inside it is half-local too (one the wave takes as a whole exchanges).
+// The same holds for an S_CBRANCH_VCCZ or VCCNZ over a body where VCC is all of EXEC or nothing
+// (Gen5MslTranslator.WaveUniform.cs): a half with a lane in EXEC goes the wave's way, and one without
+// may skip the body or run it.
 // Then the branch tests this half's EXEC (simd_ballot) and the mask-ballot elision drops the
 // exchange no reader is left for. The body's emitted text is checked again once the ballots
 // are resolved; if one still exchanges, the program is translated again with the branches
@@ -80,6 +83,7 @@ public static partial class Gen5MslTranslator
 
         private void FindHalfLocalBranches(IReadOnlyList<ShaderBlock> blocks)
         {
+            PlanWaveUniform(halfTested: new HashSet<uint>());
             if (!HalfLocalBranchesApply)
             {
                 if (HalfBranchReport && _stage == Gen5MslStage.Compute && IsWave64)
@@ -159,33 +163,82 @@ public static partial class Gen5MslTranslator
             }
 
             var (liveIn, sccLiveIn) = ScalarLiveness(blocks, successors);
+            // What the halves need not tell each other in a body rests on the branches they take alone, and which of those
+            // they may take rests on what is in their bodies: from all of them, down to the ones that hold.
+            var halfTested = new HashSet<uint>();
+            for (var block = 0; block + 1 < count; block++)
+            {
+                if (instructions[blocks[block].EndIndex - 1] is { Opcode: "SCbranchExecz" } branch && takenTargets[block] > block + 1 && !_refusedHalfBranches.Contains(branch.Pc))
+                {
+                    halfTested.Add(branch.Pc);
+                }
+            }
+
+            bool[] accepted;
+            List<(Gen5ShaderInstruction Branch, string Verdict)> verdicts = [];
+            do
+            {
+                PlanWaveUniform(halfTested);
+                verdicts.Clear();
+                accepted = AcceptHalfBranches(blocks, successors, takenTargets, liveIn, sccLiveIn, verdicts);
+            }
+            while (halfTested.RemoveWhere(pc => !verdicts.Exists(entry => entry.Branch.Pc == pc && entry.Verdict == AcceptedVerdict)) != 0);
+
+            foreach (var (branch, verdict) in verdicts)
+            {
+                ReportHalfBranch(branch, verdict);
+            }
+
+            for (var block = 0; block < count; block++)
+            {
+                if (accepted[block])
+                {
+                    _halfLocalBranchJoins ??= new int[count];
+                    _halfLocalBranchJoins[block] = takenTargets[block];
+                }
+            }
+        }
+
+        private const string AcceptedVerdict = "accepted";
+
+        /// <summary>The blocks whose closing branch each half takes on its own, under the current plan of uniform values.</summary>
+        private bool[] AcceptHalfBranches(IReadOnlyList<ShaderBlock> blocks, int[][] successors, int[] takenTargets, UInt128[] liveIn, bool[] sccLiveIn,
+            List<(Gen5ShaderInstruction Branch, string Verdict)> verdicts)
+        {
+            var instructions = _request.Program.Instructions;
+            var count = blocks.Count;
             var accepted = new bool[count];
             var candidate = new bool[count];
             for (var block = 0; block + 1 < count; block++)
             {
                 var last = instructions[blocks[block].EndIndex - 1];
                 var join = takenTargets[block];
-                if (last.Opcode != "SCbranchExecz")
+                if (last.Opcode != "SCbranchExecz" && !IsMaskedWaveBranch(last))
                 {
+                    if (last.Opcode is "SCbranchVccz" or "SCbranchVccnz")
+                    {
+                        verdicts.Add((last, IsAlikeWaveBranch(last) ? "alike in both halves" : "VCC may differ between lanes"));
+                    }
+
                     continue;
                 }
 
                 candidate[block] = true;
                 if (_refusedHalfBranches.Contains(last.Pc))
                 {
-                    ReportHalfBranch(last, "its body exchanged in an earlier translation");
+                    verdicts.Add((last, "its body exchanged in an earlier translation"));
                     continue;
                 }
 
                 if (join <= block + 1)
                 {
-                    ReportHalfBranch(last, "backward or empty body");
+                    verdicts.Add((last, "backward or empty body"));
                     continue;
                 }
 
                 if (!IsHalfLocalBody(blocks, successors, block + 1, join, liveIn, sccLiveIn))
                 {
-                    ReportHalfBranch(last, _halfBranchRefusal ?? "unrecorded");
+                    verdicts.Add((last, _halfBranchRefusal ?? "unrecorded"));
                     continue;
                 }
 
@@ -210,7 +263,7 @@ public static partial class Gen5MslTranslator
                         {
                             accepted[block] = false;
                             changed = true;
-                            ReportHalfBranch(instructions[blocks[block].EndIndex - 1], "nested whole-wave execz");
+                            verdicts.Add((instructions[blocks[block].EndIndex - 1], "nested whole-wave execz"));
                             break;
                         }
                     }
@@ -221,11 +274,11 @@ public static partial class Gen5MslTranslator
             {
                 if (accepted[block])
                 {
-                    ReportHalfBranch(instructions[blocks[block].EndIndex - 1], "accepted");
-                    _halfLocalBranchJoins ??= new int[count];
-                    _halfLocalBranchJoins[block] = takenTargets[block];
+                    verdicts.Add((instructions[blocks[block].EndIndex - 1], AcceptedVerdict));
                 }
             }
+
+            return accepted;
         }
 
         /// <summary>Whether blocks [first, join) form a body a half may skip alone (see the file
@@ -261,7 +314,7 @@ public static partial class Gen5MslTranslator
                 for (var index = blocks[block].StartIndex; index < blocks[block].EndIndex; index++)
                 {
                     var instruction = instructions[index];
-                    if (!IsHalfLocalBodyInstruction(instruction) || WaveStoreWaits.Contains(instruction.Pc))
+                    if (!(IsHalfLocalBodyInstruction(instruction) || IsAlikeInEveryLane(instruction)) || WaveStoreWaits.Contains(instruction.Pc))
                     {
                         return RefuseHalfBranch($"instruction {instruction.Encoding}:{instruction.Opcode}{(instruction.Control is Gen5DppControl or Gen5Dpp8Control ? "+dpp" : string.Empty)}");
                     }

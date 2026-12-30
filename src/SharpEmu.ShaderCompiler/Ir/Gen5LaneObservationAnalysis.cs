@@ -130,6 +130,77 @@ public static class Gen5LaneObservationAnalysis
     public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave,
         bool nestedMasks, bool exactLanes, bool spilledMasks, IReadOnlyDictionary<uint, uint[]>? relativeOffsets = null, bool singleWrites = false)
     {
+        singleWrites &= spilledMasks && wave32 && exactLanes;
+        if (Solve(program, wave32, trackLaneSpills, trackWholeWave, nestedMasks, exactLanes, spilledMasks, relativeOffsets, singleWrites,
+                entryFull: true) is not { } solution)
+        {
+            return null;
+        }
+
+        var (effects, successors, states, execFull, cover) = solution;
+        var instructions = program.Instructions;
+        spilledMasks &= wave32 && exactLanes;
+        var unobserved = new Dictionary<uint, VectorRegisterSet>();
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            var writes = effects[index].Writes;
+            if (writes.IsEmpty)
+            {
+                continue;
+            }
+
+            var after = Out(index, successors, states);
+            if (cover is not null && effects[index].Exec == Gen5VectorObservationAnalysis.ExecEffect.None)
+            {
+                // The write itself leaves EXEC alone, so what EXEC covers before it is covered at it.
+                after = after with { Tags = DropCovered(after.Tags, cover, index, ScalarWrites(instructions[index], singleWrites), spilledMasks) };
+            }
+
+            var dead = execFull.Contains(instructions[index].Pc) ? writes : writes.Except(after.Observed());
+            if (!dead.IsEmpty)
+            {
+                unobserved[instructions[index].Pc] = dead;
+            }
+        }
+
+        return new Gen5VectorObservationPlan(unobserved);
+    }
+
+    /// <summary>
+    /// The registers that hold a value some lane, running or not, may still read after each of the instructions at
+    /// <paramref name="indices"/>, on any path: a register not among them can be left with anything in it there.
+    /// Null when the program cannot be followed. entryFull: whether the wave starts with every lane in EXEC.
+    /// </summary>
+    internal static VectorRegisterSet[]? ReadLater(Gen5ShaderProgram program, IReadOnlyList<int> indices, bool wave32, bool trackLaneSpills,
+        bool exactLanes, IReadOnlyDictionary<uint, uint[]>? relativeOffsets, bool entryFull)
+    {
+        if (Solve(program, wave32, trackLaneSpills, trackWholeWave: true, nestedMasks: true, exactLanes, spilledMasks: exactLanes, relativeOffsets,
+                singleWrites: false, entryFull) is not { } solution)
+        {
+            return null;
+        }
+
+        var result = new VectorRegisterSet[indices.Count];
+        for (var at = 0; at < result.Length; at++)
+        {
+            var after = Out(indices[at], solution.Successors, solution.States);
+            result[at] = after.Observed().Union(after.Live).Union(after.Wwm);
+            foreach (var tag in after.WwmTags ?? [])
+            {
+                result[at] = result[at].Union(tag.Registers);
+            }
+        }
+
+        return result;
+    }
+
+    private readonly record struct Solution(Gen5VectorObservationAnalysis.Effect[] Effects, int[][] Successors, State[] States,
+        IReadOnlySet<uint> ExecFull, Gen5ExecCoverAnalysis? Cover);
+
+    // The state before each instruction.
+    private static Solution? Solve(Gen5ShaderProgram program, bool wave32, bool trackLaneSpills, bool trackWholeWave, bool nestedMasks,
+        bool exactLanes, bool spilledMasks, IReadOnlyDictionary<uint, uint[]>? relativeOffsets, bool singleWrites, bool entryFull)
+    {
         // The rules of spilledMasks that hold in every wave size: relative reads, tags kept through a whole-wave section
         // and EXEC made of two saved masks.
         var boundedLanes = spilledMasks && exactLanes;
@@ -172,7 +243,7 @@ public static class Gen5LaneObservationAnalysis
             }
         }
 
-        var execFull = Gen5ExecFullAnalysis.Analyze(program, wave32, trackLaneSpills, trackWholeWave, singleWrites);
+        var execFull = Gen5ExecFullAnalysis.Analyze(program, wave32, trackLaneSpills, trackWholeWave, singleWrites, entryFull);
         var cover = exactLanes ? Gen5ExecCoverAnalysis.Analyze(instructions, successors, wave32, singleMasks: spilledMasks, singleWrites) : null;
         var predecessors = new List<int>[instructions.Count];
         for (var index = 0; index < instructions.Count; index++)
@@ -233,30 +304,7 @@ public static class Gen5LaneObservationAnalysis
             }
         }
 
-        var unobserved = new Dictionary<uint, VectorRegisterSet>();
-        for (var index = 0; index < instructions.Count; index++)
-        {
-            var writes = effects[index].Writes;
-            if (writes.IsEmpty)
-            {
-                continue;
-            }
-
-            var after = Out(index, successors, states);
-            if (cover is not null && effects[index].Exec == Gen5VectorObservationAnalysis.ExecEffect.None)
-            {
-                // The write itself leaves EXEC alone, so what EXEC covers before it is covered at it.
-                after = after with { Tags = DropCovered(after.Tags, cover, index, ScalarWrites(instructions[index], singleWrites), spilledMasks) };
-            }
-
-            var dead = execFull.Contains(instructions[index].Pc) ? writes : writes.Except(after.Observed());
-            if (!dead.IsEmpty)
-            {
-                unobserved[instructions[index].Pc] = dead;
-            }
-        }
-
-        return new Gen5VectorObservationPlan(unobserved);
+        return new Solution(effects, successors, states, execFull, cover);
     }
 
     // The tags about lanes that may be off: a tag names its mask's value after the instruction, so one the
