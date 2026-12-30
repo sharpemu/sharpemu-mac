@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -1732,10 +1733,9 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
 
         using var profile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPrefetchWait);
         var traced = FrameTrace.Begin();
-        var spinner = new SpinWait();
-        for (var spin = 0; spin < 64 && job.State == 0; spin++)
+        var spin = new PauseSpin(rounds: 64);
+        while (job.State == 0 && spin.Next())
         {
-            spinner.SpinOnce(sleep1Threshold: -1);
         }
 
         if (job.State != 0)
@@ -1871,10 +1871,9 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
                         Monitor.Exit(_lock);
                         try
                         {
-                            var spinner = new SpinWait();
-                            for (var spin = 0; spin < IdleSpins && !WorkReadyHint(shard); spin++)
+                            var spin = new PauseSpin(IdleSpins, idle: true);
+                            while (!WorkReadyHint(shard) && spin.Next())
                             {
-                                spinner.SpinOnce(sleep1Threshold: -1);
                             }
                         }
                         finally
@@ -1925,10 +1924,9 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
                     Monitor.Exit(_lock);
                     try
                     {
-                        var spinner = new SpinWait();
-                        for (var spin = 0; spin < 50 && gate > Volatile.Read(ref _executedGate); spin++)
+                        var spin = new PauseSpin(rounds: 50, idle: true);
+                        while (gate > Volatile.Read(ref _executedGate) && spin.Next())
                         {
-                            spinner.SpinOnce(sleep1Threshold: -1);
                         }
                     }
                     finally

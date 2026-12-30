@@ -3518,22 +3518,26 @@ internal sealed partial class MetalRenderHost :
     /// render-pass breakdown and the completion timings that found the residency-set
     /// stall follow it under SHARPEMU_METAL_V2_TRACE=1.
     /// </summary>
-    public void ReportCounters()
+    public void ReportCounters() => ReportCounters(now: false);
+
+    /// <summary><see cref="ReportCounters()"/>, without waiting for its two seconds to pass when <paramref name="now"/> is
+    /// set: a bench reads the counters of exactly the frames it measured. Worker thread only.</summary>
+    internal void ReportCounters(bool now)
     {
-        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        var time = System.Diagnostics.Stopwatch.GetTimestamp();
         if (_statsTimestamp == 0)
         {
-            _statsTimestamp = now;
+            _statsTimestamp = time;
             return;
         }
 
-        if (now - _statsTimestamp < 2 * System.Diagnostics.Stopwatch.Frequency)
+        if (!now && time - _statsTimestamp < 2 * System.Diagnostics.Stopwatch.Frequency)
         {
             return;
         }
 
-        var seconds = (now - _statsTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
-        _statsTimestamp = now;
+        var seconds = (time - _statsTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+        _statsTimestamp = time;
         // Read every submission that has finished since the last report, so the GPU
         // time below covers them all and not only the one that happened to be done.
         DrainFinishedSubmissions();

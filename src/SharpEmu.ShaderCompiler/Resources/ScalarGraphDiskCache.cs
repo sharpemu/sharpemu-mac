@@ -243,9 +243,13 @@ internal static class ScalarGraphDiskCache
         }
     }
 
-    /// <summary>A write-only stream that feeds what it is given to a hash instead of keeping it.</summary>
+    /// <summary>A write-only stream that feeds what it is given to a hash instead of keeping it. A key's writer hands it
+    /// one word at a time and the hash is a system call away, so it gathers them; a BinaryWriter flushes it when it closes.</summary>
     private sealed class HashingStream(IncrementalHash hash) : Stream
     {
+        private readonly byte[] _gathered = new byte[4096];
+        private int _count;
+
         public override bool CanRead => false;
 
         public override bool CanSeek => false;
@@ -262,6 +266,8 @@ internal static class ScalarGraphDiskCache
 
         public override void Flush()
         {
+            hash.AppendData(_gathered, 0, _count);
+            _count = 0;
         }
 
         public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
@@ -270,9 +276,24 @@ internal static class ScalarGraphDiskCache
 
         public override void SetLength(long value) => throw new NotSupportedException();
 
-        public override void Write(byte[] buffer, int offset, int count) => hash.AppendData(buffer, offset, count);
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
-        public override void Write(ReadOnlySpan<byte> buffer) => hash.AppendData(buffer);
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (buffer.Length > _gathered.Length - _count)
+            {
+                Flush();
+            }
+
+            if (buffer.Length > _gathered.Length)
+            {
+                hash.AppendData(buffer);
+                return;
+            }
+
+            buffer.CopyTo(_gathered.AsSpan(_count));
+            _count += buffer.Length;
+        }
     }
 
     /// <summary>

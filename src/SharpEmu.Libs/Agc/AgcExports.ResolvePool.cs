@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -306,10 +307,9 @@ public static partial class AgcExports
 
         private static void WaitResolved(DeferredDraw deferred)
         {
-            var spinner = new SpinWait();
-            while (!deferred.Done.IsSet && spinner.Count < 200)
+            var spin = new PauseSpin(rounds: 200);
+            while (!deferred.Done.IsSet && spin.Next())
             {
-                spinner.SpinOnce(sleep1Threshold: -1);
             }
 
             deferred.Done.Wait();
