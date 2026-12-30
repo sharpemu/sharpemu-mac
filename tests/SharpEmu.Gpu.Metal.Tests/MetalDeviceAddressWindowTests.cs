@@ -182,6 +182,82 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         }
     }
 
+    // SHARPEMU_METAL_V2_DA_REACH_RECENT: a granule only ranges name leaves when none has for a while and is not in a profile; one
+    // a miss taught stays and is.
+    [Fact]
+    public void AGranuleOnlyRangesNamedLeavesAgain_OneAMissTaughtStays()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        var directory = Path.Combine(Path.GetTempPath(), $"sharpemu-reach-{Guid.NewGuid():N}");
+        try
+        {
+            // Earlier sessions reached granule 0, and learned nothing from a miss.
+            MetalDeviceAddressReachProfile.Open(directory, Granule)!.Learn([0]);
+            using var fixture = new Fixture();
+            MetalDeviceAddressReach Open(bool recent) => new(fixture.Memory, MetalDeviceAddressReachProfile.Open(directory, Granule),
+                MetalDeviceAddressReachProfile.Open(directory, Granule, MetalDeviceAddressReachProfile.MissedFileName), recent);
+            Assert.Equal([0], Open(recent: false).Reached.ToArray());
+
+            var now = 1_000_000L;
+            var reach = Open(recent: true);
+            reach.Clock = () => now;
+            reach.RetireBytes = Granule;
+            Assert.Empty(reach.Reached.ToArray());
+            var one = new MetalWindowSet();
+            one.Add(1);
+            var two = new MetalWindowSet();
+            two.Add(2);
+            reach.NoteRange(one, 10);
+            reach.NoteRange(two, 10);
+            Assert.Equal(1, reach.LearnBeforeAccess(one));
+            Assert.Equal(1, reach.LearnBeforeAccess(two));
+            Marshal.WriteInt32(MetalNative.Send(reach.Buffer, MetalNative.Selector("contents")), MetalDeviceAddressReach.HeaderWords * 4, 1 << 3);
+            Assert.Equal(1, reach.TakeFeedback());
+            Assert.Equal([1, 2, 3], reach.Reached.ToArray());
+
+            // Long enough, but not for enough submissions; then the other way round; then both. Granule 2 is named meanwhile.
+            now += MetalDeviceAddressReach.KeepMilliseconds + 1;
+            reach.Retire(recent: true, 10 + reach.KeepSubmissions);
+            Assert.Equal([1, 2, 3], reach.Reached.ToArray());
+            reach.NoteRange(two, 5000);
+            now += MetalDeviceAddressReach.RetireMilliseconds;
+            reach.Retire(recent: true, 5001);
+            Assert.Equal([2, 3], reach.Reached.ToArray());
+            // Granule 2 was named exactly that long ago.
+            now += MetalDeviceAddressReach.KeepMilliseconds - MetalDeviceAddressReach.RetireMilliseconds;
+            reach.Retire(recent: true, 9000);
+            Assert.Equal([2, 3], reach.Reached.ToArray());
+            now += MetalDeviceAddressReach.RetireMilliseconds;
+            reach.Retire(recent: true, 9001);
+            Assert.Equal([3], reach.Reached.ToArray());
+
+            // Switched off, all of it is back; on again, what no range named lately is gone at once.
+            reach.Retire(recent: false, 9002);
+            Assert.Equal([0, 1, 2, 3], reach.Reached.ToArray());
+            reach.Retire(recent: true, 9003);
+            Assert.Equal([3], reach.Reached.ToArray());
+
+            // A handle nothing evaluated: everything, for good.
+            Assert.True(reach.NameAllReached());
+            Assert.False(reach.NameAllReached());
+            now += 10 * MetalDeviceAddressReach.KeepMilliseconds;
+            reach.Retire(recent: true, 90_000);
+            Assert.Equal([0, 1, 2, 3], reach.Reached.ToArray());
+
+            // The next session knows what the miss taught, and without the switch also what earlier ones reached.
+            Assert.Equal([3], Open(recent: true).Reached.ToArray());
+            Assert.Equal([0, 3], Open(recent: false).Reached.ToArray());
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     // SHARPEMU_METAL_V2_DEVICE_ADDRESS_TABLE_MEMO: the next submission's table is the last one's bytes while the entries
     // and the named windows are the same, and is written again as soon as either moves.
     [Fact]

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Globalization;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Logging;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
@@ -37,6 +38,16 @@ namespace SharpEmu.Gpu.Metal.V2;
 // in granules rather than windows because windows move. Misses are counted in the PERF line
 // (da_misses), granules named from ranges in da_range_learned. SHARPEMU_METAL_V2_DA_REACH=0
 // names every window the table spans instead.
+//
+// What a range names, it names before every access, in every submission: such a granule need not be remembered, and
+// remembering it only ever adds. A title's memory lies a little differently in every session, so each one added a few
+// granules to the profile and none ever left: Demon's Souls named 74 granules (2.4 GB) in the first weeks and 254 (8.1 GB)
+// later, wired for good, on a 24 GB machine where macOS then evicts and wires GPU memory again with every submission.
+// So a granule only ranges named leaves the set again once none has for a while (MetalDeviceAddressReach.Retire,
+// SHARPEMU_METAL_V2_DA_REACH_RECENT, live), and it is not in the profile. Leaving writes the table again, so whatever
+// was captured with the old one names its ranges again before it is used (the table version every replay compares). A
+// granule learned from a miss stays, and is kept across sessions. A title with a handle nothing evaluated keeps everything
+// it ever reached, as before: its accesses are not announced.
 internal sealed partial class MetalRenderHost
 {
     private static readonly bool DeviceAddressReachEnabled =
@@ -61,7 +72,7 @@ internal sealed partial class MetalRenderHost
     private readonly MetalWindowSet _deviceAddressReached = new();
     private long _deviceAddressNamedGeneration = -1;
 
-    private MetalDeviceAddressReach Reach => _reach ??= OpenReach();
+    internal MetalDeviceAddressReach Reach => _reach ??= OpenReach();
 
     // The title's directory next to its shader cache: the reach profile and the single-copy kill switch.
     private static string TitleProfileDirectory() =>
@@ -75,8 +86,10 @@ internal sealed partial class MetalRenderHost
 
     private MetalDeviceAddressReach OpenReach()
     {
-        var profile = MetalDeviceAddressReachProfile.Open(ReachProfileDirectory ?? TitleProfileDirectory(), _guestMemory.GranuleBytes);
-        var reach = new MetalDeviceAddressReach(_guestMemory, profile);
+        var directory = ReachProfileDirectory ?? TitleProfileDirectory();
+        var profile = MetalDeviceAddressReachProfile.Open(directory, _guestMemory.GranuleBytes);
+        var missed = MetalDeviceAddressReachProfile.Open(directory, _guestMemory.GranuleBytes, MetalDeviceAddressReachProfile.MissedFileName);
+        var reach = new MetalDeviceAddressReach(_guestMemory, profile, missed, recent: LiveSwitches.DeviceAddressRecentReach.Value != 0);
         if (profile is not null)
         {
             Console.Error.WriteLine(
@@ -101,7 +114,15 @@ internal sealed partial class MetalRenderHost
         var table = _deviceAddressTableBuilder;
         if (DeviceAddressReachEnabled)
         {
-            Reach.TakeFeedback();
+            var recent = LiveSwitches.DeviceAddressRecentReach.Value;
+            _ = Reach.TakeFeedback(out var misses);
+            if (misses != 0 && recent == 2 && Reach.RangesNameAll)
+            {
+                throw Fatal($"{LiveSwitches.DeviceAddressRecentReach.Name}=verify: {misses} lookups of device-address programs landed in memory " +
+                    $"no evaluated range had named: {Reach.DescribeLastMissed()}.");
+            }
+
+            Reach.Retire(recent != 0, _submissionSerial);
             // The same granules of the same entries lie in the same windows: nearly every submission's, and finding them
             // walks every entry (~22000 in one title).
             _deviceAddressReached.SetIntersection(table.Granules, Reach.Reached);
@@ -144,20 +165,37 @@ internal sealed partial class MetalRenderHost
         UploadDeviceAddressTable();
         _rangeGranules.Clear();
         _deviceAddressTableBuilder.AddGranulesOverlapping(address, size, _rangeGranules);
+        Reach.NoteRange(_rangeGranules, _submissionSerial);
         if (_rangeGranules.IsEmpty || _rangeGranules.IsSubsetOf(_deviceAddressNamed))
         {
             return;
         }
 
         Reach.LearnBeforeAccess(_rangeGranules);
-        // Settle the reach again for this submission: BeginDeviceAddressReach names the windows of
-        // the granules just learned, pins them and rebuilds the window list; a fresh table carries the flags.
+        SettleReachAgain();
+    }
+
+    // Settles the reach again for this submission: BeginDeviceAddressReach names the windows of
+    // the granules just learned, pins them and rebuilds the window list; a fresh table carries the flags.
+    private void SettleReachAgain()
+    {
         _deviceAddressTableSerial = 0;
         UploadDeviceAddressTable();
     }
 
-    /// <summary>Notes a device-address program bound with a handle nothing evaluated: its reach is the miss feedback's alone.</summary>
-    private void NoteUnplannedDeviceAddressReach() => _deviceAddressUnplanned++;
+    /// <summary>
+    /// Notes a device-address program bound with a handle nothing evaluated: its reach is the miss feedback's alone, so
+    /// everything the title ever reached is named from this submission on. Called, as the above, before the argument buffer
+    /// takes the table address.
+    /// </summary>
+    private void NoteUnplannedDeviceAddressReach()
+    {
+        _deviceAddressUnplanned++;
+        if (DeviceAddressReachEnabled && Reach.NameAllReached())
+        {
+            SettleReachAgain();
+        }
+    }
 
     /// <summary>The windows an encoder that runs a device-address program names.</summary>
     private MetalWindowSet DeviceAddressNamedWindows() => _deviceAddressNamedWindows;
@@ -178,7 +216,7 @@ internal sealed partial class MetalRenderHost
             CultureInfo.InvariantCulture,
             $" da_misses={misses} da_learned={learned} da_range_learned={rangeLearned} " +
             $"da_unplanned={Interlocked.Exchange(ref _deviceAddressUnplanned, 0)} da_named={_deviceAddressNamedWindows.Count} " +
-            $"da_named_mb={_guestMemory.WindowSetBytes(_deviceAddressNamedWindows) >> 20} " +
+            $"da_named_mb={_guestMemory.WindowSetBytes(_deviceAddressNamedWindows) >> 20} {_reach?.TakeRecentCounters() ?? "da_recent=[off]"} " +
             $"da_buffer_builds={Interlocked.Exchange(ref _deviceAddressBufferBuilds, 0)} " +
             $"da_buffer_reuses={Interlocked.Exchange(ref _deviceAddressBufferReuses, 0)} " +
             $"da_buffer_lookups={Interlocked.Exchange(ref _deviceAddressBufferLookups, 0)} " +
@@ -232,10 +270,27 @@ internal sealed class MetalDeviceAddressReach
     private long _learned;
     private int _trapRescans;
 
-    public MetalDeviceAddressReach(MetalGuestMemory memory, MetalDeviceAddressReachProfile? profile)
+    // Everything the title ever reached (the profile, and what this session learned), and the granules learned from a miss.
+    private readonly MetalWindowSet _ever = new();
+    private readonly MetalWindowSet _missedGranules = new();
+    private readonly MetalDeviceAddressReachProfile? _missed;
+    // When a range last named each granule, in milliseconds and submissions; 0: never.
+    private readonly long[] _rangeTime;
+    private readonly ulong[] _rangeSerial;
+    private readonly List<int> _stale = new();
+    private bool _recent;
+    private long _nextRetire;
+    private long _retired;
+
+    public MetalDeviceAddressReach(
+        MetalGuestMemory memory, MetalDeviceAddressReachProfile? profile, MetalDeviceAddressReachProfile? missed = null, bool recent = false)
     {
         _memory = memory;
         _profile = profile;
+        _missed = missed;
+        _recent = recent;
+        _rangeTime = new long[memory.GranuleCount];
+        _rangeSerial = new ulong[memory.GranuleCount];
         _bitmapWords = (memory.GranuleCount + 31) / 32;
         // One bit per 16 KiB page of the backing, when single-copy chunks can be trapped.
         var trapPages = memory.TrapChunkBytes == 0 ? 0UL : (memory.AliasBytes + DeviceAddressPaging.PageSize - 1) >> DeviceAddressPaging.PageBits;
@@ -254,17 +309,122 @@ internal sealed class MetalDeviceAddressReach
             span[TrapShadowWord] = memory.IsSingleCopyShadow ? 1u : 0u;
         }
 
-        if (profile is not null)
+        AddProfile(profile, _ever);
+        AddProfile(missed, _missedGranules);
+        _ever.UnionWith(_missedGranules);
+        Reached.CopyFrom(recent ? _missedGranules : _ever);
+    }
+
+    private void AddProfile(MetalDeviceAddressReachProfile? profile, MetalWindowSet granules)
+    {
+        foreach (var granule in profile?.Granules ?? [])
         {
-            foreach (var granule in profile.Granules)
+            if (granule < (ulong)_memory.GranuleCount)
             {
-                if (granule < (ulong)memory.GranuleCount)
-                {
-                    Reached.Add((int)granule);
-                }
+                granules.Add((int)granule);
             }
         }
     }
+
+    /// <summary>A granule only ranges named leaves <see cref="Reached"/> when none has for this long, and for as many submissions.</summary>
+    internal const long KeepMilliseconds = 20_000;
+
+    /// <summary>The submissions of <see cref="KeepMilliseconds"/> (tests ask for fewer).</summary>
+    internal ulong KeepSubmissions { get; set; } = 256;
+
+    /// <summary>How often <see cref="Retire"/> looks.</summary>
+    internal const long RetireMilliseconds = 1000;
+
+    /// <summary>The bytes it lets go of at least, since each change makes the windows' residency set anew (tests ask for fewer).</summary>
+    internal ulong RetireBytes { get; set; } = 256UL << 20;
+
+    /// <summary>Milliseconds, monotonic (tests replace it).</summary>
+    internal Func<long> Clock { get; set; } = static () => Environment.TickCount64;
+
+    /// <summary>Whether every handle of every program bound so far was evaluated, so that ranges name all that is accessed.</summary>
+    public bool RangesNameAll { get; private set; } = true;
+
+    /// <summary>A program about to be bound names these granules by an evaluated range.</summary>
+    public void NoteRange(MetalWindowSet granules, ulong serial)
+    {
+        var now = Math.Max(1, Clock());
+        foreach (var granule in granules)
+        {
+            if (granule < _rangeTime.Length)
+            {
+                _rangeTime[granule] = now;
+                _rangeSerial[granule] = serial;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A handle nothing evaluated: from now on, all the title ever reached is named, and nothing leaves. True when that adds to
+    /// <see cref="Reached"/>.
+    /// </summary>
+    public bool NameAllReached()
+    {
+        RangesNameAll = false;
+        return Reached.UnionWith(_ever);
+    }
+
+    /// <summary>
+    /// Lets go of the granules only ranges named and none has for a while; with <paramref name="recent"/> false, puts all the
+    /// title ever reached back. Called as a submission's table is written, before anything it binds.
+    /// </summary>
+    public void Retire(bool recent, ulong serial)
+    {
+        if (recent != _recent)
+        {
+            _recent = recent;
+            _nextRetire = 0;
+            if (!recent)
+            {
+                Reached.UnionWith(_ever);
+            }
+        }
+
+        var now = Clock();
+        if (!recent || !RangesNameAll || now < _nextRetire)
+        {
+            return;
+        }
+
+        _nextRetire = now + RetireMilliseconds;
+        _stale.Clear();
+        foreach (var granule in Reached)
+        {
+            if (!_missedGranules.Contains(granule) &&
+                (_rangeTime[granule] == 0 || (now - _rangeTime[granule] > KeepMilliseconds && serial - _rangeSerial[granule] > KeepSubmissions)))
+            {
+                _stale.Add(granule);
+            }
+        }
+
+        if ((ulong)_stale.Count * _memory.GranuleBytes < RetireBytes)
+        {
+            return;
+        }
+
+        foreach (var granule in _stale)
+        {
+            Reached.Remove(granule);
+        }
+
+        Interlocked.Add(ref _retired, _stale.Count);
+    }
+
+    private readonly List<ulong> _lastMissed = new();
+
+    /// <summary>The granules the last misses were in.</summary>
+    public string DescribeLastMissed() =>
+        _lastMissed.Count == 0 ? "in granules named by now" : "granules " + MetalDeviceAddressReachProfile.Line(_lastMissed);
+
+    /// <summary>What <see cref="Retire"/> did, for the PERF line; reset.</summary>
+    public string TakeRecentCounters() => string.Create(
+        CultureInfo.InvariantCulture,
+        $"da_recent=[on={(_recent && RangesNameAll ? 1 : 0)} reached={Reached.Count} ever={_ever.Count} missed={_missedGranules.Count} " +
+        $"retired={Interlocked.Exchange(ref _retired, 0)}]");
 
     public nint Buffer { get; }
 
@@ -274,10 +434,13 @@ internal sealed class MetalDeviceAddressReach
     public MetalWindowSet Reached { get; } = new();
 
     /// <summary>Reads and clears the feedback; returns how many granules it added.</summary>
-    public unsafe int TakeFeedback()
+    public int TakeFeedback() => TakeFeedback(out _);
+
+    public unsafe int TakeFeedback(out uint misses)
     {
         var words = (int*)_contents;
-        Interlocked.Add(ref _misses, (uint)Interlocked.Exchange(ref words[MissCountWord], 0));
+        misses = (uint)Interlocked.Exchange(ref words[MissCountWord], 0);
+        Interlocked.Add(ref _misses, misses);
         var added = 0;
         for (var word = 0; word < _bitmapWords; word++)
         {
@@ -289,18 +452,29 @@ internal sealed class MetalDeviceAddressReach
             for (var bits = (uint)Interlocked.Exchange(ref words[HeaderWords + word], 0); bits != 0; bits &= bits - 1)
             {
                 var granule = (word * 32) + System.Numerics.BitOperations.TrailingZeroCount(bits);
-                if (granule < _memory.GranuleCount && Reached.Add(granule))
+                if (granule >= _memory.GranuleCount)
                 {
-                    added++;
-                    _learnedGranules.Add((ulong)granule);
+                    continue;
                 }
+
+                // Named meanwhile or not, an access nothing announced was here: it stays from now on.
+                if (_missedGranules.Add(granule))
+                {
+                    _learnedGranules.Add((ulong)granule);
+                    _ever.Add(granule);
+                }
+
+                added += Reached.Add(granule) ? 1 : 0;
             }
         }
 
-        if (added != 0)
+        if (_learnedGranules.Count != 0)
         {
             Interlocked.Add(ref _learned, added);
             _profile?.Learn(_learnedGranules);
+            _missed?.Learn(_learnedGranules);
+            _lastMissed.Clear();
+            _lastMissed.AddRange(_learnedGranules);
             _learnedGranules.Clear();
         }
 
@@ -312,8 +486,8 @@ internal sealed class MetalDeviceAddressReach
 
     /// <summary>
     /// Adds the granules of <paramref name="granules"/> not yet reached, as an evaluated range
-    /// names them before any access: they are named from the caller's submission on and
-    /// persisted like a learned miss. Returns how many it added.
+    /// names them before any access: they are named from the caller's submission on, and
+    /// persisted like a learned miss unless they leave again (<see cref="Retire"/>). Returns how many it added.
     /// </summary>
     public int LearnBeforeAccess(MetalWindowSet granules)
     {
@@ -321,6 +495,7 @@ internal sealed class MetalDeviceAddressReach
         {
             if (granule < _memory.GranuleCount && Reached.Add(granule))
             {
+                _ever.Add(granule);
                 _learnedGranules.Add((ulong)granule);
             }
         }
@@ -329,7 +504,11 @@ internal sealed class MetalDeviceAddressReach
         if (added != 0)
         {
             Interlocked.Add(ref _rangeLearned, added);
-            _profile?.Learn(_learnedGranules);
+            if (!_recent || !RangesNameAll)
+            {
+                _profile?.Learn(_learnedGranules);
+            }
+
             _learnedGranules.Clear();
         }
 
@@ -403,6 +582,9 @@ internal sealed class MetalDeviceAddressReach
 internal sealed class MetalDeviceAddressReachProfile
 {
     internal const string FileName = "device-address-reach-v3.txt";
+
+    /// <summary>The granules learned from a miss alone, in the same form.</summary>
+    internal const string MissedFileName = "device-address-missed-v1.txt";
     private const string Header = "granule_bits=";
 
     private readonly string _path;
@@ -415,12 +597,12 @@ internal sealed class MetalDeviceAddressReachProfile
 
     public HashSet<ulong> Granules { get; }
 
-    public static MetalDeviceAddressReachProfile? Open(string directory, ulong granuleBytes)
+    public static MetalDeviceAddressReachProfile? Open(string directory, ulong granuleBytes, string fileName = FileName)
     {
         try
         {
             Directory.CreateDirectory(directory);
-            var path = Path.Combine(directory, FileName);
+            var path = Path.Combine(directory, fileName);
             var bits = System.Numerics.BitOperations.TrailingZeroCount(granuleBytes);
             var (storedBits, stored) = Load(path);
             var granules = Convert(stored, storedBits ?? bits, bits);
