@@ -545,6 +545,11 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_FLAT_ADDRESSES=0 searches again; the host reads the same variable and leaves the flat table out.</summary>
     public bool FlatDeviceAddresses { get; init; } = true;
 
+    /// <summary>The dwords of a BUFFER_LOAD_DWORDXn or an S_BUFFER_LOAD_DWORDXn through a V# the program loads itself share one range
+    /// test, one placement and one look into the flat table, four at a time (Gen5MslTranslator.SharedLoads.cs), instead of one each.
+    /// Words and reports are the same. Needs <see cref="FlatDeviceAddresses"/>. SHARPEMU_MSL_SHARED_LOAD_TESTS=0 emits each dword on its own.</summary>
+    public bool SharedLoadTests { get; init; } = true;
+
     /// <summary>The per-dword path of a multi-dword device-address access whose span did not resolve whole (it
     /// crosses a 16 KB page or is unmapped; <see cref="DeviceAddressSpans"/>) calls out-of-line copies of the dword load
     /// and store (sharpemu_load_device_dword_fallback, Gen5MslTranslator.Resources.cs) instead of inlining the page-table
@@ -675,6 +680,7 @@ public sealed record Gen5MslCodegenOptions(
         MeshExitJoin = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_EXIT_JOIN") == "1",
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
         FlatDeviceAddresses = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FLAT_ADDRESSES") != "0",
+        SharedLoadTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SHARED_LOAD_TESTS") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",
         AliasComputeBridgeIntoLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ALIAS_BRIDGE_LDS") != "0",

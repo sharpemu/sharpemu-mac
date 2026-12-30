@@ -25,7 +25,7 @@ internal static partial class MetalNative
     /// range follow it, so the guest range is the first of that many more entries. The buffer
     /// goes on past the guest range with words no walk returns, for a load that strays there.</summary>
     public static (IReadOnlyList<DeviceTable> Tables, nint Faults) CreateGuestMapping(
-        ulong guestBase, byte[] guestBytes, uint faultWords, uint trailingRanges = 0, bool indexed = false)
+        ulong guestBase, byte[] guestBytes, uint faultWords, uint trailingRanges = 0, bool indexed = false, int? countedPage = null)
     {
         var pageBytes = 1ul << DeviceAddressPaging.PageBits;
         if (guestBase % pageBytes != 0 || (ulong)guestBytes.Length % pageBytes != 0)
@@ -99,6 +99,13 @@ internal static partial class MetalNative
                 DeviceAddressFlatLayout.Fill(leaf, granule, BinaryPrimitives.ReadUInt64LittleEndian(entry),
                     BinaryPrimitives.ReadUInt64LittleEndian(entry[8..]),
                     BinaryPrimitives.ReadUInt64LittleEndian(entry[16..]) >> DeviceAddressPaging.PageBits, null, 0);
+            }
+
+            if (countedPage is { } counted && (firstPage + (ulong)counted) >> DeviceAddressFlatLayout.LeafPageBits == granule)
+            {
+                // A mapped page whose accesses the host has reported: each sets the page's bit and adds one to word 0.
+                DeviceAddressFlatLayout.Fill(leaf, granule, firstPage + (ulong)counted, 1,
+                    (gpuAddress >> DeviceAddressPaging.PageBits) + (ulong)counted, (uint)firstPage + (uint)counted, 0);
             }
         }
 
