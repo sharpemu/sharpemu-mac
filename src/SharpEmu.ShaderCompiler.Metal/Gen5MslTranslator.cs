@@ -2232,7 +2232,9 @@ public static partial class Gen5MslTranslator
                         "    exec = ((sharpemu_wave_lane < 32u ? (sharpemu_launch_lo >> sharpemu_wave_lane) : " +
                         "(sharpemu_launch_hi >> (sharpemu_wave_lane - 32u))) & 1u) != 0u;");
                 }
-                else if (_options.LeanComputeEntry)
+                // Without the test all the work of a one-thread group is Metal's to do once for the dispatch, which takes a third
+                // longer than in the thread (measured on a kernel that writes the arguments of an indirect dispatch).
+                else if (_options.LeanComputeEntry && ComputeThreads > 1)
                 {
                     EmitBoundedLaneTest(source);
                 }

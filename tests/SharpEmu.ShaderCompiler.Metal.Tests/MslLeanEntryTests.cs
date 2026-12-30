@@ -40,6 +40,13 @@ public sealed class MslLeanEntryTests(ITestOutputHelper output)
         Assert.Contains("bool active = true;", lean, StringComparison.Ordinal);
     }
 
+    // Without the test Metal would do the whole program once for the dispatch, which takes longer than the one thread.
+    [Fact]
+    public void AGroupOfOneThreadKeepsItsTest() =>
+        Assert.Equal(
+            Compile(1, 1, ShaderCompileRequest.UnboundedThreadCount, false, waveLanes: 32).Source,
+            Compile(1, 1, ShaderCompileRequest.UnboundedThreadCount, true, waveLanes: 32).Source);
+
     [Theory]
     [InlineData(64u, 1u)]
     [InlineData(8u, 8u)]
@@ -70,14 +77,15 @@ public sealed class MslLeanEntryTests(ITestOutputHelper output)
 
             var masks = Execute(lean);
             Assert.Equal(Execute(loop), masks);
-            Assert.Equal((int)limit, masks.Count(static mask => mask != 0)); // the store is indexed by the x id
+            // The host launches 64 threads along x: the first row of each group, and the limit ends the first group.
+            Assert.Equal((int)limit, masks.Count(static mask => mask != 0));
             Assert.All(masks.Where(static mask => mask != 0), mask => Assert.Equal(expected, mask));
         }
     }
 
-    private static Gen5MslShader Compile(uint sizeX, uint sizeY, uint limit, bool lean)
+    private static Gen5MslShader Compile(uint sizeX, uint sizeY, uint limit, bool lean, uint waveLanes = 64)
     {
-        var request = Gen5ComputeFixtures.CreateComputeRequest(StoreExec, waveLaneCount: 64, localSizeX: sizeX, localSizeY: sizeY, threadCountX: limit);
+        var request = Gen5ComputeFixtures.CreateComputeRequest(StoreExec, waveLaneCount: waveLanes, localSizeX: sizeX, localSizeY: sizeY, threadCountX: limit);
         Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error,
             new Gen5MslCodegenOptions { LeanComputeEntry = lean }), error);
         return shader;
