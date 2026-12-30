@@ -226,7 +226,8 @@ public sealed partial class DrawRepeatSceneTests
     [InlineData(DrawRepeat.RepeatMode.On)]
     public void TheDrawAfterARunReplaysItsBindings(DrawRepeat.RepeatMode mode)
     {
-        using var repeat = new RepeatMode(mode);
+        // A verified delta is no replay: its full path binds everything itself.
+        using var modes = new DeltaModes(DrawDelta.DeltaMode.On, mode);
         using var rig = CreateRig();
         if (rig is null) return;
         var mesh = new StripeMesh(rig);

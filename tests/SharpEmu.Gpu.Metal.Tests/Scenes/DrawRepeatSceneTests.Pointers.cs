@@ -515,4 +515,70 @@ public sealed partial class DrawRepeatSceneTests
             LiveSwitches.DrawReplayPointerReads.SetNow(saved);
         }
     }
+
+    // Each pixel program's pointer lies in a window no draw before it named, and the replay a delta binds through leaves the ranges
+    // unbound, so the delta would read zeros. Its verify binds the draw in full and stops there; with the ranges bound it finds
+    // nothing.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void DeltaVerifyStopsAtAReplayThatBindsNoRanges(bool indexed, bool unbound)
+    {
+        if (SkipsPointerScenes()) return;
+        using var nonIndexed = new NonIndexedMode(indexed ? 1 : 2);
+        using var modes = new DeltaModes(indexed ? DrawDelta.DeltaMode.Verify : DrawDelta.DeltaMode.On);
+        using var rig = CreateRig(ownMemory: true)!;
+        var mesh = new StripeMesh(rig);
+        if (unbound) rig.Host.PointerRangesProbe = static () => true;
+        ulong[] offsets = [76, 72, 40, 36];
+        var positions = rig.Memory.Upload<float>(indexed ? mesh.Positions : mesh.ListPositions, 256);
+        var pm4 = new ScenePm4();
+        for (var stripe = 0; stripe < offsets.Length; stripe++)
+        {
+            var colour = rig.Memory.Origin + (offsets[stripe] * Mebibyte);
+            rig.Memory.Write<float>(colour, DeltaColour(stripe));
+            var own = Pointer(positions + (indexed ? 0 : FirstVertex(stripe) * 16ul));
+            if (stripe == 0)
+            {
+                mesh.Programs(pm4, rig.Program(PointerPosition), own, PointerColour, Pointer(colour));
+            }
+            else
+            {
+                pm4.Shader(Sh.UserDataGs0, own);
+                pm4.Shader(Sh.UserDataPs0, Pointer(colour));
+            }
+
+            if (indexed) mesh.Stripe(pm4, stripe);
+            else pm4.DrawAuto(StripeVertices);
+        }
+
+        try
+        {
+            rig.Submit(pm4);
+        }
+        catch (Exception) when (rig.Fatals.Count != 0)
+        {
+            // The fatal ends the submission.
+        }
+
+        if (unbound)
+        {
+            var fatal = Assert.Single(rig.Fatals);
+            Output.WriteLine(fatal);
+            Assert.Contains("SHARPEMU_DRAW_DELTA=verify", fatal, StringComparison.Ordinal);
+            Assert.Contains("bindings: ", fatal, StringComparison.Ordinal);
+            Assert.Contains("device_ranges[", fatal, StringComparison.Ordinal);
+            rig.Fatals.Clear();
+            return;
+        }
+
+        Assert.Empty(rig.Fatals);
+        Assert.InRange(TakeCounters($"delta verify indexed={indexed}")["delta_verified"], 2, 3);
+        for (var stripe = 0; stripe < offsets.Length; stripe++)
+        {
+            Assert.Equal(DeltaColour(stripe), mesh.Pixel(stripe * 2));
+        }
+    }
 }

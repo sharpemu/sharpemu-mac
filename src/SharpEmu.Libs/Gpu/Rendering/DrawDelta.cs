@@ -225,8 +225,8 @@ public static class DrawDelta
 
     internal static void NoteVerified() => _verified.Increment();
 
-    // Nothing to compare: the host's replay refused the full path as it would have refused the delta, or what the delta was
-    // checked against moved before the full path recorded (another thread's command ran first, or a commit).
+    // Nothing to compare: the host's replay refused the draw as it would have refused the delta, or what the delta was checked
+    // against moved before the full path had bound the draw (another thread's command ran first, or a commit).
     internal static void NoteVerifyMissed() => _verifyMissed.Increment();
 
     internal static void Refuse(Refusal refusal) => _refusals[(int)refusal].Increment();

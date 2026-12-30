@@ -130,12 +130,12 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    // ---- SHARPEMU_DRAW_REPLAY_POINTER_READS=verify ----
+    // ---- SHARPEMU_DRAW_REPLAY_POINTER_READS=verify and the verify of repeats and deltas: a replay against the full bind ----
 
-    private List<(string Name, object? Value)> _pointerExpected = [];
-    private HashSet<(nint Resource, nuint Usage)> _pointerExpectedUsed = [];
-    private long _pointerExpectedCommits;
-    private ulong _pointerExpectedSerial;
+    private List<(string Name, object? Value)> _replayExpected = [];
+    private HashSet<(nint Resource, nuint Usage)> _replayExpectedUsed = [];
+    private long _replayExpectedCommits;
+    private ulong _replayExpectedSerial;
 
     bool IRenderHost.ExpectDrawReplay(in ShaderStageResources vertex, in ShaderStageResources pixel, bool pixelActive, bool vertexTable, bool pixelTable)
     {
@@ -145,10 +145,10 @@ internal sealed partial class MetalRenderHost
         {
             _drawReplaysServed--;
             _drawReplaysRebound -= vertexTable || pixelTable ? 1 : 0;
-            _pointerExpected = DescribeReplayedBindings(_drawReplay.Stages.AsSpan(0, _drawReplay.StageCount));
-            _pointerExpectedUsed = UsedResources();
-            _pointerExpectedCommits = _replayCommits;
-            _pointerExpectedSerial = _submissionSerial;
+            _replayExpected = DescribeReplayedBindings(_drawReplay.Stages.AsSpan(0, _drawReplay.StageCount));
+            _replayExpectedUsed = UsedResources();
+            _replayExpectedCommits = _replayCommits;
+            _replayExpectedSerial = _submissionSerial;
         }
 
         // The full path starts from a preparation as BeginPreparation opened it: nothing was bound in this one yet.
@@ -158,7 +158,7 @@ internal sealed partial class MetalRenderHost
 
     string? IRenderHost.CompareDrawReplay(out bool compared)
     {
-        compared = _pointerExpectedCommits + 1 == _replayCommits && _pointerExpectedSerial == _submissionSerial;
+        compared = _replayExpectedCommits + 1 == _replayCommits && _replayExpectedSerial == _submissionSerial;
         if (!compared)
         {
             return null;
@@ -171,10 +171,10 @@ internal sealed partial class MetalRenderHost
             stages[position] = new ReplayStage { Bindings = bindings, StageIndex = StageIndexOf(bindings.Program.Stage) };
         }
 
-        var differences = BindingDifferences(DescribeReplayedBindings(stages), _pointerExpected);
+        var differences = BindingDifferences(DescribeReplayedBindings(stages), _replayExpected);
         // The replay may name more: the sealed draw's were read after it was encoded.
         var unnamed = UsedResources();
-        unnamed.ExceptWith(_pointerExpectedUsed);
+        unnamed.ExceptWith(_replayExpectedUsed);
         return unnamed.Count == 0 ? differences
             : $"{(differences is null ? "" : differences + "; ")}not named: {string.Join(" ", unnamed.Select(static used => $"{used.Resource:X}:{used.Usage}"))}";
     }

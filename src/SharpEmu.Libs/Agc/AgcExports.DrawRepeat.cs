@@ -245,6 +245,7 @@ public static partial class AgcExports
                 {
                     verification = new RepeatVerification(renderHost!.DescribeDrawRepeatState(), repeated,
                         _recorder.RepeatTemplate.PrimitiveType);
+                    _recorder.CompareNextReplay();
                 }
 
                 return false;
@@ -345,33 +346,44 @@ public static partial class AgcExports
         {
             var renderHost = _host.RenderHost!;
             var differences = new List<string>();
-            // Of a delta this compares what the full path left with what the delta should leave; the delta's own encode does not
-            // run. So the pipeline variant it would choose for its buffers' words is not covered, nor is a buffer of a stage bound
-            // again that the read-binding memo has no answer for beforehand (DescribeDrawDeltaState leaves those open), nor when
-            // either path commits.
+            // The full path bound everything itself. Two things are compared with that: the bindings of the host's replay, run just
+            // before it, which a delta binds through (ReplayComparison), and the encoder's state and the draw, which the check
+            // described beforehand (Before, Repeated). The fast path's own encode does not run. Not covered are therefore the
+            // index range and the record a delta obtains itself, what ApplyDeltaBindings sends of the bindings and the pipeline
+            // variant it chooses for the buffers' words, the launch and the guard of a record the GPU reads, and what the encode
+            // leaves for the draw after it. A repeat the replay does not take is compared by the state alone, and a delta whose
+            // replay the host refuses, or whose full path commits, not at all (delta_verify_missed).
+            var replay = _recorder!.TakeReplayComparison();
             if (expected.Delta is { } delta)
             {
-                var replay = _recorder!.LastReplay;
-                // A sequence of 0: the full path never compared the draw, which is a difference.
-                if (!(replay.Offered && replay.Replayed) && ((replay.Sequence != 0 && replay.Sequence != delta.Sequence) ||
-                    !Equals(SubmissionOf(expected.Before), SubmissionOf(renderHost.DescribeDrawRepeatState()))))
+                if (!replay.Offered)
                 {
-                    // Another thread's command ran, or a commit, after the check: the delta finds that too and is refused.
-                    DrawDelta.NoteVerifyMissed();
-                    return;
-                }
+                    if ((replay.Sequence != 0 && replay.Sequence != delta.Sequence) ||
+                        !Equals(SubmissionOf(expected.Before), SubmissionOf(renderHost.DescribeDrawRepeatState())))
+                    {
+                        // Another thread's command ran, or a commit, after the check: the delta finds that too and is refused.
+                        DrawDelta.NoteVerifyMissed();
+                        return;
+                    }
 
-                if (!replay.Offered || (replay.VertexTable, replay.PixelTable) != (delta.Vertex, delta.Pixel))
-                {
-                    differences.Add($"replay: {replay} != a replay with vertex={delta.Vertex} pixel={delta.Pixel}");
+                    differences.Add("replay: the full path found no replay of the draw before it");
                 }
-                else if (!replay.Replayed)
+                else if ((replay.VertexTable, replay.PixelTable) != (delta.Vertex, delta.Pixel))
                 {
-                    // The host's replay refused the draw: it would have refused the delta too, which then takes this path. What
-                    // the draw bound anew is its own.
+                    differences.Add($"replay: binds again vertex={replay.VertexTable} pixel={replay.PixelTable} != vertex={delta.Vertex} pixel={delta.Pixel}");
+                }
+                else if (!replay.Compared)
+                {
+                    // The host's replay refused the draw, and would have refused the delta, which then takes this path; or the
+                    // full path committed.
                     DrawDelta.NoteVerifyMissed();
                     return;
                 }
+            }
+
+            if (replay.Difference is { } bindings)
+            {
+                differences.Add($"bindings: {bindings}");
             }
 
             if (!oneDraw)
@@ -385,7 +397,7 @@ public static partial class AgcExports
             }
             else
             {
-                var actual = _recorder!.RepeatTemplate;
+                var actual = _recorder.RepeatTemplate;
                 var (repeatedDraw, emission, index) = expected.Repeated;
                 if (actual.Draw != repeatedDraw) differences.Add($"draw: {actual.Draw} != {repeatedDraw}");
                 if (actual.Emission != emission) differences.Add($"emission: {actual.Emission} != {emission}");

@@ -12,13 +12,31 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // but for the user data, so there is no record to compare and no state to send but what the replay binds.
 internal sealed partial class RenderRecorder
 {
-    // What the last recorded draw's replay came to (SHARPEMU_DRAW_DELTA=verify): offered to the host with these stages bound
-    // again, and replayed by it. Sequence: the host's item sequence as the draw was compared.
-    internal readonly record struct ReplayOutcome(long Sequence, bool Offered, bool Replayed, bool VertexTable, bool PixelTable);
+    // The full path of a draw SHARPEMU_DRAW_DELTA=verify or SHARPEMU_DRAW_DELTA_NON_INDEXED=verify checks, against the host's
+    // replay of it. Sequence: the host's item sequence as the draw was compared with the sealed one, 0 when it never was.
+    // Offered: it is a replay of that draw, with these stages bound again. Compared: the host replayed it and the full path then
+    // bound everything itself; Difference is what the two left bound apart.
+    internal readonly record struct ReplayComparison(
+        long Sequence, bool Offered, bool VertexTable, bool PixelTable, bool Compared = false, string? Difference = null);
 
-    internal ReplayOutcome LastReplay { get; private set; }
+    private bool _comparesReplay;
+    private ReplayComparison _replayComparison;
 
-    internal void ForgetReplayOutcome() => LastReplay = default;
+    /// <summary>
+    /// The next draw takes the full path to be checked: its bindings are made in full, never by the replay a repeat or a delta
+    /// binds through, and compared with that replay's.
+    /// </summary>
+    internal void CompareNextReplay()
+    {
+        _comparesReplay = true;
+        _replayComparison = default;
+    }
+
+    internal ReplayComparison TakeReplayComparison()
+    {
+        _comparesReplay = false;
+        return _replayComparison;
+    }
 
     // The stages of a delta as the replay binds them, and which of them it binds again. Read in the inputs, which nothing sets
     // between the comparison and the draw.

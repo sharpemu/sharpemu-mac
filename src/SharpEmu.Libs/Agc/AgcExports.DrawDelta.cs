@@ -189,7 +189,7 @@ public static partial class AgcExports
                     _host.RenderHost!.DescribeDrawDeltaState(in stages.Vertex, in stages.Pixel, stages.PixelActive,
                         stages.VertexTable, stages.PixelTable),
                     described, recorder.RepeatTemplate.PrimitiveType, (stages.VertexTable, stages.PixelTable, _checkedSequence));
-                recorder.ForgetReplayOutcome();
+                recorder.CompareNextReplay();
                 return false;
             }
 

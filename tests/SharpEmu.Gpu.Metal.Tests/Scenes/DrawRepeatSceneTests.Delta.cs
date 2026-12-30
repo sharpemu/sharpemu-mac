@@ -374,11 +374,12 @@ public sealed partial class DrawRepeatSceneTests
         Assert.InRange(verify["delta_verified"], Stripes - 2, Stripes - 1);
     }
 
-    // SHARPEMU_DRAW_DELTA=verify stops at what the full path leaves other than the delta would.
+    // SHARPEMU_DRAW_DELTA=verify stops at what the full path leaves other than the delta would: in the state the check described,
+    // or in what the replay a delta binds through left bound.
     [Theory]
     [InlineData("viewport", false)]
-    [InlineData("state entries 29 != 28", true)]
-    public void VerifyStopsAtAPlantedDifference(string entry, bool inTheFullPath)
+    [InlineData("bindings: entries 16 != 17; vertex_buffers=0 != vertex_buffers=1", true)]
+    public void VerifyStopsAtAPlantedDifference(string entry, bool inTheReplay)
     {
         using var modes = new DeltaModes(DrawDelta.DeltaMode.Verify);
         using var rig = CreateRig();
@@ -390,9 +391,9 @@ public sealed partial class DrawRepeatSceneTests
         rig.Submit(pm4);
         const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
         var stateField = typeof(MetalRenderHost).GetField("_repeatState", fields)!;
-        if (inTheFullPath)
+        if (inTheReplay)
         {
-            // The replay of stripe 1's full path binds a vertex stream the sealed draw did not have.
+            // The replay of stripe 1 binds a vertex stream the sealed draw did not have, and its full path does not.
             rig.Host.ReplayProbe = _ =>
             {
                 var capture = typeof(MetalRenderHost).GetField("_drawReplay", fields)!.GetValue(rig.Host)!;

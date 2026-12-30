@@ -36,7 +36,7 @@ internal sealed partial class RenderRecorder
     private static readonly ThreadCounter[] _pointerSealRefusals = Array.ConvertAll(PointerRefusalNames, _ => new ThreadCounter());
 
     private readonly Dictionary<ShaderProgramInfo, int> _pointerReplayRefusals = new(ReferenceEqualityComparer.Instance);
-    private bool _pointerReplayExpected;
+    private bool _replayExpected;
 
     internal static void TakePointerReadCounts(out long replays, out long verified, out long missed) =>
         (replays, verified, missed) = (_pointerReplays.Take(), _pointerVerified.Take(), _pointerVerifyMissed.Take());
@@ -86,27 +86,35 @@ internal sealed partial class RenderRecorder
         }
     }
 
-    // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, inside the open preparation, in the place of TryReplayDraw.
-    private void ExpectPointerReplay(in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput, bool vertexTable, bool pixelTable)
+    // Under a verify, inside the open preparation, in the place of TryReplayDraw: SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, or
+    // a draw checked as a repeat or a delta (CompareNextReplay), whose comparison goes to that check.
+    private void ExpectReplay(in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput, bool vertexTable, bool pixelTable)
     {
-        _pointerReplayExpected = _host.ExpectDrawReplay(in vertexInput.StageRef, in PixelStageOf(state.PixelActive, pixelInput),
+        _replayExpected = _host.ExpectDrawReplay(in vertexInput.StageRef, in PixelStageOf(state.PixelActive, pixelInput),
             state.PixelActive, vertexTable, pixelTable);
-        if (!_pointerReplayExpected)
+        if (!_replayExpected && !_comparesReplay)
         {
             _pointerVerifyMissed.Increment();
         }
     }
 
     // Right after the full path committed its bindings.
-    private void VerifyPointerReplay(in DrawState state)
+    private void VerifyReplay(in DrawState state)
     {
-        if (!_pointerReplayExpected)
+        if (!_replayExpected)
         {
             return;
         }
 
-        _pointerReplayExpected = false;
-        if (_host.CompareDrawReplay(out var compared) is { } difference)
+        _replayExpected = false;
+        var difference = _host.CompareDrawReplay(out var compared);
+        if (_comparesReplay)
+        {
+            _replayComparison = _replayComparison with { Compared = compared, Difference = difference };
+            return;
+        }
+
+        if (difference is not null)
         {
             throw _host.Fatal(
                 $"SHARPEMU_DRAW_REPLAY_POINTER_READS=verify: a draw differs from its replay: " +

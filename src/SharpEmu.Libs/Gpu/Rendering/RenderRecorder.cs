@@ -912,7 +912,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         issuedRun = false;
         _recipeToLearn = null;
         _recipeExpected = false;
-        _pointerReplayExpected = false;
+        _replayExpected = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawResourcePreparation);
         var submitId = record.SubmitId;
         var draw = record.Draw;
@@ -969,14 +969,20 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var pixelTable = false;
         var replayCandidate = meshInput is null && IsReplayCandidate(record, in state, inPlace, vertexInput, pixelInput, in emission,
             out vertexTable, out pixelTable);
-        // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify: the draw takes the full path, which is compared with its replay.
+        // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, or a draw checked as a repeat or a delta: it takes the full path, which is
+        // compared with its replay.
         var readsPointers = ReplaysPointerReads && ReadsPointers(in vertexInput.StageRef, in PixelStageOf(state.PixelActive, pixelInput));
         var verifiesPointers = readsPointers && VerifiesPointerReads;
-        var verifiesPointerReplay = replayCandidate && verifiesPointers;
-        replayCandidate &= !verifiesPointerReplay;
-        LastReplay = new ReplayOutcome(_host.CurrentItemSequence, replayCandidate, false, vertexTable, pixelTable);
+        var verifiesReplay = replayCandidate && verifiesPointers;
+        if (_comparesReplay)
+        {
+            _replayComparison = new ReplayComparison(_host.CurrentItemSequence, replayCandidate, vertexTable, pixelTable);
+            verifiesReplay = replayCandidate;
+        }
+
+        replayCandidate &= !verifiesReplay;
         // One that repeats an earlier draw instead of the last (DrawRecipes) is drawn the same way, for the same reasons.
-        var recipe = replayCandidate || verifiesPointerReplay || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
+        var recipe = replayCandidate || verifiesReplay || meshInput is not null ? null : FindRecipe(record, in state, inPlace, vertexInput, pixelInput);
         var expectedRecipe = DrawRecipes.Mode == DrawRecipes.RecipeMode.Verify || verifiesPointers ? recipe : null;
         if (expectedRecipe is not null)
         {
@@ -1058,7 +1064,6 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (replayCandidate && TryReplayDraw(record, ref state, vertexInput, pixelInput, in indexSource, in emission, in draw, vertexTable, pixelTable, recipe))
         {
             issuedRun = record.IndirectOffsets is not null;
-            LastReplay = LastReplay with { Replayed = true };
             if (readsPointers)
             {
                 _pointerReplays.Increment();
@@ -1072,9 +1077,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             ExpectRecipe(expectedRecipe, in state, vertexInput, pixelInput);
         }
 
-        if (verifiesPointerReplay)
+        if (verifiesReplay)
         {
-            ExpectPointerReplay(in state, vertexInput, pixelInput, vertexTable, pixelTable);
+            ExpectReplay(in state, vertexInput, pixelInput, vertexTable, pixelTable);
         }
 
         _replayValid = false;
@@ -1373,7 +1378,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         Span<IPreparedBindings> stages = pixelBindings is null ? [vertexBindings] : [vertexBindings, pixelBindings];
         _host.CommitBindings(GpuBindPoint.Graphics, in pipeline, stages);
         VerifyRecipe(in state);
-        VerifyPointerReplay(in state);
+        VerifyReplay(in state);
         if (indexBuffer.Size != 0)
         {
             _host.BindIndexBuffer(indexBuffer.Binding, indexBuffer.Type);
