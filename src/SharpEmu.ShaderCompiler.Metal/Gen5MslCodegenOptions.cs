@@ -253,7 +253,7 @@ public sealed record Gen5MslCodegenOptions(
     /// <summary>V_SIN_F32 and V_COS_F32 as sinpi and cospi of the operand's fraction of a turn, without tests around them, in
     /// the programs <see cref="NativeFloatEdges"/> takes the native log2 in. Over all 2^32 inputs on an M4 the results are NaN for
     /// the same ones and at most 2.2e-7 from the other form's; a sample against double precision is at most 1.3e-7 off, the
-    /// other form 2.2e-7.
+    /// other form 2.2e-7. The sine of a negative zero is a positive one.
     /// SHARPEMU_MSL_HALF_TURN_TRIG=0 reduces the operand to one turn first.</summary>
     public bool HalfTurnTrig { get; init; } = true;
 
