@@ -438,7 +438,7 @@ public static class LiveSwitches
 
     // Who makes the worker's encoder calls: 0 the worker as it goes, 1 the worker from a ring at each commit, 2 a thread of
     // their own from the ring (MetalEncodeRing). Taken where the next command buffer opens.
-    public static readonly LiveSwitch EncodeThread = Add(Count("SHARPEMU_METAL_V2_ENCODE_THREAD", unset: 0, most: 2));
+    public static readonly LiveSwitch EncodeThread = Add(Count("SHARPEMU_METAL_V2_ENCODE_THREAD", unset: 2, most: 2));
 
     // How many threads help the worker compare a large texture heap with what it last saw of it (MetalRenderHost.HeapCompare.cs);
     // 0: none.
