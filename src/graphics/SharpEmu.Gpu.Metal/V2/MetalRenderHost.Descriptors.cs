@@ -747,7 +747,10 @@ internal sealed partial class MetalRenderHost
 
         if (layout.MipStatisticsCount != 0)
         {
-            MipStatistics.WriteImageFields(shaderData, layout, info, snapshot.Images);
+            // A materialization hit keeps the T# words its entry was built with and carries this draw's enable bit and
+            // counter id in MipStatistics, so the words alone name the counter of an older report window.
+            MipStatistics.WriteImageFields(shaderData, layout, info, snapshot.Images,
+                CurrentLodCounterIds ? snapshot.MipStatistics : null);
         }
 
         // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
