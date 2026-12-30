@@ -2672,7 +2672,11 @@ public static partial class Gen5MslTranslator
                     {
                         // Each half skips the body when its own lanes are off
                         // (Gen5MslTranslator.HalfBranches.cs).
-                        condition = HalfLocalExecCondition(zero: true);
+                        condition = instruction.Opcode == "SCbranchExecz" ? HalfLocalExecCondition(zero: true) : HalfVccCondition(instruction);
+                    }
+                    else if (IsAlikeWaveBranch(instruction))
+                    {
+                        condition = HalfVccCondition(instruction);
                     }
 
                     var fallthrough = blockIndex + 1;
