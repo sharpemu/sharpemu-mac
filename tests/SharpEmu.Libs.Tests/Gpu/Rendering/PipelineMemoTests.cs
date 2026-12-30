@@ -120,6 +120,8 @@ public sealed class PipelineMemoTests : IDisposable
     [InlineData(0x4321_1235u)]
     [InlineData(0x0000_0001u)]
     [InlineData(0x3F00_0000u)]
+    // DB_STENCIL_CONTROL with every operation ADD_CLAMP.
+    [InlineData(0x0055_5555u)]
     public void EveryContextRegisterThatLeavesTheWordsAloneLeavesTheDescriptionAlone(uint value)
     {
         var (unchanged, moved) = (0, 0);

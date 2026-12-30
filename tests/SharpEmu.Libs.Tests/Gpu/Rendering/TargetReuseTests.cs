@@ -163,17 +163,24 @@ public sealed class TargetReuseTests : IDisposable
         Assert.Equal(0.75f, BitConverter.UInt32BitsToSingle(_host.BegunRenderings[^1].DepthStencilAttachment.ClearWord0));
     }
 
-    // A target the find gave another level or layer than was asked keeps what it found.
-    [Fact]
-    public void AnAdjustedTargetKeepsWhatWasFound()
+    // A target the find gave another level or size than was asked keeps what it found; verify compares the resolution itself.
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(2, 2)]
+    public void AnAdjustedTargetKeepsWhatWasFound(int mode, int acquired)
     {
+        LiveSwitches.KeepTargetsAcrossDepthState.SetNow(mode);
         _host.ResolvedAttachment = (1, 0, new GpuExtent2D(32, 32));
         var banks = DepthBanks(WriteAlways);
         Assert.Equal(2, Acquired(banks));
         var found = _host.BegunRenderings[^1];
-        Write(banks, ContextRegisterOffset.DbDepthControl, TestLess);
-        Assert.Equal(0, Acquired(banks));
-        Assert.Equal((found.Width, found.Height), (_host.BegunRenderings[^1].Width, _host.BegunRenderings[^1].Height));
+        Assert.Equal(32u, found.Width);
+        foreach (var control in new[] { TestLess, WriteLess })
+        {
+            Write(banks, ContextRegisterOffset.DbDepthControl, control);
+            Assert.Equal(acquired, Acquired(banks));
+            Assert.Equal((found.Width, found.Height), (_host.BegunRenderings[^1].Width, _host.BegunRenderings[^1].Height));
+        }
     }
 
     private void StoreAt(ulong address, bool vertex = false, bool unknown = false)
