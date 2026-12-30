@@ -12,6 +12,7 @@
 #
 #   --rounds n          how often each arm runs (default 1, with several arms 2)
 #   --loops n           passes per run (default 30; the first 14, or half of fewer, do not count: the runtime still compiles)
+#   --warm-up n         how many passes do not count instead; 0 counts all, for figures taken as the least over the passes
 #   --limit seconds     how long one run may take (default 280, at most 300): it is ended then, and counts as failed
 #   --out folder        logs, pictures and dumps (default artifacts/replays/<time>)
 #   --data-root folder  where the replay keeps its pipeline cache (default artifacts/replays/data-root)
@@ -28,7 +29,7 @@
 # game runs or somebody measures, so runs of other work may come between two of them.
 set -euo pipefail
 
-usage() { sed -n '5,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '5,29p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 [ $# -ge 1 ] || usage
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -41,6 +42,7 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
   case "$1" in
     --rounds) rounds=${2:?}; shift 2 ;;
     --loops) loops=${2:?}; shift 2 ;;
+    --warm-up) pass+=(--warm-up "${2:?}"); shift 2 ;;
     --limit) limit=${2:?}; shift 2 ;;
     --out) out=${2:?}; shift 2 ;;
     --data-root) data=${2:?}; shift 2 ;;

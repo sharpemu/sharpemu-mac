@@ -10,7 +10,7 @@ SHARPEMU_METAL_V2_PROFILE_PASSES_MIN_US=0; the second from --encoders. The norma
 encoder, so it cannot say what a program costs. Splitting changes the scheduling: these are weights, no frame times.
 
 A use is one dispatch of the frames. Over the passes that count it has a least time and a median; a program's figures are the means over its
-uses. Every number is as measured: "empty" below is what an encoder costs by itself, and is not taken off.
+uses, and its ms a frame are those of the least times. Every number is as measured: "empty" below is what an encoder costs by itself, and is not taken off.
 """
 
 import collections
@@ -105,10 +105,12 @@ def report(split, normal=None):
     table = collections.defaultdict(list)
     for (_, program, _), found in kept.items():
         table[program].append((min(found), statistics.median(found)))
-    rows = sorted(((sum(m for _, m in found) / frames / 1000, program, len(found) / frames,
+    # By the least time: what else the machine did, and a clock that was down, only ever add.
+    rows = sorted(((sum(least for least, _ in found) / frames / 1000, program, len(found) / frames,
                     statistics.mean(least for least, _ in found), statistics.mean(m for _, m in found))
                    for program, found in table.items()), reverse=True)
     whole = sum(row[0] for row in rows)
+    middle_whole = sum(m for found in table.values() for _, m in found) / frames / 1000
     single = [min(found) for key, found in kept.items() if groups.get(key) == 1]
 
     yield f"# {len(passes)} passes of {frames} frames; a frame's figures are the mean of the {frames}"
@@ -120,7 +122,7 @@ def report(split, normal=None):
     yield f"# dispatches that still share an encoder: {shared / len(passes) / frames:.1f} encoders a frame, {shared_us / len(passes) / frames / 1000:.2f} ms, in no row"
     yield (f"# encoders without a dispatch: {bare / len(passes) / frames:.1f} a frame; dispatches without a time: {untimed / len(passes) / frames:.1f} a frame; "
            f"dispatches less than half the passes have: {rare:.2f} ms a frame, in no row")
-    yield f"# sum of the rows: {whole:.2f} ms a frame, {sum(row[2] for row in rows):.0f} dispatches"
+    yield f"# sum of the rows: {whole:.2f} ms a frame by the least times, {middle_whole:.2f} by the medians, {sum(row[2] for row in rows):.0f} dispatches"
     if normal:
         ordinary = [sum(us or 0 for _, _, us in one) / run.frames / 1000 for run in logs(normal) for one in run.passes]
         yield f"# compute of a normal pass: {statistics.median(ordinary):.2f} ms a frame in the middle, {min(ordinary):.2f} at least ({len(ordinary)} passes)"

@@ -97,10 +97,13 @@ The pass profile names only the six most frequent programs of an encoder, so it 
 dispatch gets an encoder of its own (this changes the scheduling: weights, no frame times), and `replay-programs.py` makes the table:
 
 ```sh
-scripts/macos/replay-frames.sh <recording> --warm --keep-busy --loops 10 --out <split> -- SHARPEMU_METAL_V2_PROFILE_PASSES=1 \
+scripts/macos/replay-frames.sh <recording> --keep-busy --loops 8 --warm-up 0 --out <split> -- SHARPEMU_METAL_V2_PROFILE_PASSES=1 \
   SHARPEMU_METAL_V2_PROFILE_SPLIT_COMPUTE=1 SHARPEMU_METAL_V2_PROFILE_PASSES_MIN_US=0
 scripts/macos/replay-programs.py <split>
 ```
+
+A program's ms a frame are those of the least time each of its dispatches had over the passes, so all passes may count (`--warm-up 0`)
+and a run whose time was up is of use with the passes it finished.
 
 `--dump` writes the range three times: as it was recorded (`replay-start-0x<address>.bin`), and after the first and the last pass.
 

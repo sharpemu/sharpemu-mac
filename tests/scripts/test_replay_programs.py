@@ -48,12 +48,17 @@ class ReplayProgramsTests(unittest.TestCase):
         rows = [line.split() for line in text.splitlines() if line.startswith("0000")]
         self.assertEqual(rows[0], [HEAVY, "1.00", "4000.0", "4000.0", "4.000", "95.2%"])
         self.assertEqual(rows[1], [LIGHT, "20.00", "10.0", "10.0", "0.200", "4.8%"])
-        self.assertIn("sum of the rows: 4.20 ms a frame, 21 dispatches", text)
+        self.assertIn("sum of the rows: 4.20 ms a frame by the least times, 4.20 by the medians, 21 dispatches", text)
         self.assertIn("compute of a normal pass: 4.10 ms", text)
 
     def test_least_and_median_leave_the_warm_up_out(self):
         text = self.report(log([[(1, dispatch(HEAVY))], [(30, dispatch(HEAVY))], [(10, dispatch(HEAVY))], [(20, dispatch(HEAVY))]]))
         self.assertIn(f"{HEAVY}        1.00           10.0           20.0", text)
+
+    def test_the_ms_of_a_frame_leave_out_what_a_busy_machine_added(self):
+        text = self.report(log([[(us, dispatch(HEAVY))] for us in (4000, 1000, 9000)], warm=0))
+        self.assertIn("sum of the rows: 1.00 ms a frame by the least times, 4.00 by the medians", text)
+        self.assertIn("1000.0         4000.0      1.000", text)
 
     def test_a_run_that_was_ended_counts_with_the_passes_it_finished(self):
         one, frames = [(10, dispatch(HEAVY))], 2
@@ -72,7 +77,7 @@ class ReplayProgramsTests(unittest.TestCase):
         self.assertIn("share an encoder: 1.0 encoders a frame, 1.00 ms", text)
         self.assertIn("without a dispatch: 1.0 a frame; dispatches without a time: 1.0 a frame", text)
         self.assertNotIn(f"\n{LIGHT}", text)
-        self.assertIn("sum of the rows: 0.01 ms a frame, 1 dispatches", text)
+        self.assertIn("sum of the rows: 0.01 ms a frame by the least times, 0.01 by the medians, 1 dispatches", text)
 
 
 if __name__ == "__main__":
