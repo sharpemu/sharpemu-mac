@@ -1844,7 +1844,7 @@ public static partial class Gen5MslTranslator
                         $"({dynamicOffset} + {FormatUInt(unchecked((uint)control.ImmediateOffsetBytes + ((uint)component * sizeof(uint))))})");
                     // Snapshot the V# before the first destination store: SDATA may overlap SBASE.
                     deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
-                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: false);
+                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: PerLaneScalars(instruction.Pc));
                 }
                 else if (entry.Kind == MemoryResourceKind.ScalarBuffer &&
                          TryScalarBufferRun(component, out var run))
