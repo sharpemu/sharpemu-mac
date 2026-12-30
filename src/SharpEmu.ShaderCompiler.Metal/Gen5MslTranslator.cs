@@ -1262,6 +1262,7 @@ public static partial class Gen5MslTranslator
                     "wave_slot_prelude", ("poll_limit", PairBarrierSpinLimit.ToString(CultureInfo.InvariantCulture))));
             }
 
+            AppendDeviceDwords(source);
             AppendGcnSplitFormats(source);
             EmitHeapFunctions(source);
 

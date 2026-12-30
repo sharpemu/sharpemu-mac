@@ -29,9 +29,10 @@ public sealed class Gen5MslDeviceBufferTests
             ScalarLoad(8, baseRegister: 4, destination: 8, count: 4),
             End(16));
 
-        // The four dwords of the buffer load come on top of the scalar load's own four.
-        const string call = "sharpemu_load_device_dword(sharpemu_ranges";
-        Assert.Equal(CountOccurrences(withoutBufferLoad, call) + 4, CountOccurrences(source, call));
+        // The four dwords of the buffer load share one test and one lookup.
+        const string call = "= sharpemu_load_device_element<4>(sharpemu_ranges";
+        Assert.Equal(0, CountOccurrences(withoutBufferLoad, call));
+        Assert.Equal(1, CountOccurrences(source, call));
     }
 
     [Fact]
@@ -177,7 +178,6 @@ public sealed class Gen5MslDeviceBufferTests
     }
 
     [Theory]
-    [InlineData("BufferLoadDwordx3", 3u, "sharpemu_load_device_dword(sharpemu_ranges")]
     [InlineData("BufferStoreDwordx3", 3u, "sharpemu_store_device_dword(sharpemu_ranges")]
     [InlineData("BufferStoreDwordx4", 4u, "sharpemu_store_device_dword(sharpemu_ranges")]
     [InlineData("BufferStoreByte", 1u, "sharpemu_store_device_bytes(sharpemu_ranges")]

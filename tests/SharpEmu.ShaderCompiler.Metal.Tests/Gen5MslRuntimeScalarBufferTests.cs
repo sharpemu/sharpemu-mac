@@ -41,9 +41,9 @@ public sealed class Gen5MslRuntimeScalarBufferTests
         var source = CompileOrThrow(count: 16);
 
         // Counted by the call form the translator emits, so the prelude's own uses
-        // of the helper are not mistaken for the loads under test.
-        Assert.Equal(16, CountOccurrences(source, "sharpemu_load_device_dword(sharpemu_ranges"));
-        for (var component = 0u; component < 16; component++)
+        // of the helper are not mistaken for the loads under test. Four dwords a call.
+        Assert.Equal(4, CountOccurrences(source, "= sharpemu_load_device_dwords<4>(sharpemu_ranges"));
+        for (var component = 0u; component < 16; component += 4)
         {
             // The offsets are the translator's own literal spelling: small values decimal,
             // the rest hexadecimal.

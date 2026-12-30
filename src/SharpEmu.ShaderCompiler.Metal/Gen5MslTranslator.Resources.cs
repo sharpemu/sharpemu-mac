@@ -1604,6 +1604,17 @@ public static partial class Gen5MslTranslator
                     return true;
                 }
 
+                if (control.DwordCount is 2 or 3 or 4 && !control.SplitDescriptorFormat && SharesDeviceLoadTests(control.Glc))
+                {
+                    var dwords = DeviceElementDwords(descriptor, descriptorWord3, recordIndex, records, soffset, indexStride, placedAddress.Base, control.DwordCount);
+                    for (uint index = 0; index < control.DwordCount; index++)
+                    {
+                        StoreVector(control.VectorData + index, $"{dwords}[{index}]");
+                    }
+
+                    return true;
+                }
+
                 for (uint index = 0; index < control.DwordCount; index++)
                 {
                     StoreVector(control.VectorData + index, DeviceDescriptorWord(descriptor, byteOffset.At(index * sizeof(uint)), control.Glc, perLane: true));
@@ -1859,12 +1870,29 @@ public static partial class Gen5MslTranslator
                         return false;
                     }
 
-                    var descriptorOffset = Temp(
-                        "uint",
-                        $"({dynamicOffset} + {FormatUInt(unchecked((uint)control.ImmediateOffsetBytes + ((uint)component * sizeof(uint))))})");
-                    // Snapshot the V# before the first destination store: SDATA may overlap SBASE.
-                    deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
-                    value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: PerLaneScalars(instruction.Pc));
+                    // Four dwords of the load at a time share their range test and lookup (Gen5MslTranslator.SharedLoads.cs).
+                    var sharesRun = TryDeviceDwordRun(instruction, component, control.Glc, out var deviceRun);
+                    if (sharesRun && component != deviceRun.First)
+                    {
+                        value = Temp("uint", $"{scalarRun}[{component - deviceRun.First}]");
+                    }
+                    else
+                    {
+                        var descriptorOffset = Temp(
+                            "uint",
+                            $"({dynamicOffset} + {FormatUInt(unchecked((uint)control.ImmediateOffsetBytes + ((uint)component * sizeof(uint))))})");
+                        // Snapshot the V# before the first destination store: SDATA may overlap SBASE.
+                        deviceDescriptor ??= DeviceDescriptorBounds(instruction.Sources[0].Value);
+                        if (sharesRun)
+                        {
+                            scalarRun = DeviceDescriptorDwords(deviceDescriptor.Value, descriptorOffset, deviceRun.Count, perLane: PerLaneScalars(instruction.Pc));
+                            value = Temp("uint", $"{scalarRun}[0]");
+                        }
+                        else
+                        {
+                            value = DeviceDescriptorWord(deviceDescriptor.Value, descriptorOffset, control.Glc, perLane: PerLaneScalars(instruction.Pc));
+                        }
+                    }
                 }
                 else if (entry.Kind == MemoryResourceKind.ScalarBuffer &&
                          TryScalarBufferRun(component, out var run))
