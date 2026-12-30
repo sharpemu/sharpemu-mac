@@ -89,7 +89,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
     }
 
     private static ShaderCompileRequest Request(uint[] words, bool bindlessHeap, out ResourceSnapshot snapshot, uint tableBytes = Entries * 32,
-        uint imageType = Type2DArray)
+        uint imageType = Type2DArray, ShaderStage stage = ShaderStage.Compute)
     {
         var guest = Guest(tableBytes, imageType);
         bool Read(ulong address, out uint word)
@@ -101,7 +101,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         }
 
         var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("bindless-heap", words, 0, 0));
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x4845_4150, 0, UserDataCount, bindlessHeap: bindlessHeap);
+        var plan = ShaderResourcePlan.Extract(program, stage, 0x4845_4150, 0, UserDataCount, bindlessHeap: bindlessHeap);
         var userData = new uint[UserDataCount];
         userData[0] = (uint)ResourceBlock;
         snapshot = new ResourceSnapshot();
@@ -111,7 +111,12 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, UserDataCount),
             false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
-        return new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32, LocalSizeX = Lanes };
+        return new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 32,
+            LocalSizeX = stage == ShaderStage.Compute ? (uint)Lanes : 1u,
+            PixelGuestWave32 = stage == ShaderStage.Pixel,
+        };
     }
 
     [Fact]
@@ -622,5 +627,68 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
 
             AssertMarks(feedback, BindlessHeap.SamplerSlot, keys.Select(ElementOf), pass);
         }
+    }
+
+    // The sample in a loop that can run once (Gen5OnePassWaterfallAnalysis), its level that of the quad: v4 = the lane's number,
+    // s6 = s20 = exec, then a pass for each key: v_readfirstlane, v_cmpx_eq, the T# at key * 32, image_sample, s20 less the pass's
+    // lanes, exec = s20, s_cbranch_scc1; exec = s6.
+    private static uint[] QuadLevelSample() =>
+    [
+        .. Patch(Sample, (15, 0x7E080D00))[..19], 0xBE86037E, 0xBE94037E, 0x7EC8050B, 0x7DA41664, 0x8F648564, 0xF42C0304, 0xC8000000, 0xBF8CC07F,
+        0xF0800F28, 0x00E31404, 0x8A147E14, 0xBEFE0314, 0xBF85FFF5, 0xBEFE0306, .. Sample[35..],
+    ];
+
+    // Lanes of a quad that find a null texture leave the others. The level is the quad's all the same: neighbours are four texels and
+    // more apart, so it is the last one, where a derivative without the lanes that left would be zero and give the first.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AQuadsLevelDoesNotDependOnWhichLanesHaveATexture(bool onePass)
+    {
+        if (!DeviceGate()) return;
+
+        var request = Request(QuadLevelSample(), bindlessHeap: true, out var snapshot);
+        var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
+        byte[] Level(int texture, int level, int texels) =>
+            [.. Enumerable.Range(0, texels * 2 * 4).SelectMany(index => BitConverter.GetBytes(BitConverter.UInt32BitsToSingle(Texel(texture + level * 100, index % 4))))];
+        var textures = Enumerable.Range(0, 64)
+            .Select(texture => MetalNative.CreateFloatTexture(3, 4, 4, 2, 1, [Level(texture, 0, 16), Level(texture, 1, 4), Level(texture, 2, 1)]))
+            .ToArray();
+        int TextureOf(int record) => record % 7 == 3 ? -1 : record * 37 % 64;
+        var elements = new byte[BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * 8];
+        for (var record = 0; record < Entries; record++)
+            SetElement(elements, slot, First + (uint)record, TextureOf(record) < 0 ? 0 : textures[TextureOf(record)]);
+
+        var options = new Gen5MslCodegenOptions { HeapHelperThreshold = 0, OnePassWaterfalls = onePass };
+        var nullArray = LayeredTexture(MetalNative.PixelFormatRgba32Float, new uint[4]);
+        foreach (var (pass, (keys, result, _)) in Run(request, snapshot, elements, textures, [], options, nullArray, null).Index())
+        {
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                var texture = keys[lane] < Entries ? TextureOf(keys[lane]) : -1;
+                AssertLane(result, pass, lane, keys[lane],
+                    texture < 0 ? new uint[4] : [.. Enumerable.Range(0, 4).Select(component => Texel(texture + 200, component))]);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(ShaderStage.Compute, "simd_shuffle(")]
+    [InlineData(ShaderStage.Pixel, "dfdx(")]
+    public void AQuadsDerivativeIsTakenBeforeTheLanesPart(ShaderStage stage, string derivative)
+    {
+        var request = Request(QuadLevelSample(), bindlessHeap: true, out _, stage: stage);
+        string Body(bool onePass)
+        {
+            Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error,
+                new Gen5MslCodegenOptions { HeapHelperThreshold = 0, OnePassWaterfalls = onePass }), error);
+            return shader!.Source[shader.Source.IndexOf($" {shader.EntryPoint}(", StringComparison.Ordinal)..];
+        }
+
+        var source = Body(onePass: true);
+        var branch = source.IndexOf("].texture;", StringComparison.Ordinal);
+        Assert.InRange(source.IndexOf(derivative, StringComparison.Ordinal), 0, branch);
+        Assert.True(source.IndexOf("gradient2d(", StringComparison.Ordinal) > branch);
+        Assert.Equal(stage == ShaderStage.Compute, Body(onePass: false).Contains("gradient2d(", StringComparison.Ordinal));
     }
 }

@@ -348,9 +348,11 @@ public static partial class Gen5MslTranslator
         // ComputeQuadGradients does. A quad never crosses the halves of a wave64. The registers of a lane that is off
         // in EXEC still count, as on the hardware; one that was never launched has none, and its difference is zero.
         // A bias scales both differences by 2^bias, as for the derivatives an instruction gives.
-        private (string X, string Y) LaneQuadGradients(string coordinates, MslImageClass imageClass, string? bias)
+        private (string X, string Y) LaneQuadGradients(string coordinates, MslImageClass imageClass, string? bias) =>
+            LaneQuadGradients(coordinates, imageClass.SpatialComponents == 1 ? "float" : imageClass.FloatCoordinateType, bias);
+
+        private (string X, string Y) LaneQuadGradients(string coordinates, string type, string? bias)
         {
-            var type = imageClass.SpatialComponents == 1 ? "float" : imageClass.FloatCoordinateType;
             var first = Temp("uint", "sharpemu_lane & 28u");
             var launched = Temp("uint", $"sharpemu_ballot(true) >> {first}");
             var origin = Temp(type, $"simd_shuffle({coordinates}, (ushort)(({launched} & 1u) != 0u ? {first} : (sharpemu_lane & 31u)))");
@@ -498,7 +500,21 @@ public static partial class Gen5MslTranslator
             var coordinates = SampleCoordinates(image, address, imageClass);
             var layerArgument = SampleLayerArgument(image, address, imageClass, texture);
             var fromLanes = TakesLevelFromLanes(flags) && !unorm;
-            if (fromLanes)
+            if (_quadGradients is { } quad && !unorm)
+            {
+                // In a fragment function the bias has the sampler's in it already.
+                fromLanes = true;
+                hasGradients = true;
+                var axes = spatialComponents switch { 1 => ".x", 2 => ".xy", _ => string.Empty };
+                var raise = samplerBias is null || _stage == Gen5MslStage.Pixel
+                    ? hasBias ? bias : null
+                    : hasBias ? $"{bias} + {samplerBias}" : samplerBias;
+                var scale = raise is null ? string.Empty : $" * {Temp("float", $"metal::exp2({raise})")}";
+                var type = spatialComponents == 1 ? "float" : imageClass.FloatCoordinateType;
+                gradientX = Temp(type, $"{quad.X}{axes}{scale}");
+                gradientY = Temp(type, $"{quad.Y}{axes}{scale}");
+            }
+            else if (fromLanes)
             {
                 var levelBias = samplerBias is null ? hasBias ? bias : null : hasBias ? $"{bias} + {samplerBias}" : samplerBias;
                 (gradientX, gradientY) = LaneQuadGradients(coordinates, imageClass, levelBias);
@@ -592,10 +608,10 @@ public static partial class Gen5MslTranslator
                 // fragment function the one the sampler picks for the coordinates.
                 var foldLevel = explicitLod && !useGradients
                     ? lod
-                    : _stage == Gen5MslStage.Pixel && imageClass.SupportsSampleLod
-                        ? Temp("float", $"{texture}.calculate_clamped_lod({samplerName}, {(spatialComponents == 1 ? $"float2({coordinates}, 0.5f)" : coordinates)})")
-                        : fromLanes && imageClass.SupportsSampleLod
-                            ? GradientLod(texture, imageClass, gradientX, gradientY)
+                    : fromLanes && imageClass.SupportsSampleLod
+                        ? GradientLod(texture, imageClass, gradientX, gradientY)
+                        : _stage == Gen5MslStage.Pixel && imageClass.SupportsSampleLod
+                            ? Temp("float", $"{texture}.calculate_clamped_lod({samplerName}, {(spatialComponents == 1 ? $"float2({coordinates}, 0.5f)" : coordinates)})")
                             : "0.0f";
                 (coordinates, var nativeOffset) = SplitSampleOffset(
                     coordinates, offset, imageClass, texture, NearestMip(foldLevel, texture));

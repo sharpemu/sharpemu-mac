@@ -369,6 +369,11 @@ public sealed record Gen5MslCodegenOptions(
     /// to it. SHARPEMU_MSL_MOVREL_SELECTS=0 leaves such a move unbounded.</summary>
     public bool SelectedRelativeMoves { get; init; } = true;
 
+    /// <summary>A waterfall loop, which goes round once for each descriptor or register index the lanes hold, runs once with
+    /// each lane's own (<see cref="Ir.Gen5OnePassWaterfallAnalysis"/>, Gen5MslTranslator.OnePassWaterfalls.cs).
+    /// SHARPEMU_MSL_ONE_PASS_WATERFALLS=0 keeps the loops.</summary>
+    public bool OnePassWaterfalls { get; init; } = true;
+
     /// <summary>The unobserved-write elision for every stage but multi-wave mesh shaders.
     /// The analysis follows lanes, not simdgroups: a value an inactive lane never reads
     /// back after EXEC widens is dead in that lane whether the guest wave is one Apple
@@ -697,6 +702,7 @@ public sealed record Gen5MslCodegenOptions(
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
         NestedMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_NESTED") != "0",
         ExactLaneUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_EXACT") != "0",
+        OnePassWaterfalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ONE_PASS_WATERFALLS") != "0",
         SelectedRelativeMoves = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MOVREL_SELECTS") != "0",
         SpilledMaskUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_SPILLED") != "0",
         GeometryOutputCapacity = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GEOMETRY_CAPACITY") == "1",

@@ -243,7 +243,7 @@ public static partial class Gen5MslTranslator
 
                     result.Append(text, cursor, at - cursor);
                     result.Append(isRead
-                        ? ExpandRead(arguments[0], arguments[1])
+                        ? arguments.Length == 3 ? ExpandLaneRead(arguments[0], arguments[1]) : ExpandRead(arguments[0], arguments[1])
                         : ExpandWrite(arguments[0], arguments[1]));
                     cursor = end;
                 }
@@ -292,6 +292,51 @@ public static partial class Gen5MslTranslator
                 }
 
                 return statements.Append($" default: {target} = v{Vectors.Min}; break; }}").ToString();
+            }
+
+            /// <summary><see cref="ExpandRead"/> where each lane has a register number of its own (a waterfall loop run once,
+            /// Gen5MslTranslator.OnePassWaterfalls.cs). A switch would run the arm of every number the lanes hold, one after the
+            /// other; a tree of selects costs a compare for each halving of the file and reads the same register for every
+            /// number.</summary>
+            private string ExpandLaneRead(string target, string index)
+            {
+                if (VectorArray || Vectors.Count == 0)
+                {
+                    return ExpandRead(target, index);
+                }
+
+                // Where a register starts to answer, in order: each named one its own number, the numbers between them the rest.
+                var other = FarVectors ? $"({FarVectorsUsed} ? {FarVectorFile}[{index}] : 0u)" : $"v{Vectors.Min}";
+                var answers = new List<(uint From, string Value)>();
+                var next = 0u;
+                foreach (var register in Vectors)
+                {
+                    if (register != next)
+                    {
+                        answers.Add((next, other));
+                    }
+
+                    answers.Add((register, $"v{register}"));
+                    next = register + 1;
+                }
+
+                if (next < VectorRegisterFileCount)
+                {
+                    answers.Add((next, other));
+                }
+
+                return $"{target} = {Choose(0, answers.Count)};";
+
+                string Choose(int first, int end)
+                {
+                    if (end - first == 1)
+                    {
+                        return answers[first].Value;
+                    }
+
+                    var middle = (first + end) / 2;
+                    return $"({index} < {answers[middle].From}u ? {Choose(first, middle)} : {Choose(middle, end)})";
+                }
             }
 
             private string ExpandWrite(string index, string value)

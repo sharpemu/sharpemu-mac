@@ -16,6 +16,14 @@ public static class Gen5ScalarUseAnalysis
         return instruction.Control is ShaderCallEntryControl call ? writes | Pair(call.ReturnRegister) : writes;
     }
 
+    /// <summary>The SGPRs an instruction writes whatever happens: not those of a relative or conditional move, and one
+    /// register for a mask a vector instruction writes, which a 32-lane wave does not pair.</summary>
+    public static UInt128 CertainWrites(Gen5ShaderInstruction instruction) =>
+        instruction.Opcode.StartsWith("SMovrel", StringComparison.Ordinal) || instruction.Opcode.StartsWith("SCmov", StringComparison.Ordinal)
+            ? 0 : Gen5LaneObservationAnalysis.ScalarWrites(instruction, singleWrites: true);
+
+    private const uint M0 = 124;
+
     /// <summary>The bits of an SGPR pair.</summary>
     public static UInt128 Pair(uint register) => register < 127 ? new UInt128(0, 3) << (int)register : 0;
 
@@ -23,8 +31,13 @@ public static class Gen5ScalarUseAnalysis
     /// not known.</summary>
     /// <param name="uses">The SGPRs an instruction uses, of the uses that count.</param>
     /// <param name="atEntry">The SGPRs whose value at entry may reach a use.</param>
+    /// <param name="kills">The SGPRs an instruction writes for certain, where a register wrongly taken as written would hide
+    /// a use (<see cref="CertainWrites"/>); null takes every register it may write.</param>
+    /// <param name="throughCopies">Whether an S_MOV_B32 uses its source only where its result may reach a use: a register saved
+    /// around other work and never read again is not used.</param>
     public static UInt128[]? LiveAfter(
-        IReadOnlyList<Gen5ShaderInstruction> instructions, Func<Gen5ShaderInstruction, UInt128> uses, out UInt128 atEntry)
+        IReadOnlyList<Gen5ShaderInstruction> instructions, Func<Gen5ShaderInstruction, UInt128> uses, out UInt128 atEntry,
+        Func<Gen5ShaderInstruction, UInt128>? kills = null, bool throughCopies = false)
     {
         atEntry = 0;
         if (instructions.Count == 0 || Gen5VectorObservationAnalysis.BuildSuccessors(instructions) is not { } successors)
@@ -34,11 +47,14 @@ public static class Gen5ScalarUseAnalysis
 
         var generated = new UInt128[instructions.Count];
         var killed = new UInt128[instructions.Count];
+        var copied = new UInt128[instructions.Count];
         for (var index = 0; index < instructions.Count; index++)
         {
             generated[index] = uses(instructions[index]);
+            copied[index] = throughCopies ? CopyTarget(instructions[index]) : 0;
             // A relative move writes one register of many: it ends no value for certain.
-            killed[index] = instructions[index].Opcode.StartsWith("SMovrel", StringComparison.Ordinal) ? 0 : Writes(instructions[index]);
+            killed[index] = kills is not null ? kills(instructions[index])
+                : instructions[index].Opcode.StartsWith("SMovrel", StringComparison.Ordinal) ? 0 : Writes(instructions[index]);
         }
 
         var after = new UInt128[instructions.Count];
@@ -56,7 +72,7 @@ public static class Gen5ScalarUseAnalysis
                 }
 
                 after[index] = live;
-                live = (live & ~killed[index]) | generated[index];
+                live = Before(live, generated[index], killed[index], copied[index]);
                 if (live != before[index])
                 {
                     before[index] = live;
@@ -68,4 +84,17 @@ public static class Gen5ScalarUseAnalysis
         atEntry = before[0];
         return after;
     }
+
+    /// <summary>The SGPRs whose value right before an instruction may reach a use, from those right after it: one step of
+    /// <see cref="LiveAfter"/> with <see cref="CertainWrites"/> and through copies.</summary>
+    public static UInt128 LiveBefore(Gen5ShaderInstruction instruction, UInt128 after, Func<Gen5ShaderInstruction, UInt128> uses) =>
+        Before(after, uses(instruction), CertainWrites(instruction), CopyTarget(instruction));
+
+    private static UInt128 Before(UInt128 after, UInt128 generated, UInt128 killed, UInt128 copied) =>
+        (after & ~killed) | (copied != 0 && (after & copied) == 0 ? 0 : generated);
+
+    /// <summary>The SGPR or M0 a plain copy writes; none for a write of EXEC or VCC, which others read unnamed.</summary>
+    private static UInt128 CopyTarget(Gen5ShaderInstruction instruction) =>
+        instruction is { Opcode: "SMovB32", Destinations: [{ Kind: Gen5OperandKind.ScalarRegister, Value: < 106 or M0 } target] }
+            ? UInt128.One << (int)target.Value : 0;
 }

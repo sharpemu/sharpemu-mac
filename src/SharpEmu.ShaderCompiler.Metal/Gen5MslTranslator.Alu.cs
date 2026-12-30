@@ -980,7 +980,9 @@ public static partial class Gen5MslTranslator
                     // switch on the register number (see Gen5MslTranslator.Registers).
                     value = $"t{_nextTemp++}";
                     Line($"uint {value};");
-                    Line($"{DynamicVectorRead}({value}, {sourceIndex});");
+                    Line(PerLaneScalars(instruction.Pc)
+                        ? $"{DynamicVectorRead}({value}, {sourceIndex}, lane);"
+                        : $"{DynamicVectorRead}({value}, {sourceIndex});");
                 }
                 else
                 {

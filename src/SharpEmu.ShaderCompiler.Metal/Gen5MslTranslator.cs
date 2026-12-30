@@ -2604,6 +2604,7 @@ public static partial class Gen5MslTranslator
                     !IsUnobservedAluInstruction(instruction) &&
                     !(!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1])) &&
                     !IsWaveScanInstruction(instruction) &&
+                    !IsWaterfallInstruction(instruction) &&
                     waveReductions?.ContainsKey(index) != true;
                 if (!inExecRun)
                 {
@@ -2726,7 +2727,12 @@ public static partial class Gen5MslTranslator
                         return false;
                     }
 
-                    if (IsHalfLocalLoopBlock(blockIndex) && instruction.Opcode is "SCbranchExecz" or "SCbranchExecnz")
+                    if (IsUntakenWaterfallBranch(instruction))
+                    {
+                        // One pass ran every lane (Gen5MslTranslator.OnePassWaterfalls.cs).
+                        condition = "false";
+                    }
+                    else if (IsHalfLocalLoopBlock(blockIndex) && instruction.Opcode is "SCbranchExecz" or "SCbranchExecnz")
                     {
                         // Each half leaves the loop when its own lanes are done
                         // (Gen5MslTranslator.GroupWaves.cs).
@@ -2808,6 +2814,15 @@ public static partial class Gen5MslTranslator
                 {
                     BeginInstruction(instruction);
                     EmitWaveScanInstruction(instruction);
+                }
+                else if (IsWaterfallInstruction(instruction))
+                {
+                    BeginInstruction(instruction);
+                    if (!TryEmitWaterfallInstruction(instruction, out error))
+                    {
+                        error = $"pc=0x{instruction.Pc:X4} {instruction.Opcode}: {error}";
+                        return false;
+                    }
                 }
                 else if (!isTerminator && CanFuseWave64ReadLanes(instruction, instructions[index + 1]))
                 {
