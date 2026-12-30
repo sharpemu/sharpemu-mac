@@ -191,9 +191,18 @@ public sealed partial class DsDrawCostBenchTests
         for (var arm = 0; arm < arms.Length; arm++)
         {
             Output.WriteLine($"Shaders, {string.Join("+", switches.Select(static entry => entry.Name))} {arms[arm]}: " +
-                $"instructions {At(instructions[arm], 2):F0}, cycles {At(cycles[arm], 2):F0}, thread cpu median {At(cpu[arm], 2):F3} us/draw, p25 {At(cpu[arm], 1):F3}; " +
+                $"instructions {At(instructions[arm], 2):F0} (p25 {At(instructions[arm], 1):F0}), cycles {At(cycles[arm], 2):F0}, thread cpu median {At(cpu[arm], 2):F3} us/draw, p25 {At(cpu[arm], 1):F3}; " +
                 $"{allocated[arm] / (double)(cpu[arm].Count * draws):F1} B/draw; checksum {checksums[arm]:X16}; per round " +
                 string.Join(" ", reports[arm].Where(static pair => pair.Value != 0).Select(pair => $"{pair.Key}={pair.Value / (double)cpu[arm].Count:F1}")));
+        }
+
+        if (arms.Length == 2)
+        {
+            // Each round against the one beside it: what the two arms share (load, clock, tiering) drops out.
+            var pairs = instructions[0].Zip(instructions[1], static (off, on) => on - off).ToList();
+            var times = cpu[0].Zip(cpu[1], static (off, on) => on - off).ToList();
+            Output.WriteLine($"on less off, by pairs of rounds: instructions median {At(pairs, 2):F0} (p25 {At(pairs, 1):F0}, p75 {At(pairs, 3):F0}), " +
+                $"thread cpu median {At(times, 2):F3} us/draw (p25 {At(times, 1):F3}, p75 {At(times, 3):F3})");
         }
 
         Output.WriteLine($"{coloured} target words and {storedWords} stored words are not 0");

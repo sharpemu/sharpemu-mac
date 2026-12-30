@@ -105,6 +105,9 @@ public sealed class PipelineMemoTests : IDisposable
         context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, stencilBase: StencilBase);
         // Stencil, depth and depth bounds tests, depth writes, both faces.
         RegisterWriteTable.WriteContextEntry(banks, ContextRegisterOffset.DbDepthControl, 0x0070_07FF, 0);
+        // Both faces write the stencil: with a write mask of zero the operations have no effect and are not resolved.
+        RegisterWriteTable.WriteContextEntry(banks, ContextRegisterOffset.DbStencilRefMask, 0x01FF_FF01, 0);
+        RegisterWriteTable.WriteContextEntry(banks, ContextRegisterOffset.DbStencilRefMaskBack, 0x01FF_FF01, 0);
         for (var slot = 0; slot < 2; slot++)
         {
             context.BlendControls[slot] = new BlendRegisters { Enable = true, ColorSourceFactor = 4, ColorDestinationFactor = 5 };
@@ -152,6 +155,22 @@ public sealed class PipelineMemoTests : IDisposable
 
         Assert.True(unchanged > 0x300, $"Only {unchanged} registers left the words alone.");
         Assert.True(moved > 0, "No register moved the words.");
+    }
+
+    // The full state is what it says: a register that is read only under a test nobody turned on would prove nothing.
+    [Fact]
+    public void TheFullStateTestsAndWritesTheStencilOnBothFaces()
+    {
+        var banks = FullBanks();
+        RegisterWriteTable.WriteContextEntry(banks, ContextRegisterOffset.DbStencilControl, 0x0055_5555, 0);
+        var state = DepthTargetResolver.Resolve(banks.Context, Formats, Fatal)!.Value.State;
+        Assert.True(state.StencilTestEnabled && state.DepthBoundsTestEnabled && state.DepthTestEnabled && state.DepthWriteEnabled);
+        Assert.NotEqual(StencilOperations.Default, state.FrontOperations);
+        Assert.NotEqual(StencilOperations.Default, state.BackOperations);
+        var before = new Inputs { Banks = FullBanks() }.Describe();
+        var after = new Inputs { Banks = banks }.Describe();
+        Assert.False(before.Key.Equals(after.Key));
+        Assert.False(before.Words.Same(in after.Words));
     }
 
     public static TheoryData<string> OtherInputs() => new()
