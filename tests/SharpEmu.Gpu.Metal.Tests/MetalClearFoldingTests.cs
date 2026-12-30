@@ -289,8 +289,26 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
         // Off unless a test sets it: guest [Start, End) moved to backing bytes Delta further on, as a remap would.
         public (ulong Start, ulong End, ulong Delta) Remap { get; set; }
 
+        // Off unless a test sets it: guest [Start, End) not mapped at all.
+        public (ulong Start, ulong End) Unmapped { get; set; }
+
+        // What the views are published as, none unless a test sets it: a test that changes the mapping publishes another.
+        public object? Snapshot { get; set; }
+        public object? BackingAliasSnapshot => Snapshot;
+        public long Resolved { get; private set; }
+        public long Asked { get; private set; }
+
+        private bool IsUnmapped(ulong address, ulong size) => address < Unmapped.End && address + size > Unmapped.Start;
+
         public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
         {
+            Resolved++;
+            if (IsUnmapped(address, size))
+            {
+                alias = 0;
+                return false;
+            }
+
             var crossesView = ViewBoundary != 0 && address < ViewBoundary && address + size > ViewBoundary;
             alias = Contains(address, size) && !crossesView ? (ulong)_block + (address - GuestBase) : 0;
             if (alias != 0 && address >= Remap.Start && address + size <= Remap.End)
@@ -319,7 +337,11 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
             return true;
         }
 
-        public bool CanRead(ulong address, ulong size) => Contains(address, size);
+        public bool CanRead(ulong address, ulong size)
+        {
+            Asked++;
+            return Contains(address, size) && !IsUnmapped(address, size);
+        }
     }
 
     private sealed class Rig : IDisposable
@@ -328,6 +350,7 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
         private readonly AddressSpace _space = new();
         private readonly PageGuard _pages;
         private readonly Backing _backing = new();
+        private readonly MetalGpuWorkerRelay _relay = new(static () => { });
 
         // granuleMegabytes: windows of that many MiB (SHARPEMU_METAL_V2_GRANULE_MB) instead of one over the whole
         // backing, so a range can cross a window edge; tests in this assembly do not run in parallel.
@@ -344,7 +367,7 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
 
             try
             {
-                Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, new MetalGpuWorkerRelay(static () => { }));
+                Host = new MetalRenderHost(device, _queue, _backing, _backing, _pages, _relay);
             }
             finally
             {
@@ -359,6 +382,15 @@ public sealed unsafe partial class MetalClearFoldingTests(ITestOutputHelper outp
         public ulong ViewBoundary { set => _backing.ViewBoundary = value; }
 
         public (ulong Start, ulong End, ulong Delta) Remap { set => _backing.Remap = value; }
+
+        public (ulong Start, ulong End) Unmapped { set => _backing.Unmapped = value; }
+
+        public object? Snapshot { set => _backing.Snapshot = value; }
+
+        public (long Resolved, long Asked) MappingQueries => (_backing.Resolved, _backing.Asked);
+
+        // The calling thread records from here on, as the GPU worker does.
+        public void BindWorker() => _relay.BindCurrentThread();
 
         public static ImageRequest Request(ulong address, ImageRole role, uint layers = 1)
         {

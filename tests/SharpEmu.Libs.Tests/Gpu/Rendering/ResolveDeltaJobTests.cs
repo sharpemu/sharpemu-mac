@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Text.RegularExpressions;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -111,6 +112,62 @@ public sealed class ResolveDeltaJobTests : IDisposable
             // Nor is it a base.
             MoveUserData();
             Assert.Equal(-1, Draw().DeltaOf);
+        }
+    }
+
+    // Each non-indexed indirect draw reads its counts from its own record. The record gives the counts alone: the programs are
+    // resolved from the registers, so the draw is the delta of the one before it (SHARPEMU_RESOLVE_DELTA_RECORDS).
+    [Fact]
+    public void ADrawWithAnotherCountsRecordIsADelta()
+    {
+        _pipelines.Delta = (_, last) =>
+        {
+            Assert.Same(_pipelines.Graphics, last.Programs);
+            return _delta;
+        };
+        var first = Draw(indexed: false, counts: 0x1000);
+        Idle();
+        MoveUserData();
+        var second = Draw(indexed: false, counts: 0x2000);
+        Idle();
+        Assert.Equal(first.Index, second.DeltaOf);
+        Assert.Same(_delta, second.Programs);
+        Assert.Equal(first.Inputs, second.Inputs);
+        Assert.Equal(1, Resolutions);
+        AssertReport(ResolveDelta.TakeReport(), ("marked", 1), ("taken", 1), ("counts_address", 0));
+    }
+
+    // A draw with a record and one without are two kinds of draw, whichever comes first.
+    [Theory]
+    [InlineData(0x1000ul, 0ul)]
+    [InlineData(0ul, 0x1000ul)]
+    public void ADrawWithARecordAndOneWithoutAreNoDelta(ulong first, ulong second)
+    {
+        Draw(indexed: false, counts: first);
+        MoveUserData();
+        Assert.Equal(-1, Draw(indexed: false, counts: second).DeltaOf);
+        AssertReport(ResolveDelta.TakeReport(), ("marked", 0), ("first", 1), ("counts_address", 1));
+    }
+
+    // SHARPEMU_RESOLVE_DELTA_RECORDS=0: as before it, only a draw with the record of the one before is its delta.
+    [Fact]
+    public void WithTheRecordsSwitchOffAnotherRecordIsNoDelta()
+    {
+        var records = LiveSwitches.ResolveDeltaRecords.Value;
+        LiveSwitches.ResolveDeltaRecords.SetNow(0);
+        try
+        {
+            Draw(indexed: false, counts: 0x1000);
+            MoveUserData();
+            Assert.Equal(-1, Draw(indexed: false, counts: 0x2000).DeltaOf);
+            MoveUserData();
+            Assert.NotEqual(-1, Draw(indexed: false, counts: 0x2000).DeltaOf);
+            Idle();
+            AssertReport(ResolveDelta.TakeReport(), ("marked", 1), ("first", 1), ("counts_address", 1));
+        }
+        finally
+        {
+            LiveSwitches.ResolveDeltaRecords.SetNow(records);
         }
     }
 

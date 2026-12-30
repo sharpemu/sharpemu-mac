@@ -36,7 +36,7 @@ internal sealed partial class RenderRecorder
         _host.EndRendering("tessellation");
         using (_host.BeginPreparation())
         {
-            var bindings = PrepareBindings(input.Stage);
+            var bindings = PrepareBindings(input.StageRef);
             _host.BindResources(bindings);
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(GpuBindPoint.Compute, in pipeline, stages);

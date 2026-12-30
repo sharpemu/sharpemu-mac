@@ -549,6 +549,21 @@ internal sealed class MetalMeshletCache
         var built = _builder;
         built.Build(_indices, (int)indexCount, maxVertices, maxPrimitives, SharpEmu.HLE.Diagnostics.LiveSwitches.MeshletBuildThreads.Value);
         var builderDone = System.Diagnostics.Stopwatch.GetTimestamp();
+        // Counted before there is room for it: a build refused below has cost the same.
+        NoteBuild(key, hash, oldHash, submissionSerial);
+        _builds++;
+        _buildBytes += (long)rangeBytes;
+        _readTicks += readDone - buildStarted;
+        _builderTicks += builderDone - readDone;
+        if (built.ChunkCount > 1)
+        {
+            _chunkedBuilds++;
+            _unhelpedBuilds += built.HelpedChunks == 0 ? 1 : 0;
+            _chunks += built.ChunkCount;
+            _helpedChunks += built.HelpedChunks;
+            _helperNanoseconds += built.HelperNanoseconds;
+        }
+
         var wordCount = built.WordCount;
         var size = _pool ? SizeClass((ulong)wordCount * sizeof(uint)) : (ulong)wordCount * sizeof(uint);
         if (!MakeRoom(size, completedSerial))
@@ -562,6 +577,7 @@ internal sealed class MetalMeshletCache
             _overBudget.Add(key);
             ReleaseRetired(completedSerial);
             NoteFallback(Fallback.OverBudget);
+            NoteBuildEnd();
             return false;
         }
 
@@ -581,11 +597,6 @@ internal sealed class MetalMeshletCache
         if (built.ChunkCount > 1)
         {
             _mergeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - mergeStarted;
-            _chunkedBuilds++;
-            _unhelpedBuilds += built.HelpedChunks == 0 ? 1 : 0;
-            _chunks += built.ChunkCount;
-            _helpedChunks += built.HelpedChunks;
-            _helperNanoseconds += built.HelperNanoseconds;
         }
 
         var entry = new Entry
@@ -613,17 +624,17 @@ internal sealed class MetalMeshletCache
         _versionCount++;
         _bytes += size;
         Touch(entry, submissionSerial);
-        var buildDone = System.Diagnostics.Stopwatch.GetTimestamp();
-        _buildTicks += buildDone - buildStarted;
-        _readTicks += readDone - buildStarted;
-        _builderTicks += builderDone - readDone;
-        _allocTicks += buildDone - builderDone;
-        _buildBytes += (long)rangeBytes;
-        NoteBuild(key, hash, oldHash, submissionSerial);
-        _builds++;
+        NoteBuildEnd();
         _draws += ahead ? 0 : 1;
         meshlets = entry.Meshlets;
         return true;
+
+        void NoteBuildEnd()
+        {
+            var buildDone = System.Diagnostics.Stopwatch.GetTimestamp();
+            _buildTicks += buildDone - buildStarted;
+            _allocTicks += buildDone - builderDone;
+        }
 
         void Validate(Entry validatedNow)
         {

@@ -89,7 +89,7 @@ internal sealed partial class RenderRecorder
     // SHARPEMU_DRAW_REPLAY_POINTER_READS=verify, inside the open preparation, in the place of TryReplayDraw.
     private void ExpectPointerReplay(in DrawState state, VertexInputInfo vertexInput, PixelInputInfo pixelInput, bool vertexTable, bool pixelTable)
     {
-        _pointerReplayExpected = _host.ExpectDrawReplay(vertexInput.Stage, state.PixelActive ? pixelInput.Stage : default,
+        _pointerReplayExpected = _host.ExpectDrawReplay(in vertexInput.StageRef, in PixelStageOf(state.PixelActive, pixelInput),
             state.PixelActive, vertexTable, pixelTable);
         if (!_pointerReplayExpected)
         {
@@ -110,8 +110,8 @@ internal sealed partial class RenderRecorder
         {
             throw _host.Fatal(
                 $"SHARPEMU_DRAW_REPLAY_POINTER_READS=verify: a draw differs from its replay: " +
-                $"vertex=0x{state.Programs.VertexInput.Stage.Program?.Hash ?? 0:X16} " +
-                $"pixel=0x{(state.PixelActive ? state.Programs.PixelInput.Stage.Program?.Hash ?? 0 : 0):X16}: {difference}.");
+                $"vertex=0x{state.Programs.VertexInput.StageRef.Program?.Hash ?? 0:X16} " +
+                $"pixel=0x{(state.PixelActive ? state.Programs.PixelInput.StageRef.Program?.Hash ?? 0 : 0):X16}: {difference}.");
         }
 
         (compared ? _pointerVerified : _pointerVerifyMissed).Increment();

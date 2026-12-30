@@ -722,8 +722,8 @@ public sealed partial class RenderExecutor
             (GuestIndexType)arguments.IndexTypeAndSize is GuestIndexType.Index16 or GuestIndexType.Index32;
         record.RepeatsCpuArguments = record.RepeatableArguments && arguments.IndirectArgumentsAddress == 0;
         if (offsets is not null && !record.WritesMemory && record.WriteStages == GpuPipelineStage.None && record.State.Programs.MeshInput is null &&
-            SafeForRun(state.Programs.VertexInput.Stage.Program) &&
-            (!state.PixelActive || SafeForRun(state.Programs.PixelInput.Stage.Program)))
+            SafeForRun(state.Programs.VertexInput.StageRef.Program) &&
+            (!state.PixelActive || SafeForRun(state.Programs.PixelInput.StageRef.Program)))
         {
             record.IndirectOffsets = offsets;
             _recordedRun = true;
@@ -1107,7 +1107,7 @@ public sealed partial class RenderExecutor
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
         var rectangleList = topology == GpuPrimitiveTopology.PatchList;
-        if (rectangleList && vertexInput.Buffers.Length == 0 && vertexInput.Stage.Program?.ParameterExportMask == 0 && pixelInput.InputCount != 0)
+        if (rectangleList && vertexInput.Buffers.Length == 0 && vertexInput.StageRef.Program?.ParameterExportMask == 0 && pixelInput.InputCount != 0)
         {
             if (RenderTrace.Enabled)
             {
@@ -1200,11 +1200,11 @@ public sealed partial class RenderExecutor
         var pixelInput = state.Programs.PixelInput;
         // A draw without a pixel stage takes one that only drops pixels (ShaderProgramCache.EmptyPixel).
         state.PixelActive |= pixelInput.QuadDrop != QuadDrop.None;
-        var pixelProgram = state.PixelActive ? pixelInput.Stage.Program : null;
+        var pixelProgram = state.PixelActive ? pixelInput.StageRef.Program : null;
         ReportQuadMask(context, in state);
         LearnPixelVertexOrder(banks, in state);
         var writeStages = GpuPipelineStage.None;
-        if (HasBufferWrites(vertexInput.Stage))
+        if (HasBufferWrites(vertexInput.StageRef))
         {
             writeStages |= state.Programs.MeshInput is not null ? GpuPipelineStage.MeshShaderBitExt
                 : vertexInput.Tessellation is not null ? GpuPipelineStage.TessellationEvaluationShaderBit : GpuPipelineStage.VertexShaderBit;
@@ -1212,7 +1212,7 @@ public sealed partial class RenderExecutor
 
         // Storage images and device-address stores of the fragment stage count too: a tile-based
         // host defers their pass end (RenderRecorder.NoteFragmentWrites).
-        if (state.PixelActive && DrawWritesMemory(pixelInput.Stage))
+        if (state.PixelActive && DrawWritesMemory(pixelInput.StageRef))
         {
             writeStages |= GpuPipelineStage.FragmentShaderBit;
         }
@@ -1230,12 +1230,12 @@ public sealed partial class RenderExecutor
         record.DynamicStamp = banks.Stamp(RegisterStamp.ContextDynamic);
         record.TargetVersion = _drawResolution.TargetVersion;
         record.Dynamic = ResolveDynamicState(banks, in state, WrittenColorTargets(context, in state, pixelProgram), record.SubmitId, record.PacketAddress);
-        if (record.Dynamic.DepthBiasPerFace && DrawWritesMemory(vertexInput.Stage))
+        if (record.Dynamic.DepthBiasPerFace && DrawWritesMemory(vertexInput.StageRef))
         {
             // The host draws each face separately, which runs the vertex stage twice.
             throw _host.Fatal(
                 "A draw whose front and back faces take different polygon offsets writes memory from its vertex stage: " +
-                $"vertex=0x{vertexInput.Stage.Program?.Hash ?? 0:X16}.");
+                $"vertex=0x{vertexInput.StageRef.Program?.Hash ?? 0:X16}.");
         }
 
         // WritesMemory is upstream's: a buffer store, or any use of memory outside the bound buffers (a device-address read
@@ -1245,9 +1245,9 @@ public sealed partial class RenderExecutor
         // ends its pass for a store, not for a read) stays where the pass decisions are made (RenderExecutor.Adaptations,
         // RenderExecutor.Targets). The buffer descriptors of both active stages were validated above for WriteStages.
         record.WritesMemory = writeStages != GpuPipelineStage.None ||
-            UsesNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
+            UsesNonBufferMemory(vertexInput.StageRef.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
         record.WritesGuestMemory = writeStages != GpuPipelineStage.None ||
-            StoresToNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
+            StoresToNonBufferMemory(vertexInput.StageRef.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
         record.WriteStages = writeStages;
         record.SetBindDebug = setBindDebug;
         record.SetAutoDebug = setAutoDebug;
@@ -1272,7 +1272,7 @@ public sealed partial class RenderExecutor
     // The resolver worked the answer out from the decoded program and the draw's SPI_PS_INPUT_CNTL words
     // (PixelInputInfo.ReadsVertexOrder; true where it did not). No active pixel stage: nothing reads the order.
     private static bool ResolvedPixelReadsVertexOrder(in DrawState state) =>
-        state.PixelActive && state.Programs.PixelInput.Stage.Program is not null && state.Programs.PixelInput.ReadsVertexOrder;
+        state.PixelActive && state.Programs.PixelInput.StageRef.Program is not null && state.Programs.PixelInput.ReadsVertexOrder;
 
     private bool RoutesForVertexOrderRewrite(RegisterBanks banks, bool resolved, bool resolvedPixelReadsVertexOrder)
     {
@@ -1463,8 +1463,8 @@ public sealed partial class RenderExecutor
             return (int)indexOffset;
         }
 
-        var program = vertexInput.Stage.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
-        return (int)ReadUserDataScalar(program, vertexInput.Stage.Resources, program.VertexOffsetScalarRegister);
+        var program = vertexInput.StageRef.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
+        return (int)ReadUserDataScalar(program, vertexInput.StageRef.Resources, program.VertexOffsetScalarRegister);
     }
 
     public static uint ResolveInstanceOffset(VertexInputInfo vertexInput)
@@ -1474,8 +1474,8 @@ public sealed partial class RenderExecutor
             return 0;
         }
 
-        var program = vertexInput.Stage.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
-        return ReadUserDataScalar(program, vertexInput.Stage.Resources, program.InstanceOffsetScalarRegister);
+        var program = vertexInput.StageRef.Program ?? throw GpuFatal.Fatal("The embedded fetch vertex input has no program.");
+        return ReadUserDataScalar(program, vertexInput.StageRef.Resources, program.InstanceOffsetScalarRegister);
     }
 
     private static uint ReadUserDataScalar(ShaderProgramInfo program, ResourceSnapshot resources, int scalarRegister)

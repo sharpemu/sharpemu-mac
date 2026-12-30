@@ -887,6 +887,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             var gameStreams = game.Streams?.Select(stream => (Address: rig.Memory.Upload<uint>(stream, 256), Length: (uint)stream.Length)).ToArray();
             var wall = new List<double>();
             var cpu = new List<double>();
+            var instructions = new List<double>();
             var phaseTotals = new Dictionary<string, double>();
             long allocated = 0;
             long allAllocated = 0;
@@ -955,6 +956,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
                 var allBefore = GC.GetTotalAllocatedBytes(precise: false);
                 var collectionsBefore = GC.CollectionCount(0);
+                var countsBefore = GameDispatchCostBenchTests.ThreadCounts();
                 var cpuStarted = ThreadCpuNanoseconds();
                 var started = Stopwatch.GetTimestamp();
                 if (gameStreams is null)
@@ -999,6 +1001,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
 
                 var elapsed = Stopwatch.GetTimestamp() - started;
                 var cpuElapsed = ThreadCpuNanoseconds() - cpuStarted;
+                var instructionsElapsed = GameDispatchCostBenchTests.ThreadCounts().Instructions - countsBefore.Instructions;
                 var roundAllocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
                 var roundAll = GC.GetTotalAllocatedBytes(precise: false) - allBefore;
                 var roundCollections = GC.CollectionCount(0) - collectionsBefore;
@@ -1008,6 +1011,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 if (round < warm) continue;
                 wall.Add(elapsed * 1e6 / Stopwatch.Frequency / items);
                 cpu.Add(cpuElapsed / 1e3 / items);
+                instructions.Add(instructionsElapsed / (double)items);
                 allocated += roundAllocated;
                 allAllocated += roundAll;
                 collections += roundCollections;
@@ -1050,9 +1054,10 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
 
             wall.Sort();
             cpu.Sort();
+            instructions.Sort();
             var unit = variation == Variation.Dispatches ? "dispatch" : "draw";
             Output.WriteLine($"{variation}: wall median {wall[wall.Count / 2]:F2} us/{unit}, p25 {wall[wall.Count / 4]:F2}; " +
-                $"thread cpu median {cpu[cpu.Count / 2]:F2}, p25 {cpu[cpu.Count / 4]:F2}; {allocated / (double)(rounds * items):F0} B/{unit} (all threads {allAllocated / (double)(rounds * items):F0}), " +
+                $"thread cpu median {cpu[cpu.Count / 2]:F2}, p25 {cpu[cpu.Count / 4]:F2}; instructions median {instructions[instructions.Count / 2]:F0}, p25 {instructions[instructions.Count / 4]:F0}; {allocated / (double)(rounds * items):F0} B/{unit} (all threads {allAllocated / (double)(rounds * items):F0}), " +
                 $"gen0 {collections}; checksum {checksum:X16}");
             results.Add(new
             {
@@ -1066,6 +1071,8 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
                 wallMinMicroseconds = wall[0],
                 cpuMedianMicroseconds = cpu[cpu.Count / 2],
                 cpuP25Microseconds = cpu[cpu.Count / 4],
+                instructionsMedian = instructions[instructions.Count / 2],
+                instructionsP25 = instructions[instructions.Count / 4],
                 allocatedBytesPerItem = allocated / (double)(rounds * items),
                 allThreadsAllocatedBytesPerItem = allAllocated / (double)(rounds * items),
                 gen0Collections = collections,

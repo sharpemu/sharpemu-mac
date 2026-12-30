@@ -59,7 +59,7 @@ public sealed partial class RenderExecutor
 
         var pixelActive = inputs.PixelActive || programs.PixelInput.QuadDrop != QuadDrop.None;
         taken = new DeltaPrograms(programs, before, pixelActive,
-            HasBufferWrites(programs.VertexInput.Stage) || (pixelActive && DrawWritesMemory(programs.PixelInput.Stage)));
+            HasBufferWrites(programs.VertexInput.StageRef) || (pixelActive && DrawWritesMemory(programs.PixelInput.StageRef)));
         return true;
     }
 

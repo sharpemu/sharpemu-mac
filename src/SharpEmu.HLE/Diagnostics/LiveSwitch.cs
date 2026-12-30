@@ -282,9 +282,20 @@ public static class LiveSwitches
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
 
+    // What the GPU worker resolved against the guest's mapping is not resolved again while that mapping stands: the alias of
+    // a read-only binding answered from an earlier one, and that a range is mapped whole (MetalRenderHost.MappingStamp.cs).
+    public static readonly LiveSwitch MappingStamp = Add(Verified("SHARPEMU_METAL_V2_MAPPING_STAMP"));
+
     // A draw that differs from the draw job before it in the user data alone takes that job's programs and resolves only what
     // the words reach (ResolveDelta). Read by the command thread when it submits the job and by the resolving threads.
     public static readonly LiveSwitch ResolveDelta = Add(Verified("SHARPEMU_RESOLVE_DELTA"));
+
+    // A non-indexed indirect draw is the delta of the one before it although each reads its counts from its own record, and
+    // a draw whose job found that it draws nothing leaves its base to the draw after it
+    // (ParallelProgramPrefetch.ResolveDelta.cs). Read by the command thread when it submits a draw's job and by the resolving
+    // threads at the job of a draw that draws nothing: after a change to 0 such a job ends the chain although the draw after
+    // it was marked, and that draw is resolved in full; the marks made under 0 hold under 1 as they are.
+    public static readonly LiveSwitch ResolveDeltaRecords = Add(Flag("SHARPEMU_RESOLVE_DELTA_RECORDS"));
 
     // Memory the title has given back is cut out of the guest windows that stay wired (MetalGuestMemory.DeadPieces.cs). Read as a
     // command buffer begins; the windows follow within seconds, a few at a time.

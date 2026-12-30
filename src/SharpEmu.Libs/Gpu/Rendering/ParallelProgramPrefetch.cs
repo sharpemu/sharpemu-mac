@@ -484,15 +484,15 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         {
             if (job.ComputeResult is { Available: true } program)
             {
-                _concurrent.ReleaseBindingsAhead(program.Input.Stage);
+                _concurrent.ReleaseBindingsAhead(program.Input.StageRef);
             }
         }
         else if (job.Programs is { Available: true } programs)
         {
-            _concurrent.ReleaseBindingsAhead(programs.VertexInput.Stage);
+            _concurrent.ReleaseBindingsAhead(programs.VertexInput.StageRef);
             if (job.Inputs.PixelActive)
             {
-                _concurrent.ReleaseBindingsAhead(programs.PixelInput.Stage);
+                _concurrent.ReleaseBindingsAhead(programs.PixelInput.StageRef);
             }
         }
 
@@ -696,7 +696,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
     {
         if (RecordsForVerify)
         {
-            _gateDispatchHashes[(Volatile.Read(ref _executedGate) + 1) & (GateKindRing - 1)] = program.Input.Stage.Program?.Hash ?? 0;
+            _gateDispatchHashes[(Volatile.Read(ref _executedGate) + 1) & (GateKindRing - 1)] = program.Input.StageRef.Program?.Hash ?? 0;
         }
     }
 
@@ -1122,8 +1122,8 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
 
     private List<(ulong Address, uint Word, bool Clean, bool Refused)>? CensusReadsOf(GraphicsPrograms? programs) =>
         LookaheadMode == DrawLookaheadMode.Census && CensusPixelHash != 0 &&
-        programs is { Available: true } && programs.PixelInput.Stage.Program?.Hash == CensusPixelHash
-            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.Stage.Resources, clean: true)
+        programs is { Available: true } && programs.PixelInput.StageRef.Program?.Hash == CensusPixelHash
+            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.StageRef.Resources, clean: true)
             : null;
 
     private string? DescribeRefusedCleanReads(List<(ulong Address, uint Word, bool Clean, bool Refused)>? reads)
@@ -1232,8 +1232,8 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
 
     // The worker's side of the census reads: its pixel stage's reads whatever program it picked.
     private static List<(ulong Address, uint Word, bool Clean, bool Refused)>? CensusReadsOfAny(GraphicsPrograms? programs) =>
-        programs is { Available: true } && programs.PixelInput.Stage.Program is not null
-            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.Stage.Resources, clean: true)
+        programs is { Available: true } && programs.PixelInput.StageRef.Program is not null
+            ? SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.RecordReads(programs.PixelInput.StageRef.Resources, clean: true)
             : null;
 
     // SHARPEMU_PREFETCH_DRAW_LOOKAHEAD=verify: the worker resolves the draw as it would have without the job, and the two
@@ -1338,7 +1338,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         // =verify keeps a taken job's assumptions to its comparison (VerifyCompute), as for a draw's look-ahead.
         if (refusal == ComputeRefusal.Ownership)
         {
-            _concurrent.NoteTakeRefused(job.ComputeResult!.Input.Stage.Program?.Hash ?? 0);
+            _concurrent.NoteTakeRefused(job.ComputeResult!.Input.StageRef.Program?.Hash ?? 0);
         }
 
         var verifies = refusal == ComputeRefusal.Count && (LookaheadMode == DrawLookaheadMode.Verify || TakeVerifies(job) || ClearVerifies(job));
@@ -2068,7 +2068,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         if (job.CountsAddress != 0 && DrawsNothing(job))
         {
             Interlocked.Increment(ref _emptyJobs);
-            _shards[job.Shard].Last.KeepNone(job.Index);
+            KeepBaseOverEmptyDraw(job);
             Settle(job, 3);
             return;
         }
@@ -2106,7 +2106,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
                         Interlocked.Increment(ref _computeCompilesAhead);
                     }
 
-                    _concurrent.PrepareBindingsAhead(resolved.Input.Stage, dispatch: true);
+                    _concurrent.PrepareBindingsAhead(resolved.Input.StageRef, dispatch: true);
                 }
 
                 MarkAllocation(AllocationStep.Bindings, mark);
@@ -2203,14 +2203,14 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
     // The vertex (or mesh) stage's and the active pixel stage's binding decode, after their programs resolved.
     private void PrepareGraphicsBindingsAhead(GraphicsPrograms programs, bool pixelActive)
     {
-        if (programs.VertexInput.Stage.Program is not null)
+        if (programs.VertexInput.StageRef.Program is not null)
         {
-            _concurrent.PrepareBindingsAhead(programs.VertexInput.Stage, dispatch: false);
+            _concurrent.PrepareBindingsAhead(programs.VertexInput.StageRef, dispatch: false);
         }
 
-        if (pixelActive && programs.PixelInput.Stage.Program is not null)
+        if (pixelActive && programs.PixelInput.StageRef.Program is not null)
         {
-            _concurrent.PrepareBindingsAhead(programs.PixelInput.Stage, dispatch: false);
+            _concurrent.PrepareBindingsAhead(programs.PixelInput.StageRef, dispatch: false);
         }
     }
 

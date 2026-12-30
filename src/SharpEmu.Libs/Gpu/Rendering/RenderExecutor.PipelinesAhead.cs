@@ -121,7 +121,7 @@ public sealed partial class RenderExecutor
             return PipelineAheadResult.Kind;
         }
 
-        DropUnwrittenColorTargets(context, ref state, state.PixelActive ? programs.PixelInput.Stage.Program : null);
+        DropUnwrittenColorTargets(context, ref state, state.PixelActive ? programs.PixelInput.StageRef.Program : null);
         if (!TryPredictRendering(ref state))
         {
             return PipelineAheadResult.Targets;
@@ -165,7 +165,7 @@ public sealed partial class RenderExecutor
     private PipelineAheadResult StartComputePipelineAheadCore(ComputeProgram program, uint groupsX, uint groupsY, uint groupsZ,
         uint dispatchInitiator, ulong indirectArgumentsAddress, int distance)
     {
-        if (!program.Available || program.Input.Stage.Program is null)
+        if (!program.Available || program.Input.StageRef.Program is null)
         {
             return PipelineAheadResult.NoPrograms;
         }
@@ -201,7 +201,7 @@ public sealed partial class RenderExecutor
     // worker can commit work or drain the queue, which the item it is inside of does not expect.
     private bool MayRunWithoutPipeline(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
     {
-        var program = input.Stage.Program!;
+        var program = input.StageRef.Program!;
         return program.ConstantFill is not null || program.BoundedFill is not null || (program.BoundedCopy is not null && BoundedCopyEnabled) ||
                (program.Buffers.Length == 2 && FindLoadedValueFillBuffers(program, out _, out _)) ||
                TryDecodeUserDataFill(input, groupsX, groupsY, groupsZ, dispatchInitiator) is not null ||

@@ -61,7 +61,10 @@ public enum ResolveDeltaUnmarked
     Indexed,
     /// <summary>Another user data word holds the first instance.</summary>
     StartInstance,
-    /// <summary>The record a non-indexed indirect draw reads its counts from is another one.</summary>
+    /// <summary>
+    /// One is a non-indexed indirect draw with a counts record and the other is not; with SHARPEMU_RESOLVE_DELTA_RECORDS=0
+    /// also two such draws with different records.
+    /// </summary>
     CountsAddress,
     /// <summary>A register bank other than the user data moved.</summary>
     Banks,
@@ -77,6 +80,8 @@ public sealed class ResolveDeltaBase
 {
     /// <summary>The job (Job.Index), or -1 before the first.</summary>
     public long Index { get; private set; } = -1;
+    /// <summary>The job whose resolution made Programs: Index, unless the base stands for a later job that resolved nothing.</summary>
+    public long Made { get; private set; } = -1;
     /// <summary>Null when the job has none to build on.</summary>
     public GraphicsPrograms? Programs { get; private set; }
     public GraphicsProgramInputs Inputs { get; private set; }
@@ -96,6 +101,7 @@ public sealed class ResolveDeltaBase
     internal void Keep(long index, GraphicsPrograms programs, in GraphicsProgramInputs inputs, ProgramStateStamp state, bool delta)
     {
         Index = index;
+        Made = index;
         Programs = programs.Available ? programs : null;
         Inputs = inputs;
         State = state;
@@ -105,9 +111,19 @@ public sealed class ResolveDeltaBase
     internal void KeepNone(long index)
     {
         Index = index;
+        Made = index;
         Programs = null;
         Described = false;
     }
+
+    /// <summary>
+    /// The base stays what it is and answers for the job `index` as well: a draw that resolved nothing and whose registers
+    /// are the base's but for the user data (ParallelProgramPrefetch.KeepBaseOverEmptyDraw).
+    /// </summary>
+    internal void StandFor(long index) => Index = index;
+
+    /// <summary>For a report: the job that made the programs, and the one they stand for when that is another.</summary>
+    internal string Name => Made == Index ? $"{Index}" : $"{Made} (standing for {Index})";
 }
 
 /// <summary>
@@ -145,6 +161,7 @@ public static class ResolveDelta
     private static readonly ThreadCounter _marked = new();
     private static readonly ThreadCounter _taken = new();
     private static readonly ThreadCounter _unchanged = new();
+    private static readonly ThreadCounter _emptyKept = new();
     private static readonly ThreadCounter _verified = new();
     private static readonly ThreadCounter _raced = new();
     private static readonly ThreadCounter _replanned = new();
@@ -169,6 +186,9 @@ public static class ResolveDelta
 
     internal static void NoteRefused(ResolveDeltaRefusal refusal) => _refused[(int)refusal].Increment();
 
+    // A draw that draws nothing left its base to the draw after it.
+    internal static void NoteEmptyKept() => _emptyKept.Increment();
+
     internal static void NoteVerified() => _verified.Increment();
 
     internal static void NoteRaced() => _raced.Increment();
@@ -181,6 +201,7 @@ public static class ResolveDelta
         var text = new StringBuilder();
         text.Append(CultureInfo.InvariantCulture,
             $"resolve_delta=(mode={Mode.ToString().ToLowerInvariant()},marked={_marked.Take()},taken={_taken.Take()},unchanged={_unchanged.Take()},");
+        text.Append(CultureInfo.InvariantCulture, $"empty_kept={_emptyKept.Take()},");
         text.Append(CultureInfo.InvariantCulture, $"verified={_verified.Take()},verify_raced={_raced.Take()},verify_replanned={_replanned.Take()},refused_by=(");
         for (var index = 0; index < _refused.Length; index++)
         {
