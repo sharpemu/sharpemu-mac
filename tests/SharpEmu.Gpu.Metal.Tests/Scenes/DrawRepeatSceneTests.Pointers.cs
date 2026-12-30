@@ -229,6 +229,89 @@ public sealed partial class DrawRepeatSceneTests
         });
     }
 
+    // Memory no draw reads is mapped after stripe 1 was recorded. The address table is written again, and the vertex stage, whose
+    // pointer stays, names the new one as its full path does.
+    [Fact]
+    public void AStageWhosePointerStaysNamesTheTableAsItIsNow()
+    {
+        if (SkipsPointerScenes()) return;
+        var (_, deltas, verify) = CompareWithTheFullPath(ownMemory: true, static (rig, mesh) =>
+        {
+            var region = rig.Memory.Origin + (72 * Mebibyte);
+            var positions = Pointer(rig.Memory.Upload<float>(mesh.Positions));
+            rig.UnmapRange(region, Mebibyte);
+            var (preparations, replays, mapped) = (0, 0, false);
+            void Map()
+            {
+                if (mapped) return;
+                mapped = true;
+                rig.MapRange(region, Mebibyte);
+            }
+
+            rig.Host.PreparationProbe = () => { if (++preparations == 4) Map(); };
+            rig.Host.ReplayProbe = _ => { if (++replays == 3) Map(); };
+            var pm4 = new ScenePm4();
+            for (var stripe = 0; stripe < Stripes; stripe++)
+            {
+                var colour = Pointer(rig.Memory.Upload<float>(DeltaColour(stripe)));
+                if (stripe == 0) mesh.Programs(pm4, rig.Program(PointerPosition), positions, PointerColour, colour);
+                else pm4.Shader(Sh.UserDataPs0, colour);
+                mesh.Stripe(pm4, stripe);
+            }
+
+            rig.Submit(pm4);
+            Assert.True(mapped);
+            for (var stripe = 0; stripe < Stripes; stripe++)
+            {
+                Assert.Equal(DeltaColour(stripe), mesh.Pixel(stripe * 2));
+            }
+        });
+        Assert.InRange(deltas["pointer_replays"], Stripes - 2, Stripes - 1);
+        Assert.InRange(verify["pointer_verified"], Stripes - 2, Stripes - 1);
+    }
+
+    // Binding the ranges of a replay commits the command buffer the sealed draw is in: it is asked again whether that draw
+    // stands, and none is replayed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReplayWhoseOwnBindingCommitsIsNone(bool deltas)
+    {
+        if (SkipsPointerScenes()) return;
+        var bindings = 0;
+        void Draw(SceneRig rig, StripeMesh mesh)
+        {
+            rig.Host.PointerRangesProbe = () =>
+            {
+                bindings++;
+                rig.Host.FlushAndWaitForGpu();
+                return false;
+            };
+            var pm4 = new ScenePm4();
+            for (var stripe = 0; stripe < Stripes; stripe++)
+            {
+                var colour = Pointer(rig.Memory.Upload<float>(DeltaColour(stripe)));
+                if (stripe == 0) mesh.Programs(pm4, PointerColour, colour);
+                else pm4.Shader(Sh.UserDataPs0, colour);
+                mesh.Stripe(pm4, stripe);
+            }
+
+            rig.Submit(pm4);
+            for (var stripe = 0; stripe < Stripes; stripe++)
+            {
+                Assert.Equal(DeltaColour(stripe), mesh.Pixel(stripe * 2));
+            }
+        }
+
+        var off = RenderPointers(0, deltas, ownMemory: false, Draw);
+        Assert.Equal(0, bindings);
+        var on = RenderPointers(1, deltas, ownMemory: false, Draw);
+        Assert.NotEqual(0, bindings);
+        Assert.Equal(off.Image, on.Image);
+        Assert.Equal(0, on.Counters["draw_replays"]);
+        Assert.Equal(0, on.Counters["deltas"]);
+    }
+
     // The bytes behind the pointer are written between two draws of one pass, by the command processor or by a dispatch: the
     // draw before reads the old ones and the draw after, the same in everything a replay or a recipe compares, the new ones.
     [Theory]

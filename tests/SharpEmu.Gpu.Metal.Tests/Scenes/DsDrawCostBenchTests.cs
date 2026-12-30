@@ -231,7 +231,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
     // CLOCK_THREAD_CPUTIME_ID: the recording thread's own CPU time.
     private static ulong ThreadCpuNanoseconds() => clock_gettime_nsec_np(16);
 
-    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas, Pointers, MeshPointers }
+    private enum Variation { Draws, Dispatches, GameShaped, GameWords, Deltas, Pointers, MeshPointers, TakeRepair }
 
     // GameShaped: the draw stream split into this many submissions a round, a command buffer committed about every
     // SubmissionsPerCommit of them (Demon's Souls: ~39 submissions and ~17.5 command buffers a frame).
@@ -484,6 +484,16 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             return pm4.ToArray();
         }
 
+        // Cleared to the far plane, so that the draws pass the depth test and the images say what they drew.
+        void FarDepths()
+        {
+            for (var set = 0; set < TargetSets; set++)
+            {
+                depths[set] = rig.Memory.Allocate(TargetSize * TargetSize * 4 + 0x10000, 0x10000);
+                rig.Memory.Write<float>(depths[set], [.. Enumerable.Repeat(1f, (int)(TargetSize * TargetSize))]);
+            }
+        }
+
         // Deltas: as DrawStream, but the draws of a pass keep its programs, targets and material and differ in the user data
         // alone, all direct and indexed: each has a mesh of its own (another vertex table with other buffers, other indices)
         // and pixel constants of its own (another V#), so both stages are bound again. A pass's first two draws are none: the
@@ -493,13 +503,7 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
         {
             var pm4 = new ScenePm4();
             var passLength = (drawCount + Passes - 1) / Passes;
-            // Cleared to the far plane, so that the draws pass the depth test and the images say what they drew.
-            for (var set = 0; set < TargetSets; set++)
-            {
-                depths[set] = rig.Memory.Allocate(TargetSize * TargetSize * 4 + 0x10000, 0x10000);
-                rig.Memory.Write<float>(depths[set], [.. Enumerable.Repeat(1f, (int)(TargetSize * TargetSize))]);
-            }
-
+            FarDepths();
             var deltaVertex = rig.Program(DeltaVertex);
             var deltaPixels = new[] { 5, 6 }.Select(attachments => rig.Program(TablePixel(attachments, textures: 4))).ToArray();
             var constants = Enumerable.Range(0, 64).Select(_ => rig.Memory.Upload<float>([0.0625f, 0, 0, 0, 0, 0, 0, 0], 256)).ToArray();
@@ -867,6 +871,15 @@ public sealed partial class DsDrawCostBenchTests(ITestOutputHelper output) : Sce
             {
                 var pointers = PointerStream(mesh: variation == Variation.MeshPointers);
                 results.Add(MeasurePointers(rig, pointers, drawCount, warm, rounds, [.. targets.SelectMany(set => set)], variation));
+                continue;
+            }
+
+            if (variation == Variation.TakeRepair)
+            {
+                FarDepths();
+                var plain = DrawStream();
+                results.Add(MeasureTakeRepair(rig, plain, drawCount + drawIdenticalExtras, warm, rounds, [.. targets.SelectMany(set => set)],
+                    [.. meshes.Select(static mesh => mesh.table + 0x40)]));
                 continue;
             }
 

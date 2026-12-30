@@ -1099,10 +1099,7 @@ internal sealed partial class MetalRenderHost
     private ulong _singleCopyDeviceAddressSerial;
 
     // The mapped bytes of a device-address range from its base, 0 when its first byte is not.
-    private ulong MappedDeviceAddressBytes(ulong address, ulong size) =>
-        address == 0 || size == 0 || size > ulong.MaxValue - address || !(IsMappedWhole(address, size) || _memory.CanRead(address, 1))
-            ? 0
-            : ClampMappedSize(address, size);
+    private ulong MappedDeviceAddressBytes(ulong address, ulong size) => TryClampMappedSize(address, size, out var mapped) ? mapped : 0;
 
     private static long DeviceAddressMappingVersion() =>
         SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current?.SpanVersion ?? 0;

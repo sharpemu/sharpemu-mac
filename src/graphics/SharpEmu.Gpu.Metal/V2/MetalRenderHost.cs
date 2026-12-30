@@ -3320,21 +3320,35 @@ internal sealed partial class MetalRenderHost :
     // because the executor cannot bind it.
     public ulong ClampMappedSize(ulong address, ulong size)
     {
-        using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.MappedSizeClamp);
-        if (address != 0 && size != 0 && size <= ulong.MaxValue - address)
-        {
-            if (IsMappedWhole(address, size))
-            {
-                return NoteReplayClamp(address, size, size);
-            }
+        return TryClampMappedSize(address, size, out var mapped)
+            ? mapped
+            : throw Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.");
+    }
 
-            if (_memory.CanRead(address, 1))
-            {
-                return NoteReplayClamp(address, size, MappedPrefix(address, size));
-            }
+    // ClampMappedSize for a range that may start in unmapped memory: false then, and for a range that is none. The range
+    // is asked about once, whichever answer it gets.
+    private bool TryClampMappedSize(ulong address, ulong size, out ulong mapped)
+    {
+        using var phaseScope = SharpEmu.Libs.VideoOut.RenderPhaseProfile.MeasureDetail(SharpEmu.Libs.VideoOut.RenderPhaseProfile.Phase.MappedSizeClamp);
+        mapped = 0;
+        if (address == 0 || size == 0 || size > ulong.MaxValue - address)
+        {
+            return false;
         }
 
-        throw Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.");
+        if (IsMappedWhole(address, size))
+        {
+            mapped = NoteReplayClamp(address, size, size);
+            return true;
+        }
+
+        if (!_memory.CanRead(address, 1))
+        {
+            return false;
+        }
+
+        mapped = NoteReplayClamp(address, size, MappedPrefix(address, size));
+        return true;
     }
 
     // An index range is asked about before the draw binds anything, so it takes no part in the replay capture, and one that

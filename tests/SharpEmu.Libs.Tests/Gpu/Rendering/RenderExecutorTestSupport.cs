@@ -1391,7 +1391,7 @@ internal sealed class InputsCheckingPrefetch(IRenderHost host) : IProgramPrefetc
 
     public int Checks { get; private set; }
 
-    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
+    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other)
     {
         Checks++;
         var expected = RenderExecutor.ProgramInputsOf(banks, host.FormatSupport, host.Fatal, inputs.Indexed, inputs.StartInstanceUserData);
