@@ -253,7 +253,12 @@ public sealed class MslTranslationTests
             $"threadgroup uint sharpemu_lds[{expected}];",
             shader.Source,
             StringComparison.Ordinal);
-        Assert.Contains($"& {expected - 1}u", shader.Source, StringComparison.Ordinal);
+        // An address the program itself keeps inside has no mask: ask for the form that every other address has.
+        var masked = Gen5ComputeFixtures.CompileRequestOrThrow(
+            Gen5ComputeFixtures.Lds,
+            localDataShareDwords: declared,
+            options: Gen5MslCodegenOptions.FromEnvironment with { LdsRangeProof = false });
+        Assert.Contains($"& {expected - 1}u", masked.Source, StringComparison.Ordinal);
     }
 
     /// <summary>A program with more LDS than Metal gives a threadgroup keeps it in a slot buffer. Without the binding it

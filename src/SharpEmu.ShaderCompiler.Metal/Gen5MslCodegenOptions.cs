@@ -285,6 +285,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_UNOBSERVED_SPILLED=0 keeps the previous analysis.</summary>
     public bool SpilledMaskUnobservedWrites { get; init; } = true;
 
+    /// <summary>An LDS access whose address the program itself keeps inside the group's allocation (masks, shifts, bit
+    /// fields, the thread's place in its group, a dominating comparison: <see cref="Ir.Gen5UnsignedRangeAnalysis"/>) is
+    /// emitted without its range test, and without wrapping the index where only running lanes reach it. Every other
+    /// access keeps the test. SHARPEMU_MSL_LDS_RANGE_PROOF=0 tests them all.</summary>
+    public bool LdsRangeProof { get; init; } = true;
+
     /// <summary><see cref="BoundedRelativeMoves"/> also bounds an index that vector code selects among constants: the
     /// lowest set bit of a mask built with V_CNDMASK_B32 and V_OR_B32, scaled with V_LSHL_ADD_U32, which is how
     /// compilers pick a shadow cascade (Gen5MoveRelativeOffsets selects). The move then chooses among the few registers
@@ -555,6 +561,7 @@ public sealed record Gen5MslCodegenOptions(
         HalfLocalExecBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_HALF_BRANCHES") != "0",
         WaveScanReductions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_SCANS") != "0",
         WaveUniformValues = Environment.GetEnvironmentVariable("SHARPEMU_MSL_WAVE_UNIFORM") != "0",
+        LdsRangeProof = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LDS_RANGE_PROOF") != "0",
         NativeSubwordLds = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SUBWORD_LDS") != "0",
         HalfLocalGroupBranches = Environment.GetEnvironmentVariable("SHARPEMU_MSL_GROUP_HALF_BRANCHES") != "0",
         LaneExactUnobservedWrites = Environment.GetEnvironmentVariable("SHARPEMU_MSL_UNOBSERVED_LANES") != "0",
