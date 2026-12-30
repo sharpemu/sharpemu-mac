@@ -235,22 +235,10 @@ internal sealed class GraphicsResolveMemo
     // The filled key up to its user data: every register the resolution reads, and how many words each stage has.
     public ReadOnlySpan<byte> RegisterKey => _key.AsSpan(0, _userDataStart);
 
-    private ulong _registerHash;
-    private long _registerHashSerial = -1;
+    // The hashes of the filled key's two halves; Hash is made of them.
+    public ulong RegisterHash { get; private set; }
 
-    public ulong RegisterHash
-    {
-        get
-        {
-            if (_registerHashSerial != FillSerial)
-            {
-                _registerHash = XxHash3.HashToUInt64(RegisterKey);
-                _registerHashSerial = FillSerial;
-            }
-
-            return _registerHash;
-        }
-    }
+    private ulong _userDataHash;
 
     // What the draws with one set of registers share, for a key this memo does not hold (ShaderPipelineCache.ResolveShapes).
     public GraphicsResolveShapes Shapes { get; } = new();
@@ -376,7 +364,9 @@ internal sealed class GraphicsResolveMemo
         }
 
         _keyLength = at;
-        Hash = XxHash3.HashToUInt64(_key.AsSpan(0, at));
+        RegisterHash = XxHash3.HashToUInt64(RegisterKey);
+        _userDataHash = XxHash3.HashToUInt64(_key.AsSpan(_userDataStart, at - _userDataStart));
+        Hash = (RegisterHash * 0x9E3779B97F4A7C15UL) ^ _userDataHash;
         return true;
     }
 
@@ -443,10 +433,8 @@ internal sealed class GraphicsResolveMemo
     // Why the filled key has no entry: only its user data or only its registers differ from a key stored.
     public ResolveMemoKeyMiss ClassifyMiss()
     {
-        var key = Key;
-        var userData = XxHash3.HashToUInt64(key[_userDataStart..]);
         return _registerHalves.Contains(RegisterHash) ? ResolveMemoKeyMiss.UserDataOnly
-            : _userDataHalves.Contains(userData) ? ResolveMemoKeyMiss.RegistersOnly
+            : _userDataHalves.Contains(_userDataHash) ? ResolveMemoKeyMiss.RegistersOnly
             : ResolveMemoKeyMiss.New;
     }
 
@@ -496,7 +484,7 @@ internal sealed class GraphicsResolveMemo
         }
 
         _registerHalves.Add(RegisterHash);
-        _userDataHalves.Add(XxHash3.HashToUInt64(key[_userDataStart..]));
+        _userDataHalves.Add(_userDataHash);
         var entry = new Entry { Key = key.ToArray(), Hash = Hash, Used = ++_clock };
         _ways[way] = entry;
         return entry;

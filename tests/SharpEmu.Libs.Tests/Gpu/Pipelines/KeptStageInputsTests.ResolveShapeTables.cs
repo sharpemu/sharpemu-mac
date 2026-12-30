@@ -226,7 +226,7 @@ public sealed partial class KeptStageInputsTests
 
     // A tables' draw takes the shared tier once in each shard, for the shape.
     [Fact]
-    public void ResolveShape_ReadsVertexTablesOffTheSharedTierWithTwoShards()
+    public void ResolveShape_ReadsVertexTablesOffTheSharedTierWithTwoShards() => WithLeanTakes(1, () =>
     {
         const int draws = 8;
         var cache = TableShapeCache(ResolveMemoMode.On);
@@ -246,5 +246,5 @@ public sealed partial class KeptStageInputsTests
 
         Assert.Equal(2, learned.Count);
         Assert.Contains($"taken={draws - 2},kept=2,", Shapes());
-    }
+    });
 }

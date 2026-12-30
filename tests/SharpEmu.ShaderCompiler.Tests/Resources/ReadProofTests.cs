@@ -461,4 +461,86 @@ public sealed class ReadProofTests : IDisposable
             return 0;
         });
     }
+
+    // A holder that keeps its snapshot over the rebuilds made from it (the resolve memo's churn hold) asks the same origin about
+    // new words at every take. The snapshot rebuilt at the first change gets a proof; from the second change in a row on none is
+    // recorded until the held words are back: the take after that one records a proof and the next is answered from it. With the
+    // switch off a proof is recorded for every rebuilt snapshot.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    public void ASnapshotHeldOverItsRebuildsRecordsNoProofUntilItsWordsAreBack(int lean)
+    {
+        var saved = LiveSwitches.ResolveLeanTakes.Value;
+        LiveSwitches.ResolveLeanTakes.SetNow(lean);
+        try
+        {
+            WithBackoff(true, () =>
+            {
+                var (plan, memory, _, inputs) = Setup();
+                // Made without a proof, as a snapshot of a program not revalidated lately is.
+                var held = new ResourceSnapshot();
+                var specialization = new ResourceSpecialization();
+                Assert.True(ResourceMaterializer.MaterializeFast(plan, inputs, ref held, ref specialization, kept: false, out _));
+                Assert.Null(ResourceMaterializer.ReadProofOf(held));
+
+                _ = ResourceMaterializer.TakeReadProofReport();
+                Assert.NotNull(ResourceMaterializer.ReadProofOf(RebuildAfterChange(memory, held, 128)));
+                for (var records = 129u; records < 133; records++)
+                {
+                    var rebuilt = RebuildAfterChange(memory, held, records);
+                    // The answer is the words' own either way.
+                    Assert.Equal(records, Assert.Single(rebuilt.Buffers)[2]);
+                    Assert.Equal(lean == 0, ResourceMaterializer.ReadProofOf(rebuilt) is not null);
+                }
+
+                var report = ResourceMaterializer.TakeReadProofReport();
+                Assert.Equal(lean == 0 ? (5L, 0L, 5L) : (1L, 4L, 5L), (Counter(report, "recorded"), Counter(report, "churning"), Counter(report, "none")));
+
+                // Back to the held words: current, and proved from the take after the next on.
+                memory.Words[2] = 64;
+                Assert.Equal(ResourceMaterializer.FastRevalidation.Current, ResourceMaterializer.RevalidateOrRebuildFast(held, out _));
+                Assert.Equal(ResourceMaterializer.FastRevalidation.Current, ResourceMaterializer.RevalidateOrRebuildFast(held, out _));
+                Assert.NotNull(ResourceMaterializer.ReadProofOf(held));
+                _ = ResourceMaterializer.TakeReadProofReport();
+                var reads = memory.Reads;
+                Assert.Equal(ResourceMaterializer.FastRevalidation.Current, ResourceMaterializer.RevalidateOrRebuildFast(held, out _));
+                Assert.Equal(reads, memory.Reads);
+                Assert.Equal(1, Counter(ResourceMaterializer.TakeReadProofReport(), "hits"));
+                return 0;
+            });
+        }
+        finally
+        {
+            LiveSwitches.ResolveLeanTakes.SetNow(saved);
+        }
+    }
+
+    // A snapshot nobody keeps records no proof; it is the one a kept materialization makes otherwise, and still revalidates.
+    [Fact]
+    public void ASnapshotThatIsNotKeptIsMaterializedWithoutAProof()
+    {
+        WithMode(ResourceMaterializer.ReadProofMode.On, () =>
+        {
+            var (plan, memory, _, inputs) = Setup();
+            _ = ResourceMaterializer.TakeReadProofReport();
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, kept: false, out _));
+            Assert.Null(ResourceMaterializer.ReadProofOf(snapshot));
+            Assert.Equal(0, Counter(ResourceMaterializer.TakeReadProofReport(), "recorded"));
+
+            var keptSnapshot = new ResourceSnapshot();
+            var keptSpecialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.MaterializeFast(plan, inputs, ref keptSnapshot, ref keptSpecialization, kept: true, out _));
+            Assert.NotNull(ResourceMaterializer.ReadProofOf(keptSnapshot));
+            Assert.Equal(keptSnapshot.Buffers, snapshot.Buffers);
+            Assert.Equal(keptSpecialization, specialization);
+
+            Assert.True(ResourceMaterializer.RevalidateFast(snapshot));
+            memory.Words[2] = 128;
+            Assert.False(ResourceMaterializer.RevalidateFast(snapshot));
+            return 0;
+        });
+    }
 }

@@ -344,7 +344,7 @@ public sealed partial class KeptStageInputsTests
     }
 
     [Fact]
-    public void ResolveShape_OffResolvesEveryFirstMissInFull()
+    public void ResolveShape_OffResolvesEveryFirstMissInFull() => WithLeanTakes(1, () =>
     {
         var saved = LiveSwitches.ResolveShapes.Value;
         try
@@ -376,12 +376,12 @@ public sealed partial class KeptStageInputsTests
         {
             LiveSwitches.ResolveShapes.SetNow(saved);
         }
-    }
+    });
 
     // With two resolvers a draw answered from its shape does not take the shared tier. A draw's user data is in its route
     // (ResolveShards.DrawRoute), so the draws of one shape go to both shards and each learns the shape once.
     [Fact]
-    public void ResolveShape_StaysOffTheSharedTierWithTwoShards()
+    public void ResolveShape_StaysOffTheSharedTierWithTwoShards() => WithLeanTakes(1, () =>
     {
         const int draws = 8;
         var cache = ShapeCache(ResolveMemoMode.On);
@@ -398,7 +398,7 @@ public sealed partial class KeptStageInputsTests
 
         Assert.Equal(2, learned.Count);
         Assert.Contains($"taken={draws - 2},kept=2,", Shapes());
-    }
+    });
 
     [Fact]
     public void ResolveShapes_DropsAllWhenFullAndTellsEqualHashesApart()

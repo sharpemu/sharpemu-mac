@@ -192,6 +192,7 @@ internal sealed class GraphicsResolveShapes
     private static readonly ThreadCounter _taken = new();
     private static readonly ThreadCounter _kept = new();
     private static readonly ThreadCounter _cleared = new();
+    private static readonly ThreadCounter _unproved = new();
     private static readonly ThreadCounter[] _notKept =
         Enumerable.Range(0, (int)ResolveShapeNotKept.Count).Select(_ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _refused =
@@ -201,9 +202,12 @@ internal sealed class GraphicsResolveShapes
     private static readonly string[] RefusalNames = ["new", "stale", "header", "semantics", "not_fast", "stage", "outputs", "tables", "layout"];
     private static readonly string[] NotKeptNames =
         ["unavailable", "mesh", "tessellation", "calls", "linked", "device_data", "content", "tables_dropped", "raw_program",
-            "vertex_entry", "pixel_entry", "no_table_metadata"];
+            "vertex_entry", "pixel_entry", "no_table_metadata", "empty_pixel"];
 
     public static void NoteTaken() => _taken.Increment();
+
+    // An answer the memo does not hold, materialized without a read proof.
+    public static void NoteUnproved() => _unproved.Increment();
 
     public static void NoteNotKept(ResolveShapeNotKept why) => _notKept[(int)why].Increment();
 
@@ -217,7 +221,7 @@ internal sealed class GraphicsResolveShapes
 
     // The resolve_shapes=(...) part of the prefetch counters.
     public static string TakeReport() => FormattableString.Invariant(
-        $"resolve_shapes=(taken={_taken.Take()},kept={_kept.Take()},cleared={_cleared.Take()},") +
+        $"resolve_shapes=(taken={_taken.Take()},kept={_kept.Take()},cleared={_cleared.Take()},unproved={_unproved.Take()},") +
         "not_kept_by=(" + string.Join(",", NotKeptNames.Select((name, index) => FormattableString.Invariant($"{name}={_notKept[index].Take()}"))) + ")," +
         "refused_by=(" + string.Join(",", RefusalNames.Select((name, index) => FormattableString.Invariant($"{name}={_refused[index].Take()}"))) + ")," +
         "stage_refused_by=(" + string.Join(",", ShaderProgramCache.UnsharedRefusalNames.Select((name, index) =>
