@@ -1,7 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -18,33 +21,56 @@ internal static class MetalDeviceAddressIndex
 {
     internal const uint IndexedFlag = 0x8000_0000u;
     internal const int HeaderDwords = 4;
+
+    /// <summary>One table entry: first page, page count (and flags above <see cref="PageCountMask"/>), base.</summary>
+    internal const int EntryBytes = 24;
+    internal const ulong PageCountMask = 0xFFFF_FFFFUL;
     internal const int MinGranuleShift = 12; // 4096 pages of 16 KiB = 64 MiB
     internal const int MaxGranules = 8192;
 
     // SHARPEMU_METAL_V2_DA_INDEX_GRANULES=<n> (up to MaxConfiguredGranules): how many granules the index may have. The
     // shader reads the granule size from the index, so no shader changes. More granules leave fewer entries to search in
-    // each, and make every submission's copy of the table that much larger (8 bytes a granule).
+    // each, at 8 bytes a granule.
     internal const int MaxConfiguredGranules = 1 << 18;
 
-    internal static int ConfiguredGranules { get; } =
+    private static readonly int? SetGranules =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_DA_INDEX_GRANULES"), out var granules)
-            ? Math.Clamp(granules, 1, MaxConfiguredGranules) : MaxGranules;
+            ? Math.Clamp(granules, 1, MaxConfiguredGranules) : null;
+
+    /// <summary>The granules of an index every submission copies.</summary>
+    internal static int ConfiguredGranules { get; } = SetGranules ?? MaxGranules;
+
+    /// <summary>The granules of an index that is kept (<see cref="MetalDeviceAddressTableVersions"/>).</summary>
+    internal static int FineGranules { get; } = SetGranules ?? MaxConfiguredGranules;
 
     /// <summary>Builds the index for entries sorted by first page, or an empty array when
     /// there are none.</summary>
     internal static uint[] Build(IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules = MaxGranules) =>
         Build(entries is List<(ulong FirstPage, ulong PageCount, ulong Base)> list
-            ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(list) : [.. entries], maxGranules, []);
+            ? CollectionsMarshal.AsSpan(list) : [.. entries], maxGranules, []);
 
     /// <summary>The index of these entries, written into <paramref name="held"/>, the
     /// words of an earlier index nobody reads any more, when it has the length the new one needs.</summary>
     internal static uint[] Build(ReadOnlySpan<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules, uint[] held)
     {
-        if (entries.Length == 0)
+        var length = Words(entries, maxGranules);
+        if (length == 0)
         {
             return [];
         }
 
+        var words = held.Length == length ? held : new uint[length];
+        Fill(entries, maxGranules, words);
+        return words;
+    }
+
+    /// <summary>The dwords of the index of these entries.</summary>
+    internal static int Words(ReadOnlySpan<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules) =>
+        entries.Length == 0 ? 0 : HeaderDwords + (Granules(entries, maxGranules).Count * 2);
+
+    private static (int Shift, ulong Base, int Count) Granules(
+        ReadOnlySpan<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules)
+    {
         var firstPage = entries[0].FirstPage;
         var lastPage = entries[^1].FirstPage;
         // A finer index than the default one may also have smaller granules.
@@ -54,36 +80,133 @@ internal static class MetalDeviceAddressIndex
             shift++;
         }
 
-        var baseGranule = firstPage >> shift;
-        var count = (int)((lastPage >> shift) - baseGranule + 1);
-        var words = held.Length == HeaderDwords + count * 2 ? held : new uint[HeaderDwords + count * 2];
+        return (shift, firstPage >> shift, (int)((lastPage >> shift) - (firstPage >> shift) + 1));
+    }
+
+    /// <summary>Writes the index of these entries, at least one, into <paramref name="words"/>, <see cref="Words"/> long.</summary>
+    internal static void Fill(
+        ReadOnlySpan<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int maxGranules, Span<uint> words)
+    {
+        var (shift, baseGranule, count) = Granules(entries, maxGranules);
+        words = words[..(HeaderDwords + (count * 2))];
         words[0] = (uint)shift;
         words[1] = (uint)count;
         words[2] = (uint)baseGranule;
         words[3] = (uint)(baseGranule >> 32);
 
-        // low(g): entries with FirstPage <= start of g. high(g): entries with FirstPage < start of g + 1.
-        var lowCursor = 0;
-        var highCursor = 0;
-        for (var granule = 0; granule < count; granule++)
+        // low(g): entries with FirstPage <= start of g. high(g): entries with FirstPage < start of g + 1. Both are the entries
+        // before g where no entry begins in it, which is nearly every granule of a fine index: those are filled in runs.
+        var windows = MemoryMarshal.Cast<uint, ulong>(words[HeaderDwords..]);
+        var cursor = 0;
+        var next = 0;
+        while (cursor < entries.Length)
         {
-            var start = (baseGranule + (ulong)granule) << shift;
-            var next = start + (1UL << shift);
-            while (lowCursor < entries.Length && entries[lowCursor].FirstPage <= start)
+            var granule = entries[cursor].FirstPage >> shift;
+            var at = (int)(granule - baseGranule);
+            windows[next..at].Fill(Window(cursor, cursor));
+            var low = cursor;
+            while (low < entries.Length && entries[low].FirstPage == granule << shift)
             {
-                lowCursor++;
+                low++;
             }
 
-            while (highCursor < entries.Length && entries[highCursor].FirstPage < next)
+            cursor = low;
+            while (cursor < entries.Length && entries[cursor].FirstPage >> shift == granule)
             {
-                highCursor++;
+                cursor++;
             }
 
-            words[HeaderDwords + granule * 2] = (uint)lowCursor;
-            words[HeaderDwords + granule * 2 + 1] = (uint)highCursor;
+            windows[at] = Window(low, cursor);
+            next = at + 1;
+        }
+    }
+
+    // The two dwords of a granule as they lie in memory.
+    private static ulong Window(int low, int high) => (uint)low | ((ulong)(uint)high << 32);
+
+    /// <summary>
+    /// Looks up the first and last byte of every entry and the bytes just outside them in a written table, the way the
+    /// shader does, and in the entries without an index. The first lookup that differs, or null.
+    /// </summary>
+    internal static string? FirstWrongLookup(
+        ReadOnlySpan<byte> table, IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries)
+    {
+        for (var index = 0; index < entries.Count; index++)
+        {
+            var (firstPage, pageCount, _) = entries[index];
+            var start = firstPage << DeviceAddressPaging.PageBits;
+            var end = (firstPage + pageCount) << DeviceAddressPaging.PageBits;
+            foreach (var address in (ReadOnlySpan<ulong>)[start - 1, start, end - 1, end])
+            {
+                var expected = Translate(entries, UpperBound(entries, [], address >> DeviceAddressPaging.PageBits), address);
+                var found = Lookup(table, entries.Count, address);
+                if (found != expected)
+                {
+                    return $"entry={index} of {entries.Count} first_page=0x{firstPage:X} pages={pageCount} address=0x{address:X} " +
+                        $"index=0x{found:X} search=0x{expected:X}";
+                }
+            }
         }
 
-        return words;
+        return null;
+    }
+
+    private static ulong Translate(IReadOnlyList<(ulong FirstPage, ulong PageCount, ulong Base)> entries, int bound, ulong address)
+    {
+        if (bound == 0)
+        {
+            return 0;
+        }
+
+        var (firstPage, pageCount, target) = entries[bound - 1];
+        return (address >> DeviceAddressPaging.PageBits) - firstPage < pageCount
+            ? target + (address - (firstPage << DeviceAddressPaging.PageBits)) : 0;
+    }
+
+    /// <summary>
+    /// sharpemu_resolve_device_address (resource_prelude.msl) over the bytes of a written table of <paramref name="count"/>
+    /// entries: the GPU address, or 0 where no entry covers the guest address.
+    /// </summary>
+    internal static ulong Lookup(ReadOnlySpan<byte> table, int count, ulong address)
+    {
+        var page = address >> DeviceAddressPaging.PageBits;
+        var words = MemoryMarshal.Cast<byte, uint>(table[(count * EntryBytes)..]);
+        var low = 0;
+        var high = count;
+        if (words.Length >= HeaderDwords)
+        {
+            var granule = (page >> (int)words[0]) - (((ulong)words[3] << 32) | words[2]);
+            if (granule < words[1])
+            {
+                low = (int)words[HeaderDwords + ((int)granule * 2)];
+                high = (int)words[HeaderDwords + ((int)granule * 2) + 1];
+            }
+        }
+
+        while (low < high)
+        {
+            var middle = low + ((high - low) >> 1);
+            if (Word(table, middle, 0) <= page)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        if (low == 0)
+        {
+            return 0;
+        }
+
+        var into = page - Word(table, low - 1, 0);
+        return into < (Word(table, low - 1, 1) & PageCountMask)
+            ? Word(table, low - 1, 2) + (into << DeviceAddressPaging.PageBits) + (address & (DeviceAddressPaging.PageSize - 1)) : 0;
+
+        static ulong Word(ReadOnlySpan<byte> table, int entry, int word) =>
+            BinaryPrimitives.ReadUInt64LittleEndian(table[((entry * EntryBytes) + (word * sizeof(ulong)))..]);
     }
 
     /// <summary>

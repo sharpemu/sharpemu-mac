@@ -183,7 +183,7 @@ internal sealed partial class MetalRenderHost
             $"da_buffer_reuses={Interlocked.Exchange(ref _deviceAddressBufferReuses, 0)} " +
             $"da_buffer_lookups={Interlocked.Exchange(ref _deviceAddressBufferLookups, 0)} " +
             $"da_table_writes={_deviceAddressTableMemo.TakeWrites()} da_table_copies={_deviceAddressTableMemo.TakeCopies()} " +
-            $"da_rebuilds={rebuilds} da_rebuilds_full={full} da_spans_resolved={spansResolved}") +
+            $"da_rebuilds={rebuilds} da_rebuilds_full={full} da_spans_resolved={spansResolved} ") +
             TakeDeviceAddressBandCounters();
     }
 

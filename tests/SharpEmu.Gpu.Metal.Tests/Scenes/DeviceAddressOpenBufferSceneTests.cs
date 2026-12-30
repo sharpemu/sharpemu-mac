@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Diagnostics;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -25,8 +26,113 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
     private static readonly System.Reflection.FieldInfo OpenSerial = typeof(SharpEmu.Gpu.Metal.V2.MetalRenderHost)
         .GetField("_submissionSerial", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 
+    private static readonly System.Reflection.FieldInfo Versions = typeof(SharpEmu.Gpu.Metal.V2.MetalRenderHost)
+        .GetField("_deviceAddressTableVersions", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    // SHARPEMU_METAL_V2_DA_FINE_INDEX off, on and verify: a table every submission copies, and one that is kept, which the
+    // first dispatch reads in the buffer it was recorded with while the second reads the new version.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void AMappingAddedWhileTheCommandBufferIsOpenReachesTheNextDispatchInIt(int fineIndex)
+    {
+        var saved = LiveSwitches.DeviceAddressFineIndex.Value;
+        LiveSwitches.DeviceAddressFineIndex.SetNow(fineIndex);
+        try
+        {
+            AddAMappingWhileTheCommandBufferIsOpen(fineIndex);
+        }
+        finally
+        {
+            LiveSwitches.DeviceAddressFineIndex.SetNow(saved);
+        }
+    }
+
+    private static readonly System.Reflection.FieldInfo TableAddress = typeof(SharpEmu.Gpu.Metal.V2.MetalRenderHost)
+        .GetField("_deviceAddressTable", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+    // A wait commits the submission a dispatch was prepared in, and a mapping moves the table before the dispatch is encoded:
+    // the submission it goes into reads the kept table the dispatch was given, so that one stays until this one completed.
     [Fact]
-    public void AMappingAddedWhileTheCommandBufferIsOpenReachesTheNextDispatchInIt()
+    public void AKeptTableIsHeldForADispatchEncodedAfterACommit()
+    {
+        var saved = LiveSwitches.DeviceAddressFineIndex.Value;
+        LiveSwitches.DeviceAddressFineIndex.SetNow(2);
+        try
+        {
+            using var rig = CreateRig(ownMemory: true);
+            if (rig is null) return;
+            var host = rig.Host;
+            host.ErrorLines = new StringWriter();
+            var region = rig.Memory.Origin + (8 * Mebibyte);
+            rig.UnmapRange(region, Mebibyte);
+            var data = rig.Memory.Allocate(4096, 256);
+            var returned = rig.Memory.Allocate(Threads * 4, 256);
+            rig.Memory.Write<uint>(data, Enumerable.Range(0, 256).Select(i => (uint)i).ToArray());
+            var dispatch = GlobalLoadStore(rig, data, returned);
+            rig.Submit(dispatch);
+            rig.Memory.Write<uint>(data, Enumerable.Range(0, 256).Select(i => (uint)i + 5).ToArray());
+
+            ulong given = 0, preparedIn = 0;
+            host.ResourcesPreparedForTest = () =>
+            {
+                host.ResourcesPreparedForTest = null;
+                given = (ulong)TableAddress.GetValue(host)!;
+                preparedIn = (ulong)OpenSerial.GetValue(host)!;
+                host.FlushCommandBuffer(SharpEmu.Gpu.Metal.V2.MetalRenderHost.MetalFlushCause.Budget);
+                rig.MapRange(region, Mebibyte);
+            };
+            rig.Submit(dispatch);
+
+            Assert.Equal(1, host.EncodedAfterCommit);
+            Assert.NotEqual(0UL, given);
+            var versions = (SharpEmu.Gpu.Metal.V2.MetalDeviceAddressTableVersions)Versions.GetValue(host)!;
+            Assert.True(versions.LastUsed(given) > preparedIn, $"held until {versions.LastUsed(given)}, prepared in {preparedIn} and read in a later one");
+            Assert.Equal(Enumerable.Range(0, (int)Threads).Select(i => (uint)i + 5 + 1000), rig.Read<uint>(returned, (int)Threads));
+            Assert.Empty(rig.Fatals);
+        }
+        finally
+        {
+            LiveSwitches.DeviceAddressFineIndex.SetNow(saved);
+        }
+    }
+
+    // The switch is read when a command buffer's table is settled: either table serves the dispatches after it.
+    [Fact]
+    public void TheFineIndexIsSwitchedBetweenCommandBuffers()
+    {
+        var saved = LiveSwitches.DeviceAddressFineIndex.Value;
+        try
+        {
+            using var rig = CreateRig();
+            if (rig is null) return;
+            var data = rig.Memory.Allocate(4096, 256);
+            var returned = rig.Memory.Allocate(Threads * 4, 256);
+            var dispatch = GlobalLoadStore(rig, data, returned);
+            long writes = 0;
+            foreach (var (fine, round) in new[] { 1, 1, 1, 1, 0, 0, 1, 2, 0, 1 }.Select((fine, round) => (fine, round)))
+            {
+                LiveSwitches.DeviceAddressFineIndex.SetNow(fine);
+                rig.Memory.Write<uint>(data, Enumerable.Range(0, 256).Select(i => (uint)(i + round)).ToArray());
+                rig.Submit(dispatch);
+                Assert.Equal(Enumerable.Range(0, (int)Threads).Select(i => (uint)(i + round) + 1000), rig.Read<uint>(returned, (int)Threads));
+                var versions = (SharpEmu.Gpu.Metal.V2.MetalDeviceAddressTableVersions?)Versions.GetValue(rig.Host);
+                var now = versions?.Counts.Writes ?? 0;
+                Assert.True(fine != 0 || now == writes, $"round {round}: {writes} -> {now}");
+                writes = now;
+            }
+
+            Assert.True(writes > 0);
+            Assert.Empty(rig.Fatals);
+        }
+        finally
+        {
+            LiveSwitches.DeviceAddressFineIndex.SetNow(saved);
+        }
+    }
+
+    private void AddAMappingWhileTheCommandBufferIsOpen(int fineIndex)
     {
         using var rig = CreateRig(ownMemory: true);
         if (rig is null) return;
@@ -93,6 +199,16 @@ public sealed class DeviceAddressOpenBufferSceneTests(ITestOutputHelper output) 
         // alone cannot show a stale table; a mapping outside every entry would read zero through it.)
         Assert.Equal(openAtSecond, tableAtSecond);
         Assert.Equal(SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current!.SpanVersion, (long)TableSpanVersion.GetValue(host)!);
+        if (fineIndex != 0)
+        {
+            // With verify each table is kept at once, the second in a buffer of its own; else the new one is copied first.
+            Assert.InRange(((SharpEmu.Gpu.Metal.V2.MetalDeviceAddressTableVersions)Versions.GetValue(host)!).BufferCount, fineIndex == 2 ? 2 : 0, 4);
+        }
+        else
+        {
+            Assert.Null(Versions.GetValue(host));
+        }
+
         // At most the one commit of the buffer that holds both (the idle commit): no split between them.
         Assert.True(host.CommittedSerial <= committedAtFirst + 1, $"committed {committedAtFirst} -> {host.CommittedSerial}");
         rig.Drain();

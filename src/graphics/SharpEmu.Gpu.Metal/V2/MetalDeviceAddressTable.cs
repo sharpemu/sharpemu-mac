@@ -96,11 +96,11 @@ internal interface IMetalGranuleRuns
 /// </summary>
 internal sealed class MetalDeviceAddressTable
 {
-    internal const int EntryBytes = 24;
+    internal const int EntryBytes = MetalDeviceAddressIndex.EntryBytes;
     internal const ulong UnnamedFlag = 1UL << 63;
     internal const ulong TrapFlag = 1UL << 62;
     internal const int GranuleShift = 32;
-    internal const ulong PageCountMask = 0xFFFF_FFFFUL;
+    internal const ulong PageCountMask = MetalDeviceAddressIndex.PageCountMask;
     internal const ulong MaxGranule = 0x3FFF_FFFFUL;
     internal const ulong MaxTrapPage = 0x3FFF_FFFFUL;
 
@@ -919,6 +919,30 @@ internal sealed class MetalDeviceAddressTable
     public void Write(Span<byte> span, MetalWindowSet? namedWindows)
     {
         span.Clear();
+        WriteEntries(span, namedWindows);
+        MemoryMarshal.AsBytes(_index.AsSpan()).CopyTo(span[(_cut.Count * EntryBytes)..]);
+    }
+
+    /// <summary>The bytes <see cref="WriteFine"/> writes for an index of at most this many granules.</summary>
+    public int FineByteSize(int granules) => Math.Max(
+        (_cut.Count * EntryBytes) + (MetalDeviceAddressIndex.Words(CollectionsMarshal.AsSpan(_cut.Entries), granules) * sizeof(uint)), EntryBytes);
+
+    /// <summary>Writes the table with an index of at most <paramref name="granules"/> granules, built in place.</summary>
+    public void WriteFine(Span<byte> span, MetalWindowSet? namedWindows, int granules)
+    {
+        if (_cut.Count == 0)
+        {
+            span.Clear();
+            return;
+        }
+
+        WriteEntries(span, namedWindows);
+        MetalDeviceAddressIndex.Fill(
+            CollectionsMarshal.AsSpan(_cut.Entries), granules, MemoryMarshal.Cast<byte, uint>(span[(_cut.Count * EntryBytes)..]));
+    }
+
+    private void WriteEntries(Span<byte> span, MetalWindowSet? namedWindows)
+    {
         var entries = CollectionsMarshal.AsSpan(_cut.Entries);
         var windows = EntryWindows;
         var granules = EntryGranules;
@@ -934,8 +958,6 @@ internal sealed class MetalDeviceAddressTable
                 trapPage >= 0 ? Trapped(pageCount, (ulong)trapPage) : named ? pageCount : Flagged(pageCount, granules[index]));
             BinaryPrimitives.WriteUInt64LittleEndian(entry[16..], address);
         }
-
-        MemoryMarshal.AsBytes(_index.AsSpan()).CopyTo(span[(entries.Length * EntryBytes)..]);
     }
 
     /// <summary>The page count an entry carries: flagged with its granule when that is not named.</summary>

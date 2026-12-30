@@ -2489,7 +2489,7 @@ internal sealed partial class MetalRenderHost
                     if (field.Kind == DescriptorBindingKind.DeviceAddressPageTable)
                     {
                         _stageUsesDeviceAddresses[stageIndex] = true;
-                        _stagePointerTables[stageIndex] = BinaryPrimitives.ReadUInt64LittleEndian(span);
+                        _stagePointerTables[stageIndex] = _deviceAddressTableVersion;
                     }
 
                     break;
@@ -2746,6 +2746,18 @@ internal sealed partial class MetalRenderHost
     private uint _deviceAddressEntryCount;
     private ulong _deviceAddressTableSerial;
     private readonly MetalDeviceAddressTable _deviceAddressTableBuilder = new();
+    // Names the table at _deviceAddressTable, whose address may have held another one before.
+    private ulong _deviceAddressTableVersion;
+    private MetalDeviceAddressTableVersions? _deviceAddressTableVersions;
+    private bool _deviceAddressTableKept;
+
+    private void HoldPreparedDeviceAddressTable()
+    {
+        if (_preparation is not null && _submissionSerial != _preparationSerial)
+        {
+            _deviceAddressTableVersions?.HoldSince(_preparationSerial, _submissionSerial);
+        }
+    }
 
     /// <summary>
     /// The sorted range table the shader binary-searches (<see cref="MetalDeviceAddressTable"/>),
@@ -2771,6 +2783,8 @@ internal sealed partial class MetalRenderHost
             return _deviceAddressTable;
         }
 
+        // A draw prepared in a submission a commit ended meanwhile is encoded in this one, with the kept table it was given.
+        HoldPreparedDeviceAddressTable();
         if (spanVersion != _deviceAddressSpanVersion)
         {
             RebuildDeviceAddressEntries(gpuMemory);
@@ -2795,9 +2809,27 @@ internal sealed partial class MetalRenderHost
                 singleCopy.NoteDeviceAddressUse(late: true, "the device-address table has no room for the trap cuts");
             }
         }
-        var range = _guestMemory.Allocate((ulong)table.ByteSize, 256, out var span);
-        WriteDeviceAddressTable(table, span, DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null);
-        _deviceAddressTable = range.GpuAddress;
+        var namedWindows = DeviceAddressReachEnabled ? _deviceAddressNamedWindows : null;
+        // SHARPEMU_METAL_V2_DA_FINE_INDEX: a table that stands gets a fine index and is kept; until then, or with 0, every
+        // submission has its own copy with a coarse one.
+        var fineIndex = SharpEmu.HLE.Diagnostics.LiveSwitches.DeviceAddressFineIndex.Value;
+        var before = _deviceAddressTableVersions?.Version ?? 0;
+        if (fineIndex != 0 && (_deviceAddressTableVersions ??= new MetalDeviceAddressTableVersions(_guestMemory)).TryTake(
+            table, namedWindows, _submissionSerial, CompletedSerial, verify: fineIndex == 2, out var kept))
+        {
+            _deviceAddressTable = kept;
+            _deviceAddressTableVersion += _deviceAddressTableVersions.Version != before || !_deviceAddressTableKept ? 1UL : 0;
+            _deviceAddressTableKept = true;
+        }
+        else
+        {
+            var range = _guestMemory.Allocate((ulong)table.ByteSize, 256, out var span);
+            WriteDeviceAddressTable(table, span, namedWindows);
+            _deviceAddressTable = range.GpuAddress;
+            _deviceAddressTableVersion++;
+            _deviceAddressTableKept = false;
+        }
+
         _deviceAddressEntryCount = (uint)table.Count;
         _deviceAddressTableSerial = _submissionSerial;
         return _deviceAddressTable;
