@@ -345,6 +345,7 @@ public sealed class RepeatDrawTests : IDisposable
         if (a.ContextStamp != b.ContextStamp) return "context_stamp";
         if (a.DynamicStamp != b.DynamicStamp) return "dynamic_stamp";
         if (a.TargetVersion != b.TargetVersion) return "target_version";
+        if (a.AttachmentVersion != b.AttachmentVersion || a.DepthUse != b.DepthUse) return "attachment_version";
         if (a.Dynamic != b.Dynamic) return "dynamic";
         if (a.WritesMemory != b.WritesMemory) return "writes_memory";
         if (a.WriteStages != b.WriteStages) return "write_stages";

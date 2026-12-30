@@ -44,6 +44,10 @@ internal sealed class DrawResolution
     public ulong TargetInterfaceStamp;
     public ulong TargetProgramsStamp;
     public uint TargetVersion;
+    // The TargetVersion of the first layout with these attachments: layouts that differ in how a draw tests and writes depth
+    // and stencil, or in whether its pixel stage runs, share it (RenderExecutor.SameAttachments).
+    public uint AttachmentVersion;
+    public DepthAttachmentUse DepthUse;
     public TargetLayoutStamp Targets;
     public int ColorCount;
     public readonly ColorTargetResolution[] Colors = new ColorTargetResolution[RenderingState.ColorAttachmentCapacity];
@@ -132,7 +136,7 @@ internal readonly record struct PipelineKey(
         return true;
     }
 
-    private static bool SameBuffers(VertexInputBuffer[] first, VertexInputBuffer[] second)
+    internal static bool SameBuffers(VertexInputBuffer[] first, VertexInputBuffer[] second)
     {
         if (ReferenceEquals(first, second))
         {
@@ -155,7 +159,7 @@ internal readonly record struct PipelineKey(
         return true;
     }
 
-    private static bool SameAttributes(VertexAttributeResource[] first, VertexAttributeResource[] second)
+    internal static bool SameAttributes(VertexAttributeResource[] first, VertexAttributeResource[] second)
     {
         if (ReferenceEquals(first, second))
         {

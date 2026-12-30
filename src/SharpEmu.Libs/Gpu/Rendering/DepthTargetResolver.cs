@@ -15,6 +15,25 @@ public readonly record struct StencilOperations(GpuStencilOp FailOperation, GpuS
 
 public readonly record struct StencilMasks(uint CompareMask, uint WriteMask, uint Reference);
 
+/// <summary>
+/// What a draw's depth and stencil state asks of the acquisition of its depth attachment, besides the clears: an attachment
+/// acquired for some of these uses serves a draw with no others (RenderRecorder.TargetReuse.cs). The host decides its
+/// acquisition by these same bits, so nothing it reads of the state can be missing here.
+/// </summary>
+[Flags]
+public enum DepthAttachmentUse : byte
+{
+    None = 0,
+    // The attachment's texture can change under the draw.
+    Writes = 1,
+    // It can change in its depth plane, not only in its stencil.
+    WritesDepthPlane = 2,
+    // The stencil plane is tested, written or cleared.
+    UsesStencil = 4,
+    // The registers name an aspect the draw writes: the HTILE of the surface falls behind it.
+    WritesAspects = 8,
+}
+
 // The depth and stencil pipeline state of a draw, resolved from the context bank.
 public readonly record struct DepthStencilState(
     bool DepthClearEnabled,
@@ -59,6 +78,32 @@ public readonly record struct DepthStencilState(
         }
 
         return writes;
+    }
+
+    public DepthAttachmentUse Uses(GpuFormat format)
+    {
+        var aspects = AttachmentWriteAspects(format);
+        var hasDepth = (ViewFormatRules.DepthAspects(format) & GpuImageAspect.DepthBit) != 0;
+        var uses = aspects != GpuImageAspect.None ? DepthAttachmentUse.WritesAspects : DepthAttachmentUse.None;
+        // The guest state calls a draw with depth writes on and the depth test off read-only, but the host's writes depth
+        // whenever writes are on (the test becomes Always).
+        if (aspects != GpuImageAspect.None || (DepthWriteEnabled && hasDepth))
+        {
+            uses |= DepthAttachmentUse.Writes;
+        }
+
+        // A format without a depth aspect keeps everything in what it calls its data.
+        if (!hasDepth || (aspects & GpuImageAspect.DepthBit) != 0 || DepthWriteEnabled)
+        {
+            uses |= DepthAttachmentUse.WritesDepthPlane;
+        }
+
+        if (StencilTestEnabled || StencilClearEnabled || (aspects & GpuImageAspect.StencilBit) != 0)
+        {
+            uses |= DepthAttachmentUse.UsesStencil;
+        }
+
+        return uses;
     }
 
     public bool IsReadOnly(GpuFormat format) => AttachmentWriteAspects(format) == GpuImageAspect.None;
