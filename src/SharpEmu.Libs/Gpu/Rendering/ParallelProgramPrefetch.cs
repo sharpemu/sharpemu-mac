@@ -958,7 +958,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
     public (long NoJob, long OtherBanks, long Compute) TakeGraphicsMissCounters() =>
         (Interlocked.Exchange(ref _takeMissNoJob, 0), Interlocked.Exchange(ref _takeMissBanks, 0), Interlocked.Exchange(ref _takeMissCompute, 0));
 
-    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs)
+    public bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other)
     {
         programs = null!;
         var job = Current;
@@ -1027,7 +1027,8 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             }
 
             ReleaseAssumptions(job);
-            return false;
+            // A job left empty because the draw drew nothing then was not refused: it holds nothing (State 3).
+            return job.State != 3 && TryRepairTake(job, banks, in inputs, DrawLookaheadRefusal.Abandoned, path, out programs);
         }
 
         var refusal = !job.Inputs.Equals(inputs) ? DrawLookaheadRefusal.Inputs
@@ -1075,7 +1076,12 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             }
 
             Interlocked.Increment(ref _refusedCount);
-            return false;
+            if (refusal == DrawLookaheadRefusal.Ownership)
+            {
+                _concurrent.NoteDrawTakeRefused();
+            }
+
+            return TryRepairTake(job, banks, in inputs, refusal, path, out programs);
         }
 
         Interlocked.Increment(ref _takenCount);
@@ -1659,7 +1665,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             $"alloc_b_per_job={(sampledJobs == 0 ? 0 : sampledBytes / (double)sampledJobs).ToString("F0", culture)} " +
             $"alloc_by_path=({TakeAllocationByPath()}) alloc_by_step=({TakeAllocationByStep(sampledJobs)}) " +
             $"wait_by=({TakeWaitsByKind()}) {SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakePlanningReport()} " +
-            $"resolver_cpu_ms={cpuMs.ToString("F1", culture)} {TakeShardReport(shardCpu)} {ResolveDelta.TakeReport()} " +
+            $"resolver_cpu_ms={cpuMs.ToString("F1", culture)} {TakeShardReport(shardCpu)} {ResolveDelta.TakeReport()} {TakeRepairReport()} " +
             SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakeGraphicsResolveReport();
     }
 

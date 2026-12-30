@@ -152,6 +152,11 @@ public interface IConcurrentResolveHost
     {
     }
 
+    // The same for a draw's resolution: only counted, by what refused it.
+    void NoteDrawTakeRefused()
+    {
+    }
+
     // On the render thread, once a taken resolution's assumptions were checked: the host may reuse
     // them for a later resolution.
     void ReleaseAssumptions(object assumptions)
@@ -203,7 +208,8 @@ public enum DispatchEffectKind : byte
 // from the same register banks with the same inputs; otherwise it resolves its programs itself.
 public interface IProgramPrefetch
 {
-    bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs);
+    // path: what asks, for the count of the refused.
+    bool TryTakeGraphics(RegisterBanks banks, in GraphicsProgramInputs inputs, out GraphicsPrograms programs, DrawTakePath path = DrawTakePath.Other);
 
     // The draw running now needs no programs: its job, if it has one, is given up where the draw runs.
     void DropGraphics(RegisterBanks banks)

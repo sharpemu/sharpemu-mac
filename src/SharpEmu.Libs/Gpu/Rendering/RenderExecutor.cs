@@ -615,7 +615,8 @@ public sealed partial class RenderExecutor
 
         record.TargetsResolved = true;
 
-        ResolveShaderPrograms(banks, ref state, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, ref state, arguments.IndirectArgumentsAddress != 0 ? DrawTakePath.IndexedIndirect : DrawTakePath.Indexed,
+            indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 && _host.TakesTargetlessIndirectDrawArguments &&
             MayRetainTargetlessDraw(ref state))
         {
@@ -1068,7 +1069,8 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        ResolveShaderPrograms(banks, ref state, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, ref state, arguments.IndirectArgumentsAddress != 0 ? DrawTakePath.AutoIndirect : DrawTakePath.Auto,
+            indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 &&
             (_host.TakesTargetlessIndirectDrawArguments
                 ? MayRetainTargetlessDraw(ref state)
@@ -1790,7 +1792,7 @@ public sealed partial class RenderExecutor
         resolution.ValidatedUserConfigStamp = userConfigStamp;
     }
 
-    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, bool indexed = false, bool indirect = false)
+    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, DrawTakePath path, bool indexed = false, bool indirect = false)
     {
         if (state.Programs is not null)
         {
@@ -1828,7 +1830,7 @@ public sealed partial class RenderExecutor
         // Read before the take and before a resolution: a program state that moves after this read (the take checks the job's
         // against the state at the take) leaves the carry a stale stamp, so it refuses.
         var programState = ProgramState;
-        if (Prefetch is { } prefetch && prefetch.TryTakeGraphics(banks, in inputs, out var prefetched))
+        if (Prefetch is { } prefetch && prefetch.TryTakeGraphics(banks, in inputs, out var prefetched, path))
         {
             state.Programs = prefetched;
             NoteResolvedPrograms(banks, in inputs, programState, prefetched);
