@@ -20,6 +20,7 @@
     <Compile Include="../SharpEmu.Gpu.Metal.Tests/Scenes/ScenePm4.cs" Link="Scenes/ScenePm4.cs" />
     <Compile Include="../SharpEmu.Gpu.Metal.Tests/Scenes/SceneState.cs" Link="Scenes/SceneState.cs" />
     <Compile Include="../SharpEmu.Gpu.Metal.Tests/Scenes/SceneDraws.cs" Link="Scenes/SceneDraws.cs" />
+    <Compile Include="../SharpEmu.Gpu.Metal.Tests/Scenes/SceneTestBase.cs" Link="Scenes/SceneTestBase.cs" />
     <Compile Include="../SharpEmu.Gpu.Metal.Tests/Scenes/ScenePrograms.cs" Link="Scenes/ScenePrograms.cs" />
     <Compile Include="../SharpEmu.ShaderCompiler.Metal.Tests/MetalNative.cs" Link="Fixtures/MetalNative.cs" />
     <Compile Include="../SharpEmu.ShaderCompiler.Metal.Tests/MetalNative.DeviceMemory.cs" Link="Fixtures/MetalNative.DeviceMemory.cs" />
