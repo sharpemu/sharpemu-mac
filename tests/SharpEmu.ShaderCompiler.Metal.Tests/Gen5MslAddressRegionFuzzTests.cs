@@ -420,7 +420,9 @@ public sealed class Gen5MslAddressRegionFuzzTests(ITestOutputHelper output)
     {
         List<string> wrong = shape switch
         {
-            Shape.PageBehindTheRange => [source.Replace("page - range.first_page < page_count", "page - range.first_page <= page_count", StringComparison.Ordinal)],
+            // The page behind the range counts as its next one, in the flat table's text.
+            Shape.PageBehindTheRange => [source.Replace("    uint page = flat[slot];\n    uint pages",
+                "    uint page = (flat[slot] & 0x7FFFFFFFu) == 0u && flat[slot - 1u] != 0u ? flat[slot - 1u] + 1u : flat[slot];\n    uint pages", StringComparison.Ordinal)],
             Shape.LastDwordOfTheRange => [Regex.Replace(source, @"(= sharpemu_load_outside_region\(.*), 1u\);", "$1, 4u);")],
             Shape.HalfReload or Shape.ReloadAtTheEndOfABlock or Shape.BothBasesAtOnce or Shape.EightDwords =>
                 [.. Refresh.Matches(source).Select(match => source.Remove(match.Index, match.Length))],

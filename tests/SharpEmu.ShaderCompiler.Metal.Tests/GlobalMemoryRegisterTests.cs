@@ -120,7 +120,9 @@ public sealed class GlobalMemoryRegisterTests
     [Fact]
     public void AddressRangeLookup_CoversTheWholeTable()
     {
-        var source = Compile(12u);
+        // SHARPEMU_MSL_FLAT_ADDRESSES=0; the flat table has no search.
+        Assert.DoesNotContain("step <", Compile(12u));
+        var source = Compile(12u, options: new Gen5MslCodegenOptions { FlatDeviceAddresses = false });
         Assert.Contains($"min(sharpemu_resources.address_range_count & 0x7FFFFFFFu, {Gen5MslTranslator.MaxAddressRangeCount}u)", source);
         Assert.Contains($"step < {Gen5MslTranslator.AddressRangeSearchSteps}u", source);
         Assert.Contains("min(sharpemu_resources.address_range_count & 0x7FFFFFFFu, 65536u)", source);
@@ -134,10 +136,10 @@ public sealed class GlobalMemoryRegisterTests
     private static uint Word(uint opcode, bool returnsValue) =>
         0xDC00_8000u | (opcode << 18) | (returnsValue ? 1u << 16 : 0);
 
-    private static string Compile(uint opcode, bool returnsValue = false)
+    private static string Compile(uint opcode, bool returnsValue = false, Gen5MslCodegenOptions? options = null)
     {
         var fixture = new Gen5ComputeFixture("global-registers", [Word(opcode, returnsValue), 0x0810_0309, 0xBF81_0000], 16, 64);
-        return Gen5ComputeFixtures.CompileRequestOrThrow(fixture).Source;
+        return Gen5ComputeFixtures.CompileRequestOrThrow(fixture, options: options).Source;
     }
 
     // Where a device exists, the emitted source must also be valid Metal.
