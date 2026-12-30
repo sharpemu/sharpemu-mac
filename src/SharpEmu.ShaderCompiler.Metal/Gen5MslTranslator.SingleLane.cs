@@ -166,7 +166,7 @@ public static partial class Gen5MslTranslator
                 : null;
 
         private bool IsLaneBranch(int block) =>
-            LanePlan is { } plan && _blockTerminators[block] is { Kind: TerminatorKind.CondJump, BranchPc: { } pc } &&
+            IsLaneSkip(block) || LanePlan is { } plan && _blockTerminators[block] is { Kind: TerminatorKind.CondJump, BranchPc: { } pc } &&
             plan.LaneBranches.Contains(pc);
 
         // Opens a conditional or, with its blocks, a loop; what it returns goes to LeaveLaneConstruct.
@@ -186,7 +186,7 @@ public static partial class Gen5MslTranslator
             var depth = _laneConstructs.Count;
             for (var block = 0; block < body.Length; block++)
             {
-                if (body[block] && !StaysInItsRound(block, body))
+                if (body[block] && !StaysInItsRound(block, body) && !SkipsInItsRound(block, body))
                 {
                     EnterLaneBranch(block);
                 }
@@ -224,7 +224,11 @@ public static partial class Gen5MslTranslator
         // Called for every copy of a block the structured body gets.
         private void NoteStructuredBlock(int block)
         {
-            if (_stage == Gen5MslStage.Compute)
+            if (TakesLaneSkips)
+            {
+                NoteLaneSkipBlock(block);
+            }
+            else if (_stage == Gen5MslStage.Compute)
             {
                 NoteStructuredComputeBlock(block);
             }
@@ -240,6 +244,12 @@ public static partial class Gen5MslTranslator
         {
             // What an attempt at the structured form found went with that attempt.
             ResetLaneConstructs();
+            if (TakesLaneSkips)
+            {
+                RefuseLaneSkips(form);
+                return;
+            }
+
             if (LanePlan is not { LaneBranches: { Count: > 0 } branches })
             {
                 return;

@@ -59,6 +59,9 @@ public sealed class MslHalfLocalBranchTests
 
     private const string HalfLocalTest = "sharpemu_ballot(exec) == 0u";
 
+    // What a half skips alone, a lane may too, by another test (MslLaneSkipTests).
+    private static readonly Gen5MslCodegenOptions HalfSkips = new() { LaneSkips = false };
+
     private static Gen5MslShader Compile(Gen5ComputeFixture fixture, Gen5MslCodegenOptions options)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64);
@@ -85,7 +88,7 @@ public sealed class MslHalfLocalBranchTests
     public void ALaneLocalIf_TestsEachHalfsLanes_AndStoresTheSame(uint threshold)
     {
         var fixture = new Gen5ComputeFixture($"half-branch-{threshold}", StoreIfProgram(threshold), 8, 64 * 4);
-        var half = Compile(fixture, new Gen5MslCodegenOptions());
+        var half = Compile(fixture, HalfSkips);
         var before = Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false });
         var guarded = Compile(fixture, new Gen5MslCodegenOptions(ExecGuardElision: false) { HalfLocalExecBranches = false });
 
@@ -128,7 +131,7 @@ public sealed class MslHalfLocalBranchTests
             return shader;
         }
 
-        var half = Build(new Gen5MslCodegenOptions());
+        var half = Build(HalfSkips);
         var before = Build(new Gen5MslCodegenOptions { HalfLocalGroupBranches = false });
         Assert.Contains("sharpemu_wave_pair", before.Source);
         Assert.Contains(HalfLocalTest, half.Source);
@@ -160,7 +163,7 @@ public sealed class MslHalfLocalBranchTests
     public void ABodyThatLeavesALiveScalarBehind_KeepsTheWholeWaveTest()
     {
         var fixture = new Gen5ComputeFixture("half-branch-live-scalar", LiveScalarProgram, 8, 64 * 4);
-        var shader = Compile(fixture, new Gen5MslCodegenOptions());
+        var shader = Compile(fixture, HalfSkips);
         Assert.DoesNotContain(HalfLocalTest, shader.Source);
 
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
@@ -180,7 +183,7 @@ public sealed class MslHalfLocalBranchTests
     public void ABodyThatReadsAnotherLane_KeepsTheWholeWaveTest()
     {
         var fixture = new Gen5ComputeFixture("half-branch-cross-lane", CrossLaneProgram, 8, 64 * 4);
-        Assert.DoesNotContain(HalfLocalTest, Compile(fixture, new Gen5MslCodegenOptions()).Source);
+        Assert.DoesNotContain(HalfLocalTest, Compile(fixture, HalfSkips).Source);
     }
 
     // Lanes 0..19 take an if whose body is `body` (the high half has none of them); `after` runs
@@ -258,7 +261,7 @@ public sealed class MslHalfLocalBranchTests
     public void TheBodyProof_TakesExactlyTheHalfLocalShapes(string name, uint[] program, bool halfLocal)
     {
         var fixture = new Gen5ComputeFixture($"half-branch-proof-{name}", program, 8, (64 + 2) * 4);
-        var half = Compile(fixture, new Gen5MslCodegenOptions());
+        var half = Compile(fixture, HalfSkips);
         if (halfLocal)
         {
             Assert.Contains(HalfLocalTest, half.Source);
@@ -306,7 +309,7 @@ public sealed class MslHalfLocalBranchTests
             0xBF810000,               // s_endpgm
         ];
         var fixture = new Gen5ComputeFixture("half-branch-exec-pair", program, 8, 64 * 4);
-        var shader = Compile(fixture, new Gen5MslCodegenOptions());
+        var shader = Compile(fixture, HalfSkips);
         Assert.DoesNotContain(HalfLocalTest, shader.Source);
         AssertStores(fixture, shader, _ => 8);
     }
@@ -328,7 +331,7 @@ public sealed class MslHalfLocalBranchTests
                 : instruction)],
         };
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, 64, 64, program: linked);
-        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, new Gen5MslCodegenOptions()), error);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error, HalfSkips), error);
         Assert.DoesNotContain(HalfLocalTest, shader.Source);
     }
 
@@ -363,7 +366,7 @@ public sealed class MslHalfLocalBranchTests
             0xBF810000,               // s_endpgm
         ];
         var fixture = new Gen5ComputeFixture("half-branch-two-rounds", program, 8, 64 * 4);
-        var shader = Compile(fixture, new Gen5MslCodegenOptions());
+        var shader = Compile(fixture, HalfSkips);
         Assert.Equal(1, Count(shader.Source, HalfLocalTest));
         AssertStores(fixture, shader, static lane => lane < 4 ? lane + 5 : lane < 8 ? 9 : lane < 10 ? 3 : 0);
     }
@@ -386,7 +389,7 @@ public sealed class MslHalfLocalBranchTests
             0xBEFE0402,               // s_mov_b64 exec, s[2:3]
         ]);
         var fixture = new Gen5ComputeFixture("half-branch-one-exchanges", program, 8, 64 * 4);
-        var half = Compile(fixture, new Gen5MslCodegenOptions());
+        var half = Compile(fixture, HalfSkips);
         Assert.Equal(1, Count(half.Source, HalfLocalTest));
         AssertStores(fixture, half, static lane => lane < 10 ? lane + 5 : lane < 20 ? 3 : 0);
     }

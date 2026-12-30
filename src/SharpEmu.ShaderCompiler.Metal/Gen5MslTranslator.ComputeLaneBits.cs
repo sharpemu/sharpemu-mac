@@ -155,7 +155,7 @@ public static partial class Gen5MslTranslator
         /// lane to be in another round than the rest.</summary>
         private bool StaysInItsRound(int block, bool[] loop)
         {
-            if (_stage != Gen5MslStage.Compute || !IsLaneBranch(block) ||
+            if (_stage != Gen5MslStage.Compute || !MasksHoldLaneBits || !IsLaneBranch(block) ||
                 !_laneBits!.Regions.TryGetValue(_blockTerminators[block].BranchPc!.Value, out var region))
             {
                 return false;

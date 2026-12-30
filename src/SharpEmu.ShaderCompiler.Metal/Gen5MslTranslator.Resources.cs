@@ -153,6 +153,17 @@ public static partial class Gen5MslTranslator
                 Console.Error.WriteLine($"[MSL][LANE-BITS] 0x{request.Hash:X16} retranslated with ballots: {error}");
                 options = options with { PixelLaneBits = false, ComputeLaneBits = false };
             }
+            else if (context.TakesLaneSkips && context.SingleLaneRefusal is not null)
+            {
+                // The half takes these branches, as without the option.
+                Interlocked.Increment(ref _laneSkipsRefused);
+                if (context.BranchesForTheWave.IsSubsetOf(waveBranches))
+                {
+                    options = options with { LaneSkips = false };
+                }
+
+                waveBranches.UnionWith(context.BranchesForTheWave);
+            }
             else if (options.HalfLocalWaveLoops && context.HalfLocalLoopExchanged)
             {
                 options = options with { HalfLocalWaveLoops = false };
@@ -323,6 +334,7 @@ public static partial class Gen5MslTranslator
             IReadOnlySet<uint> waveBranches)
         {
             _refusedHalfBranches = refusedHalfBranches;
+            _refusedLaneSkips = waveBranches;
             _request = request;
             _options = options;
             _sharedCalls = sharedCalls;

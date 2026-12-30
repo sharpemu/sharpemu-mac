@@ -553,6 +553,10 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_COMPUTE_LANE_BITS=0 keeps the ballots in every compute program.</summary>
     public bool ComputeLaneBits { get; init; } = true;
 
+    /// <summary>A body each half of a wave64 compute wave may skip alone is skipped by each lane on its own, if nothing in it
+    /// asks for a lane that is off (Gen5MslTranslator.LaneSkips.cs). SHARPEMU_MSL_LANE_SKIPS=0 leaves it to the half.</summary>
+    public bool LaneSkips { get; init; } = true;
+
     public static Gen5MslCodegenOptions FromEnvironment { get; } = new(
         StructuredControlFlow: Environment.GetEnvironmentVariable("SHARPEMU_MSL_STRUCTURED") != "0",
         RegisterAllocation: Environment.GetEnvironmentVariable("SHARPEMU_MSL_REGALLOC") != "0",
@@ -647,6 +651,7 @@ public sealed record Gen5MslCodegenOptions(
             _ => Gen5MslLabelledFlow.AsLastResort,
         },
         ComputeLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_COMPUTE_LANE_BITS") != "0",
+        LaneSkips = Environment.GetEnvironmentVariable("SHARPEMU_MSL_LANE_SKIPS") != "0",
         PixelLaneBits = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_LANE_BITS") != "0",
         SinglePixelLanes = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PIXEL_SINGLE_LANE") != "0",
         ShaderClockWideStep = Environment.GetEnvironmentVariable("SHARPEMU_METAL_SHADER_CLOCK_STEP") != "0",

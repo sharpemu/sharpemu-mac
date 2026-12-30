@@ -339,7 +339,7 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
             Assert.True(MetalNative.IsAvailable, "A Metal device is required.");
         }
 
-        var (alone, wrong) = (0, new List<string>());
+        var (alone, lanes, wrong) = (0, 0, new List<string>());
         for (var seed = first; seed < first + count; seed++)
         {
             var asm = new Asm(new Random(seed), waves);
@@ -348,13 +348,15 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
             var threads = seed % 4 == 3 ? (uint)((waves - 1) * 64) + 20u + (uint)(seed % 40) : ShaderCompileRequest.UnboundedThreadCount;
             var fixture = Fixture($"half-branch-fuzz-{seed}", words, waves);
             // A loop each half runs alone tests its lanes with the same words (Gen5MslTranslator.GroupWaves.cs).
-            if (HalfLocalTests(Compile(fixture, new Gen5MslCodegenOptions(), threads, waves)) <=
+            var half = Compile(fixture, HalfSkips, threads, waves);
+            if (HalfLocalTests(half) <=
                 HalfLocalTests(Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false }, threads, waves)))
             {
                 continue;
             }
 
             alone++;
+            lanes += Compile(fixture, new Gen5MslCodegenOptions(), threads, waves).Source != half.Source ? 1 : 0;
             if (!executes)
             {
                 continue;
@@ -366,9 +368,10 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
             }
         }
 
-        output.WriteLine($"{alone} of {count} programs have a branch a half takes alone");
+        output.WriteLine($"{alone} of {count} programs have a branch a half takes alone, {lanes} one a lane does");
         Assert.True(wrong.Count == 0, $"{wrong.Count} of {alone} differ\n{string.Join('\n', wrong.Take(5))}");
         Assert.True(alone * 5 >= count, $"only {alone} of {count} programs have a branch a half takes alone");
+        Assert.True(lanes * 2 >= alone, $"only {lanes} of {alone} programs have a branch a lane takes alone");
     }
 
     // The same with values that are often one for the whole wave: compares and first-lane reads of them need no exchange
@@ -412,23 +415,27 @@ public sealed class MslHalfLocalBranchFuzzTests(ITestOutputHelper output)
         Assert.True(alone * 3 >= count, $"only {alone} of {count} programs lose an exchange");
     }
 
-    /// <summary>The first stored word the two forms disagree on, or null.</summary>
+    // Without the branches each lane takes on its own (Gen5MslTranslator.LaneSkips.cs), whose text is another.
+    private static readonly Gen5MslCodegenOptions HalfSkips = new() { LaneSkips = false };
+
+    /// <summary>The first stored word the forms disagree on, or null.</summary>
     private static string? Difference(uint[] words, uint threads, int waves)
     {
         var fixture = Fixture("half-branch-fuzz", words, waves);
-        var half = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions(), threads, waves), waves);
+        var lane = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions(), threads, waves), waves);
+        var half = Execute(fixture, Compile(fixture, HalfSkips, threads, waves), waves);
         var whole = Execute(fixture, Compile(fixture, new Gen5MslCodegenOptions { HalfLocalExecBranches = false }, threads, waves), waves);
         var pairs = Execute(fixture, Compile(fixture,
             new Gen5MslCodegenOptions(ExecGuardElision: false, DeadMaskBallotElision: false) { HalfLocalExecBranches = false, WaveUniformValues = false }, threads, waves), waves);
-        if (pairs.AsSpan().SequenceEqual(half) && pairs.AsSpan().SequenceEqual(whole))
+        if (pairs.AsSpan().SequenceEqual(lane) && pairs.AsSpan().SequenceEqual(half) && pairs.AsSpan().SequenceEqual(whole))
         {
             return null;
         }
 
-        var at = Math.Min(pairs.AsSpan().CommonPrefixLength(half), pairs.AsSpan().CommonPrefixLength(whole)) / 4;
+        var at = new[] { lane, half, whole }.Min(bytes => pairs.AsSpan().CommonPrefixLength(bytes)) / 4;
         uint Word(byte[] bytes) => BitConverter.ToUInt32(bytes, at * 4);
         var stored = at - (Reserved(waves) / 4);
-        return $"v{5 + (stored / (64 * waves))} of lane {stored % (64 * waves)}: alone {Word(half):X}, whole wave {Word(whole):X}, every mask a pair {Word(pairs):X}";
+        return $"v{5 + (stored / (64 * waves))} of lane {stored % (64 * waves)}: lane alone {Word(lane):X}, half alone {Word(half):X}, whole wave {Word(whole):X}, every mask a pair {Word(pairs):X}";
     }
 
     /// <summary>The program with every instruction gone that the difference does not need, as words for a disassembler.</summary>

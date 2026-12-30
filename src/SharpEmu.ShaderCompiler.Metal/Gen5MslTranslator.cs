@@ -1035,6 +1035,7 @@ public static partial class Gen5MslTranslator
                     return false;
                 }
 
+                FindLaneSkips();
                 if (ExactLanesRefusal is { } refusal)
                 {
                     error = $"the exact unobserved-write analysis does not describe the text of {refusal}";
@@ -2788,6 +2789,7 @@ public static partial class Gen5MslTranslator
                 {
                     RestoreConvertedMasks(converted);
                     NoteLaneUse(blockIndex, instruction, convertedFrom);
+                    NoteFirstLaneRead(blockIndex, instruction, convertedFrom);
                     EmitInterpolationRewrites(instruction.Pc);
                     ReleaseGuestLaneSlots(instruction);
                     if (waveReductions is not null)
