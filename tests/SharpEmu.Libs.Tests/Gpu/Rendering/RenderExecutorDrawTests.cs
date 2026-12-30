@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Reflection;
+using SharpEmu.HLE.Diagnostics;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Images;
@@ -2331,6 +2332,8 @@ public sealed class RenderExecutorDrawTests : IDisposable
     [Fact]
     public void Pipeline_IsKeptUntilSomethingItIsBuiltFromChanges()
     {
+        // The pipeline of the draw before alone: the memo (PipelineMemoTests) answers a change of stamps by the values.
+        using var withoutMemo = new SwitchValue(LiveSwitches.PipelineMemo, 0);
         var banks = Banks(withDepth: true);
         _executor.DrawIndexed(1, banks, Indexed(3));
         _executor.DrawIndexed(1, banks, Indexed(3));

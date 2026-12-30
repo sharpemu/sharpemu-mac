@@ -1240,6 +1240,8 @@ public sealed partial class RenderExecutor
         record.ContextStamp = banks.ContextStamp;
         record.DynamicStamp = banks.Stamp(RegisterStamp.ContextDynamic);
         record.TargetVersion = _drawResolution.TargetVersion;
+        record.AttachmentVersion = _drawResolution.AttachmentVersion;
+        record.DepthUse = _drawResolution.DepthUse;
         record.Dynamic = ResolveDynamicState(banks, in state, WrittenColorTargets(context, in state, pixelProgram), record.SubmitId, record.PacketAddress);
         if (record.Dynamic.DepthBiasPerFace && DrawWritesMemory(vertexInput.StageRef))
         {

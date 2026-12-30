@@ -273,6 +273,18 @@ public static class LiveSwitches
     // added (MetalRenderHost.ReadBindingMemoRanges.cs).
     public static readonly LiveSwitch ReadBindingOwnerStamp = Add(Flag("SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP"));
 
+    // A draw that tests or writes depth and stencil another way than the draw before it, in the same pass and with the same
+    // targets, keeps their images and views (RenderRecorder.TargetReuse.cs).
+    public static readonly LiveSwitch KeepTargetsAcrossDepthState = Add(Verified("SHARPEMU_KEEP_TARGETS_ACROSS_DEPTH_STATE"));
+
+    // The draw behind one whose fragment stores wait for the end of the pass keeps its targets, when the stores cannot reach
+    // their bytes (RenderRecorder.TargetReuse.cs).
+    public static readonly LiveSwitch KeepTargetsBehindStores = Add(Verified("SHARPEMU_KEEP_TARGETS_BEHIND_STORES"));
+
+    // The pipeline of a draw is answered from the registers and handles its lookup reads, compared as words, before the full
+    // description is built and hashed (PipelineMemo).
+    public static readonly LiveSwitch PipelineMemo = Add(Verified("SHARPEMU_PIPELINE_MEMO"));
+
     // What the GPU worker resolved against the guest's mapping is not resolved again while that mapping stands: the alias of
     // a read-only binding answered from an earlier one, and that a range is mapped whole (MetalRenderHost.MappingStamp.cs).
     public static readonly LiveSwitch MappingStamp = Add(Verified("SHARPEMU_METAL_V2_MAPPING_STAMP"));

@@ -22,6 +22,7 @@ internal sealed partial class RenderRecorder
         NoteFoundTargets(in template.State, ref state);
         RenderExecutor.DropUnwrittenColorTargets(template.Context, ref state, state.PixelActive ? state.Programs.PixelInput.StageRef.Program : null);
         AcquireAttachments(template.Context, ref state);
+        NoteAcquiredTargets(template);
         rendering = state.Rendering;
     }
 

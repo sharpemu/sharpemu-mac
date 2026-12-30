@@ -288,6 +288,9 @@ internal sealed class RecordingRenderHost : IRenderHost
     public DrawScopeToken Scope { get; set; }
     public bool EndScopeOnBindingCommit { get; set; }
 
+    // Runs inside a draw, behind the restore or the acquisition of its targets.
+    public Action? OnBindingCommit { get; set; }
+
     public DrawScopeToken DrawScope => Scope;
 
     public bool WideTargetReuse { get; set; }
@@ -433,6 +436,8 @@ internal sealed class RecordingRenderHost : IRenderHost
         {
             Scope = default;
         }
+
+        OnBindingCommit?.Invoke();
     }
 
     public void SetDynamicState(in DynamicDrawState state)
@@ -923,6 +928,22 @@ internal sealed class RecordingRenderHost : IRenderHost
 }
 
 // Hands back the configured programs and records every pipeline request.
+// A live switch at a value for the length of a test.
+internal readonly struct SwitchValue : IDisposable
+{
+    private readonly SharpEmu.HLE.Diagnostics.LiveSwitch _item;
+    private readonly int _initial;
+
+    public SwitchValue(SharpEmu.HLE.Diagnostics.LiveSwitch item, int value)
+    {
+        _item = item;
+        _initial = item.Value;
+        item.SetNow(value);
+    }
+
+    public void Dispose() => _item.SetNow(_initial);
+}
+
 internal sealed class FakePipelineProvider : IShaderPipelineProvider
 {
     internal Action<VertexStageRegisters>? BeforeGraphicsResolve { get; set; }
@@ -1023,6 +1044,8 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         DrawIndexedArguments? originalIndirectIndexedDraw = null) =>
         UnsupportedGraphics.Add((vertex, context, userConfig, draw, originalIndirectIndexedDraw));
 
+    public PipelineHandle GraphicsHandle { get; set; } = new(0xA1, 0xB1, false);
+
     public List<RenderingState> PipelineRenderings { get; } = new();
 
     public List<(GpuPrimitiveTopology Topology, bool Restart, bool PixelActive)> PipelineRequests { get; } = new();
@@ -1078,7 +1101,7 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         PipelineRequests.Add((topology, primitiveRestartEnabled, pixelInput is not null));
         AskedPipelines.Add(Describe(colors, in depth, pixelInput, in rendering, topology, primitiveRestartEnabled, disableBlending,
             vertexProgram, pixelProgram));
-        return new PipelineHandle(0xA1, 0xB1, false);
+        return GraphicsHandle;
     }
 
     // Everything of a pipeline request that reaches the pipeline key and is not read from the context registers: what draws

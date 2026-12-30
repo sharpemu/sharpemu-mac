@@ -37,6 +37,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly BufferBinding[] _vertexBindings = new BufferBinding[VertexInputInfo.MaxBuffers];
     private readonly VertexBufferRange[] _vertexRanges = new VertexBufferRange[VertexInputInfo.MaxBuffers];
     private readonly KeptPipeline _pipeline = new();
+    private readonly PipelineMemo _pipelineMemo = new();
     private readonly InPlaceDraw _inPlace = new();
     private DrawState _scratchState = DrawState.Create();
     private long _sequence;
@@ -52,9 +53,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     public static string TakeInPlaceReport() =>
         FormattableString.Invariant($"in_place={_inPlaceDraws.Take()} in_place_refused={_inPlaceRefused.Take()} ") +
         FormattableString.Invariant($"skipped_targets=(kept={_skippedKept.Take()},found={_skippedFound.Take()}) ") +
-        TakeInPlaceMissReport() + RenderExecutor.TakeTargetValueReport() +
+        TakeInPlaceMissReport() + TakeTargetReuseReport() + RenderExecutor.TakeTargetValueReport() +
         FormattableString.Invariant($"pipe_kept={_pipelineKept.Take()} ") +
-        FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") +
+        FormattableString.Invariant($"pipe_missed={_pipelineMissed.Take()} pipe_same={_pipelineSame.Take()} ") + PipelineMemo.TakeReport() +
         FormattableString.Invariant($"draw_replays={_drawReplays.Take()} draw_replays_table={_drawTableReplays.Take()} draw_replay_misses={_drawReplayMisses.Take()} ") +
         "replay_seal_refused=" + TakeSealRefusals() + " replay_miss=" + TakeReplayMisses() + " unreplayable_programs=" + DescribeUnreplayablePrograms() +
         " draw_recipes=[" + DrawRecipes.TakeReport() + "]" +
@@ -192,6 +193,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         public ulong ContextStamp;
         public ulong DynamicStamp;
         public uint TargetVersion;
+        public uint AttachmentVersion;
+        // What the depth attachment was acquired for, and the proofs that carried the targets since (RenderRecorder.TargetReuse.cs).
+        public DepthAttachmentUse DepthUse;
+        public ReuseProof Proofs;
         public ulong VertexProgram;
         public ulong PixelProgram;
         public bool PixelActive;
@@ -241,11 +246,22 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         // A host that reuses targets across programs (ReusesTargetsAcrossPrograms, Metal) keys reuse on the target
-        // registers' values alone (the target version): any other value acquires again, since its acquisition reads
-        // registers the resolution does not keep (stencil masks, the target mask). With SHARPEMU_INPLACE_BY_TARGETS=0
+        // registers' values alone (the target version). Another version with the same attachments repeats them when only
+        // the depth and stencil state moved (RepeatsAcrossDepthState); any other acquires again. With SHARPEMU_INPLACE_BY_TARGETS=0
         // the draw repeats the previous targets only when its context, dynamic state, targets and programs are the
         // previous draw's.
         var wideReuse = RenderExecutor.WideTargetReuse && _host.ReusesTargetsAcrossPrograms;
+        if (wideReuse && record.TargetVersion != kept.TargetVersion && RepeatsAcrossDepthState(record, kept, countMiss))
+        {
+            restoreMask = RestoreMaskOf(record, kept);
+            return true;
+        }
+
+        if (wideReuse && record.TargetVersion == kept.TargetVersion)
+        {
+            restoreMask = RestoreMaskOf(record, kept);
+        }
+
         if (wideReuse || !InPlaceByTargets)
         {
             return (record.TargetVersion == kept.TargetVersion &&
@@ -362,10 +378,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
     }
 
-    private bool TryRestoreAttachments(ref DrawState state)
+    private bool TryRestoreAttachments(ResolvedDraw record, ref DrawState state)
     {
         var kept = _inPlace;
         if (state.ColorCount != kept.AcquiredCount || _host.DrawScope != kept.Token)
+        {
+            return false;
+        }
+
+        // Without attachments the rendering area is the draw's own scissor, which no target version covers.
+        if (state.ColorCount == 0 && !state.Depth.HasTarget)
         {
             return false;
         }
@@ -376,6 +398,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             {
                 return false;
             }
+        }
+
+        if (kept.Proofs != ReuseProof.None && VerifiesKeptTargets)
+        {
+            VerifyAcquiredTargets(record, in state);
         }
 
         for (var index = 0; index < state.ColorCount; index++)
@@ -471,11 +498,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // the draw's own bindings can have replaced a target since (HoldsImage).
         var token = _host.DrawScope;
         kept.Valid = token.IsActive && (token == kept.Token || HoldsFoundTargets());
+        if (token != kept.Token)
+        {
+            // What moved the scope since the acquisition may have read or taken what an earlier draw wrote, so only what this
+            // draw asks for still stands.
+            kept.DepthUse &= record.DepthUse;
+        }
+
         kept.Token = token;
         kept.DroppedBy = kept.Valid ? InPlaceDrop.None : InPlaceDrop.NoPass;
         kept.ContextStamp = record.ContextStamp;
         kept.DynamicStamp = record.DynamicStamp;
         kept.TargetVersion = record.TargetVersion;
+        kept.AttachmentVersion = record.AttachmentVersion;
         kept.VertexProgram = state.Programs.Vertex.Id;
         kept.PixelProgram = state.Programs.Pixel.Id;
         kept.PixelActive = state.PixelActive;
@@ -697,15 +732,22 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             case ResolvedDrawKind.Draw:
             {
                 var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope, out var restoreMask);
-                if (inPlace)
+                if (inPlace && _inPlace.Proofs != ReuseProof.None && VerifiesKeptTargets)
+                {
+                    DrawState.CopyBound(ref _verifyAcquired, in state);
+                    RestoreFoundTargets(ref state, restoreMask);
+                    VerifyFoundTargets(record, in _verifyAcquired, in state);
+                }
+                else if (inPlace)
                 {
                     RestoreFoundTargets(ref state, restoreMask);
                 }
                 else
                 {
                     DropInPlace(InPlaceDrop.Refound);
-                    FindTargets(ref state);
+                    var adjusted = FindTargets(ref state);
                     NoteFoundTargets(record.State, ref state);
+                    _inPlace.AdjustedTargets |= adjusted;
                 }
 
                 RecordDrawCommands(record, ref state, inPlace, out issuedRun);
@@ -757,11 +799,17 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private void SetDebugInformation(in DebugInformation debug) =>
         _host.SetDebugInformation(debug.Operation, debug.SubmitId, debug.Argument0, debug.Argument1, debug.Argument2, debug.Argument3, debug.Argument4);
 
-    private void FindTargets(ref DrawState state)
+    // Returns the targets the find left other than they were asked for (InPlaceDraw.AdjustedTargets). Compared here, where both
+    // are at hand: the state is the record's own on a host that reuses targets across programs, so nobody has them later.
+    private uint FindTargets(ref DrawState state)
     {
+        var adjusted = 0u;
         for (var index = 0; index < state.ColorCount; index++)
         {
-            FindColorTarget(ref state.Colors[index], exactFormat: false);
+            if (FindColorTarget(ref state.Colors[index], exactFormat: false))
+            {
+                adjusted |= 1u << index;
+            }
         }
 
         if (state.DepthResolved)
@@ -771,21 +819,34 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var request = target.Request;
             var extent = new GpuExtent2D(target.Width, target.Height);
             depth.Image = _host.FindAttachment(ref request, ref extent, exactFormat: false);
+            if (extent.Width != target.Width || extent.Height != target.Height || !IdenticalAttachmentRequest(target.Request, request))
+            {
+                adjusted |= DepthTargetBit;
+            }
+
             depth.Target = depth.Target with { Target = target with { Request = request, Width = extent.Width, Height = extent.Height } };
             _host.BindRenderTarget(depth.Image);
         }
+
+        return adjusted;
     }
 
-    private void FindColorTarget(ref ColorTargetState target, bool exactFormat)
+    // True when the request that found the image is not the one that was asked.
+    private bool FindColorTarget(ref ColorTargetState target, bool exactFormat)
     {
         var request = target.Resolution.Request;
         var extent = target.Resolution.Extent;
         target.Image = _host.FindAttachment(ref request, ref extent, exactFormat);
+        ref readonly var asked = ref target.Resolution;
+        var adjusted = asked.Extent.Width != extent.Width || asked.Extent.Height != extent.Height ||
+            asked.BaseMipLevel != request.View.BaseLevel || asked.BaseArrayLayer != request.View.BaseLayer ||
+            !IdenticalAttachmentRequest(asked.Request, request);
         target.Resolution = target.Resolution with
         {
             Request = request, Extent = extent, BaseMipLevel = request.View.BaseLevel, BaseArrayLayer = request.View.BaseLayer,
         };
         _host.BindRenderTarget(target.Image);
+        return adjusted;
     }
 
     private void ResolveMultisample(ResolvedDraw record)
@@ -1197,7 +1258,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 : default;
         }
         RenderExecutor.DropUnwrittenColorTargets(context, ref state, pixelProgram);
-        var reusedAttachments = inPlace && TryRestoreAttachments(ref state);
+        var reusedAttachments = inPlace && TryRestoreAttachments(record, ref state);
         if (reusedAttachments)
         {
             _inPlaceDraws.Increment();
@@ -1211,6 +1272,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
             _renderingIsKept = false;
             AcquireAttachments(context, ref state);
+            NoteAcquiredTargets(record);
         }
 
         // An owner bound above can be merged by a later stage or acquisition; bind and acquire the buffers again
@@ -1482,8 +1544,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
         else if (record.WriteStages != GpuPipelineStage.None)
         {
-            // Only deferred fragment stores: the pass stays open, but its targets are not kept.
-            DropInPlace(InPlaceDrop.FragmentStores);
+            // Only deferred fragment stores: the pass stays open.
+            KeepTargetsBehindStores(record, ref state);
         }
         else
         {
@@ -1810,7 +1872,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         RenderExecutor.DropUnwrittenColorTargets(record.Context, ref state, state.PixelActive ? pixelInput.StageRef.Program : null);
-        if (!TryRestoreAttachments(ref state))
+        if (!TryRestoreAttachments(record, ref state))
         {
             return recipe is null ? ReplayMiss(21) : RefuseRecipe(recipe, DrawRecipes.Refusal.Targets);
         }
@@ -2485,6 +2547,35 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         _pipelineMissed.Increment();
+        var memo = LiveSwitches.PipelineMemo.Value;
+        var memoKey = default(PipelineMemoKey);
+        var memoHash = 0;
+        var remembered = default(PipelineHandle);
+        if (memo != 0 && PipelineMemo.Takes(vertexInput))
+        {
+            memoKey = PipelineMemoKey.Of(DrawState.BoundColors(ref state), in state.Depth, pixelInput, record.Context, in state.Rendering,
+                record.Topology, record.PrimitiveRestart, state.Programs.DisableBlending, state.Programs.Vertex.Id, state.Programs.Pixel.Id);
+            memoHash = memoKey.Hash();
+            if (_pipelineMemo.TryFind(in memoKey, memoHash, vertexInput, out remembered))
+            {
+                if (memo == 1)
+                {
+                    pipeline = remembered;
+                    KeepPipeline(kept, in key, in state, pipeline);
+                    return true;
+                }
+            }
+            else
+            {
+                memo = 1;
+            }
+        }
+        else
+        {
+            memo = 0;
+        }
+
+        // From here on memo is 2 only for a draw the memo answered (verify).
         if (_pipelines.TryFindGraphicsPipeline(
                 DrawState.BoundColors(ref state),
                 in state.Depth,
@@ -2537,15 +2628,43 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 state.Programs.Pixel);
         }
 
+        if (memo == 2)
+        {
+            if (!remembered.Equals(pipeline))
+            {
+                throw _host.Fatal(
+                    $"SHARPEMU_PIPELINE_MEMO=verify: the pipeline lookup of a draw differs from the pipeline it remembered: submit={record.SubmitId} " +
+                    $"packet=0x{record.PacketAddress:X16} vertex=0x{vertexInput.StageRef.Program?.Hash ?? 0:X16} pixel=0x{pixelStage.Program?.Hash ?? 0:X16} " +
+                    $"topology={record.Topology} colors={state.ColorCount} depth={state.Depth.HasTarget}.");
+            }
+
+            PipelineMemo.NoteVerified();
+        }
+        else if (memo == 1)
+        {
+            _pipelineMemo.Keep(in memoKey, memoHash, vertexInput, pipeline);
+        }
+
+        KeepPipeline(kept, in key, in state, pipeline);
+        return true;
+    }
+
+    // The draw's pipeline for the next draw. The rendering state is compared by what a pipeline takes from it alone
+    // (SamePipelineRendering), so one that is the same there is not copied over the kept one.
+    private static void KeepPipeline(KeptPipeline kept, in PipelineKey key, in DrawState state, PipelineHandle pipeline)
+    {
         if (kept.Valid && kept.Handle.Equals(pipeline))
         {
             _pipelineSame.Increment();
         }
 
+        if (!kept.Valid || !PipelineKey.ByContent || !PipelineKey.SamePipelineRendering(in kept.Rendering, in state.Rendering, state.ColorCount))
+        {
+            kept.Rendering = state.Rendering;
+        }
+
         kept.Key = key;
-        kept.Rendering = state.Rendering;
         kept.Handle = pipeline;
         kept.Valid = true;
-        return true;
     }
 }
