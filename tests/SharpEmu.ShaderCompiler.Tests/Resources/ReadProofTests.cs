@@ -516,6 +516,43 @@ public sealed class ReadProofTests : IDisposable
         }
     }
 
+    // A take answered from the proof between two changes parts them: the snapshot rebuilt at the second one gets a proof as the
+    // one rebuilt at the first did.
+    [Fact]
+    public void AProvedTakeBetweenTwoChangesKeepsThemFromBeingInARow()
+    {
+        var saved = LiveSwitches.ResolveLeanTakes.Value;
+        LiveSwitches.ResolveLeanTakes.SetNow(1);
+        try
+        {
+            WithBackoff(true, () =>
+            {
+                var (plan, memory, _, inputs) = Setup();
+                var held = new ResourceSnapshot();
+                var specialization = new ResourceSpecialization();
+                Assert.True(ResourceMaterializer.MaterializeFast(plan, inputs, ref held, ref specialization, kept: true, out _));
+                Assert.NotNull(ResourceMaterializer.ReadProofOf(held));
+                var words = memory.Words[2];
+                Assert.NotNull(ResourceMaterializer.ReadProofOf(RebuildAfterChange(memory, held, 128)));
+
+                memory.Words[2] = words;
+                _ = ResourceMaterializer.TakeReadProofReport();
+                Assert.Equal(ResourceMaterializer.FastRevalidation.Current, ResourceMaterializer.RevalidateOrRebuildFast(held, out _));
+                Assert.Equal(1, Counter(ResourceMaterializer.TakeReadProofReport(), "hits"));
+
+                Assert.NotNull(ResourceMaterializer.ReadProofOf(RebuildAfterChange(memory, held, 129)));
+                Assert.Equal(0, Counter(ResourceMaterializer.TakeReadProofReport(), "churning"));
+                // The next change is in a row with that one.
+                Assert.Null(ResourceMaterializer.ReadProofOf(RebuildAfterChange(memory, held, 130)));
+                return 0;
+            });
+        }
+        finally
+        {
+            LiveSwitches.ResolveLeanTakes.SetNow(saved);
+        }
+    }
+
     // A snapshot nobody keeps records no proof; it is the one a kept materialization makes otherwise, and still revalidates.
     [Fact]
     public void ASnapshotThatIsNotKeptIsMaterializedWithoutAProof()
