@@ -10,7 +10,7 @@ namespace SharpEmu.Gpu.Metal.Tests;
 
 /// <summary>
 /// The meshlets of a range built in chunks by several threads (MeshletChunkBuilder) name the triangles of the range, in its
-/// order, within the limits, and are the same words whoever built which chunk.
+/// order, within the limits, and are the same words for the same chunks whoever built which of them.
 /// </summary>
 public sealed class MetalMeshletChunkBuilderTests(ITestOutputHelper output) : IDisposable
 {
@@ -86,8 +86,196 @@ public sealed class MetalMeshletChunkBuilderTests(ITestOutputHelper output) : ID
         }
     }
 
+    // One thread builds the words of MeshletBuilder; chunks hold the same triangles in the same order, in up to
+    // (chunks - 1) more meshlets, because each closes its last one.
+    [Theory]
+    [InlineData((2 * MeshletChunkBuilder.DefaultChunkTriangles) + 1, 3)]
+    [InlineData(150_000, 25)]
+    public void AChunkedBuildHasTheTrianglesOfAWholeBuildInFewMoreMeshlets(int triangles, int chunks)
+    {
+        var builder = new MeshletChunkBuilder(_crew);
+        var indices = MeshLike(triangles);
+        var whole = Build(builder, indices, 64, 126, threads: 1);
+        Assert.Equal(MeshletBuilder.Build(indices, 64, 126).Words, whole.Words);
+        var chunked = Build(builder, indices, 64, 126, threads: 3);
+        Assert.Equal(chunks, builder.ChunkCount);
+        output.WriteLine($"whole: {whole.MeshletCount} meshlets, {whole.Words.Length} words; {chunks} chunks: {chunked.MeshletCount} meshlets, {chunked.Words.Length} words");
+        Assert.InRange(chunked.MeshletCount, whole.MeshletCount, whole.MeshletCount + (uint)chunks - 1);
+        Assert.Equal(MetalMeshletBuilderTests.Reassemble(whole, 64, 126), MetalMeshletBuilderTests.Reassemble(chunked, 64, 126));
+    }
+
+    private static uint[] RandomRange(Random random, int triangles)
+    {
+        var indices = new uint[(triangles * 3) + random.Next(3)];
+        var pool = random.Next(4) switch { 0 => 3L, 1 => 70L, 2 => 5000L, _ => 1L + uint.MaxValue };
+        for (var at = 0; at < indices.Length; at++)
+        {
+            indices[at] = random.Next(12) switch
+            {
+                0 => uint.MaxValue,
+                1 => 0,
+                2 when at > 0 => indices[at - 1],
+                _ => (uint)random.NextInt64(pool),
+            };
+        }
+
+        return indices;
+    }
+
+    private static uint[] Words(MeshletChunkBuilder builder)
+    {
+        var words = new uint[builder.WordCount];
+        Array.Fill(words, 0xDEADBEEF);
+        builder.CopyTo(words);
+        return words;
+    }
+
+    // The words by the definition of the join, from builds of the chunks one after the other.
+    private static uint[] JoinOneByOne(uint[] indices, int chunks, uint maxVertices, uint maxPrimitives)
+    {
+        List<uint> headers = [], vertices = [], primitives = [];
+        var triangles = indices.Length / 3;
+        for (var chunk = 0; chunk < chunks; chunk++)
+        {
+            var first = (int)((long)triangles * chunk / chunks);
+            var end = (int)((long)triangles * (chunk + 1) / chunks);
+            var built = MeshletBuilder.Build(indices.AsSpan(first * 3, (end - first) * 3), maxVertices, maxPrimitives);
+            for (var at = 0; at < built.MeshletCount * 4; at += 4)
+            {
+                headers.Add(built.Words[at] + (uint)vertices.Count);
+                headers.Add(built.Words[at + 1] + (uint)primitives.Count);
+                headers.Add(built.Words[at + 2] + (uint)first);
+                headers.Add(built.Words[at + 3]);
+            }
+
+            vertices.AddRange(built.Words[(int)built.VertexBase..(int)built.PrimitiveBase]);
+            primitives.AddRange(built.Words[(int)built.PrimitiveBase..]);
+        }
+
+        return [.. headers, .. vertices, .. primitives];
+    }
+
     [Fact]
-    public void TheSameRangeBuildsTheSameWordsWithAnyNumberOfThreads()
+    public void RandomRangesAreTheJoinOfTheirChunks()
+    {
+        var random = new Random(77);
+        for (var round = 0; round < 3000; round++)
+        {
+            var chunk = random.Next(1, 130);
+            var builder = new MeshletChunkBuilder(_crew, chunk);
+            var triangles = random.Next(3) == 0 ? (chunk * random.Next(1, 8)) + random.Next(-1, 2) : random.Next(1500);
+            var indices = RandomRange(random, triangles);
+            var (vertices, primitives) = ((uint)random.Next(0, 300), (uint)random.Next(0, 300));
+            builder.Build(indices, indices.Length, vertices, primitives, random.Next(2, 6));
+            Assert.InRange(builder.ChunkCount, 1, Math.Max(1, (triangles + chunk - 1) / chunk));
+            var words = Words(builder);
+            Assert.Equal(JoinOneByOne(indices, builder.ChunkCount, vertices, primitives), words);
+            var (limitVertices, limitPrimitives) = (Math.Clamp(vertices, 3, 255), Math.Clamp(primitives, 1, 255));
+            Assert.Equal(indices[..(triangles * 3)], MetalMeshletBuilderTests.Reassemble(
+                new MeshletBuilder.Result(words, builder.MeshletCount, builder.VertexBase, builder.PrimitiveBase), limitVertices, limitPrimitives));
+        }
+    }
+
+    // One crew for both of its users in turn, the thread count changed between any two builds, busy cores, and the index
+    // words overwritten the moment a build returns: a helper that is still at it would show.
+    [Fact]
+    public void BuildsAndComparesShareACrewWithoutTouchingEachOther()
+    {
+        var stop = false;
+        var hogs = Enumerable.Range(0, Environment.ProcessorCount).Select(_ =>
+        {
+            var hog = new Thread(() => { while (!Volatile.Read(ref stop)) Thread.SpinWait(100); }) { IsBackground = true };
+            hog.Start();
+            return hog;
+        }).ToArray();
+        try
+        {
+            var random = new Random(5);
+            var builder = new MeshletChunkBuilder(_crew, 400);
+            var ranges = Enumerable.Range(0, 6).Select(seed => RandomRange(new Random(seed), 900 + (seed * 1711))).ToArray();
+            var expected = ranges.Select(range => JoinOneByOne(range, builder.ChunksOf(range.Length / 3), 64, 126)).ToArray();
+            var whole = ranges.Select(range => MeshletBuilder.Build(range, 64, 126).Words).ToArray();
+            var held = new byte[64 * 4096];
+            random.NextBytes(held);
+            var live = new uint[ranges.Max(static range => range.Length)];
+            var same = new bool[64];
+            var started = Stopwatch.GetTimestamp();
+            var rounds = 0;
+            for (; rounds < 20_000 && Stopwatch.GetElapsedTime(started).TotalSeconds < 40; rounds++)
+            {
+                if (random.Next(2) == 0)
+                {
+                    var copy = (byte[])held.Clone();
+                    var changed = random.Next(64);
+                    copy[(changed * 4096) + 7] ^= 1;
+                    _crew.Run(64, random.Next(5), block =>
+                        same[block] = held.AsSpan(block * 4096, 4096).SequenceEqual(copy.AsSpan(block * 4096, 4096)));
+                    for (var block = 0; block < 64; block++) Assert.Equal(block != changed, same[block]);
+                }
+
+                var at = random.Next(ranges.Length);
+                var threads = random.Next(1, 6);
+                ranges[at].CopyTo(live, 0);
+                builder.Build(live, ranges[at].Length, 64, 126, threads);
+                Array.Fill(live, 0xCCCCCCCC);
+                Assert.True((threads == 1 ? whole : expected)[at].AsSpan().SequenceEqual(Words(builder)), $"round={rounds} range={at} threads={threads}");
+            }
+
+            output.WriteLine($"{rounds} rounds");
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            foreach (var hog in hogs) hog.Join();
+        }
+    }
+
+    [Fact]
+    public void ACrewThatEndsDuringABuildLeavesTheRestToTheWorker()
+    {
+        var indices = RandomRange(new Random(3), 60_000);
+        var expected = JoinOneByOne(indices, 60, 64, 126);
+        for (var round = 0; round < 300; round++)
+        {
+            var crew = new MetalCompareCrew("ending crew");
+            var builder = new MeshletChunkBuilder(crew, 1000);
+            builder.Build(indices, indices.Length, 64, 126, 5);
+            using var go = new ManualResetEventSlim();
+            var ender = new Thread(() => { go.Wait(); Thread.SpinWait(round * 20); crew.Dispose(); });
+            ender.Start();
+            go.Set();
+            builder.Build(indices, indices.Length, 64, 126, 5);
+            var words = Words(builder);
+            ender.Join();
+            Assert.True(expected.AsSpan().SequenceEqual(words), $"round={round}");
+        }
+    }
+
+    // The crew's other user after a build by more threads than it asks for: those still awake have no place in its job.
+    [Fact]
+    public void ACompareAfterABuildByMoreThreadsHasNoMoreHelpersThanItAskedFor()
+    {
+        var builder = new MeshletChunkBuilder(_crew, chunkTriangles: 200);
+        var indices = MeshLike(5_000);
+        var most = 0;
+        for (var round = 0; round < 1000; round++)
+        {
+            var threads = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+            builder.Build(indices, indices.Length, 64, 126, threads: 1 + MetalCompareCrew.MaxHelpers);
+            _crew.Run(32, 1, _ =>
+            {
+                threads.TryAdd(Environment.CurrentManagedThreadId, true);
+                Thread.SpinWait(500);
+            });
+            most = Math.Max(most, threads.Count);
+        }
+
+        output.WriteLine($"asked for 1 helper, up to {most} threads took blocks");
+        Assert.InRange(most, 1, 2);
+    }
+
+    [Fact]
+    public void TheSameChunksBuildTheSameWordsWithTwoThreadsOrMore()
     {
         var indices = Scattered(3 * 5021, seed: 5, vertices: 900);
         var builder = new MeshletChunkBuilder(_crew, ChunkTriangles);

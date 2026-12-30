@@ -8,17 +8,26 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// <summary>
 /// Threads that share one thread's work over blocks of memory, some microseconds each (a heap compare, a meshlet build). The
 /// caller takes blocks as they do, and waits for none that has not begun one: with every helper asleep or busy it does all of
-/// them itself.
+/// them itself. A job has a place for each helper it asked for, so no more take part, whoever is awake; and a helper that
+/// finds no block left sleeps soon, however long the blocks that others are at still take.
 /// </summary>
 internal sealed class MetalCompareCrew : IDisposable
 {
     internal const int MaxHelpers = 4;
     private const int StackBytes = 512 * 1024;
 
-    private sealed class Job(int count, Action<int> look)
+    // How long a helper without a block looks out for the next job while this one still runs, and so needs no waking for it:
+    // about one block of a heap compare, whose helpers thereby stay up until the job ends. A meshlet chunk takes some 40 us.
+    private static readonly long LookoutTicks = 5 * System.Diagnostics.Stopwatch.Frequency / 1_000_000;
+
+    private sealed class Job(int count, int helpers, Action<int> look)
     {
+        private int _places = helpers;
         private int _next;
         private int _left = count;
+
+        /// <summary>Takes one of the places for helpers; false when all are taken. Asked once by each helper.</summary>
+        public bool TryJoin() => Interlocked.Decrement(ref _places) >= 0;
 
         public void Work()
         {
@@ -82,7 +91,7 @@ internal sealed class MetalCompareCrew : IDisposable
             _helpers.Add(helper);
         }
 
-        var job = new Job(count, look);
+        var job = new Job(count, helpers, look);
         _job = job;
         Interlocked.MemoryBarrier();
         for (var index = 0; index < helpers; index++)
@@ -102,19 +111,33 @@ internal sealed class MetalCompareCrew : IDisposable
 
     private void Help(Helper helper)
     {
-        Job? done = null;
+        // The last job this helper saw: it has nothing more to do for it, whether or not it had a place there.
+        Job? seen = null;
+        long lookoutEnds = 0;
         while (!_stopped)
         {
-            if (_job is { } job && job != done)
+            var job = _job;
+            if (job is not null && job != seen)
             {
-                job.Work();
-                done = job;
+                seen = job;
+                if (job.TryJoin())
+                {
+                    job.Work();
+                    lookoutEnds = System.Diagnostics.Stopwatch.GetTimestamp() + LookoutTicks;
+                }
+
                 continue;
             }
 
-            done = null;
+            if (job is not null && System.Diagnostics.Stopwatch.GetTimestamp() < lookoutEnds)
+            {
+                Thread.SpinWait(4);
+                continue;
+            }
+
             Interlocked.Exchange(ref helper.Asleep, 1);
-            if (_job is null && !_stopped)
+            job = _job;
+            if ((job is null || job == seen) && !_stopped)
             {
                 helper.Wake.Wait();
             }
