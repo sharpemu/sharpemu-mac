@@ -4449,12 +4449,13 @@ public static partial class ResourceMaterializer
                 }
             }
 
-            if (resourceCount < 2 || (!fixedDense && exemplar == DescriptorConstants.NoIndex))
+            if (resourceCount < 2)
             {
-                return Fail("indirect image specialization has no typed candidate");
+                return Fail("indirect image specialization has fewer than two candidates");
             }
 
-            // A fixed dense table may hold nothing but null descriptors: its root names the class then.
+            // A table may hold nothing but null descriptors: a fixed dense one, or one kept at its size (KeepsTable) while none
+            // of its records names a texture. Its root names the class then, a null image of the kind the access reads.
             exemplar = exemplar == DescriptorConstants.NoIndex ? (uint)rootIndex : exemplar;
             var separateSampledDimensions = info.Images[rootIndex].ResourceClass == ImageResourceClass.Sampled;
             exemplar = MostCommonCandidateClass(images, snapshot, rootIndex, exemplar, separateSampledDimensions);

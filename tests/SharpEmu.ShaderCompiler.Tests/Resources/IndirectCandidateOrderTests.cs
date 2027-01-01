@@ -134,6 +134,41 @@ public sealed class IndirectCandidateOrderTests
         Assert.Equal(padded.Images.Count, fewerSpecialization.Images.Count);
     }
 
+    // A kept table none of whose records holds a texture any more: every slot is null, each read of it zero, in the program
+    // the table had. Ghost of Tsushima's decal passes walk the decals in view, and for a moment none of the four there had
+    // its texture; the table stayed a table, but no candidate gave it a class, and the failed dispatch ended the game. A
+    // record can be zeros or words that are no T#.
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(0x1234_5678u)]
+    public void AKeptTableWithoutATextureLeftReadsNull(uint word)
+    {
+        var plan = ShaderResourcePlan.Extract(ResourceTrackerTests.IndirectImageProgram(false), ShaderStage.Compute, Hash, 0, 64);
+        plan.PadsIndirectTables = true;
+        uint[] userData = [0x1000, 224 << 16, 2, 0, 0x2000, 16 << 16, 4, 0, 7];
+        var memory = ResourceTrackerTests.LinearMemory();
+        var descriptor = ResourceTrackerTests.ImageDescriptor();
+        ResourceTrackerTests.WriteImage(memory, 0x2000, descriptor);
+        ResourceTrackerTests.WriteImage(memory, 0x2020, descriptor);
+        memory.At(0x2020) ^= 1;
+        memory.At(0x1000 + 36) = 1;
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref snapshot, ref specialization));
+
+        // Type 0 in word 3 (its top four bits) is no texture, whatever the other words hold.
+        uint[] none = [word, word, word, word & 0x0FFF_FFFF, 0, 0, 0, 0];
+        ResourceTrackerTests.WriteImage(memory, 0x2000, none);
+        ResourceTrackerTests.WriteImage(memory, 0x2020, none);
+        var gone = new ResourceSnapshot();
+        var goneSpecialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref gone, ref goneSpecialization,
+            out var failure), $"materialize {failure}");
+        Assert.Equal(snapshot.Images.Length, gone.Images.Length);
+        Assert.All(gone.Images, words => Assert.All(words, value => Assert.Equal(0u, value)));
+        Assert.Equal(specialization.Images, goneSpecialization.Images);
+    }
+
     // A table that names IndexedTableCandidates or more goes straight to LargeTableCandidates (within the candidate limit).
     [Fact]
     public void ALargeTableStartsAtTheLargeSize()
