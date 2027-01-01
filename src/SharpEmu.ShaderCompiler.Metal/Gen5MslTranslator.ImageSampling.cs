@@ -16,6 +16,12 @@ public static partial class Gen5MslTranslator
     /// </summary>
     public static long UnreducedSamplerAccesses => Interlocked.Read(ref _unreducedSamplerAccesses);
 
+    // The sRGB decode of a non-negative float3. The power is Metal's fast form: the three precise ones a sample took were two
+    // fifths of a particle program with two such samples, and brought the error from 7e-7 of the value to 4e-7, where a half
+    // keeps 5e-4 of it (MslFastTranscendentalTests).
+    internal static string SrgbToLinear(string encoded) =>
+        $"metal::select(metal::fast::powr(({encoded} + 0.055f) / 1.055f, 2.4f), {encoded} / 12.92f, {encoded} <= 0.04045f)";
+
     private sealed partial class CompilationContext
     {
         // Where a sample's, gather's or LOD query's address operands sit, laid out by the
@@ -697,8 +703,7 @@ public static partial class Gen5MslTranslator
             }
 
             var encoded = Temp("float3", $"metal::max({sampled}.rgb, 0.0f)");
-            var linear = Temp("float3",
-                $"metal::select(metal::powr(({encoded} + 0.055f) / 1.055f, 2.4f), {encoded} / 12.92f, {encoded} <= 0.04045f)");
+            var linear = Temp("float3", SrgbToLinear(encoded));
             return Temp("vec<float, 4>", $"float4({linear}, {sampled}.a)");
         }
 
