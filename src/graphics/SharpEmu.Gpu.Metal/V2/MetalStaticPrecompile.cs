@@ -34,8 +34,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// first frame's programs, on <see cref="DefaultJobs"/> below-normal threads that give way
 /// to the game's own compiles (MetalCompileScheduler), reads only the files that name
 /// shaders and the executables, and stops after <see cref="DefaultBudget"/> new libraries a
-/// start or when what the archive must keep fills <see cref="ArchiveShare"/> of it, so what
-/// the game compiled itself is not evicted for guesses. While the game renders next to
+/// start (of graphics programs <see cref="GuessBudget"/>) or when what the archive must keep fills
+/// <see cref="ArchiveShare"/> of it, so what the game compiled itself is not evicted for guesses.
+/// While the game's frames leave no room everything but the compute programs it created waits
+/// (PrecompileHeadroom.IsShort). While the game renders next to
 /// nothing (a loading screen, PrecompileHeadroom.IsIdle) the prewarm's thread count works on
 /// the programs it creates, the largest first: a game creates an area's programs while it
 /// loads it, and a large compute program compiled at its first dispatch stops a frame for
@@ -107,6 +109,13 @@ internal static class MetalStaticPrecompile
     internal const int DefaultBudget = 3000;
 
     /// <summary>
+    /// How many of <see cref="DefaultBudget"/> a background start stores at guesses of graphics programs: as large a share as
+    /// the title draws of what it creates (StaticShaderPlanner.DrawnShare). One that creates 3,500 pixel programs and has
+    /// drawn 17 % of them kept two compiler processes busy for its first twenty minutes otherwise, every session anew.
+    /// </summary>
+    internal static int GuessBudget(double drawnShare) => (int)Math.Round(DefaultBudget * Math.Clamp(drawnShare, 0, 1));
+
+    /// <summary>
     /// The share of the archive's budget that what it must keep (MetalBinaryArchive.KeptDiskBytes) and this session's guesses
     /// may fill. A trim leaves nine tenths and takes what this build has no use for and unused guesses first; the tenth
     /// between is for what the game compiles itself meanwhile.
@@ -148,6 +157,7 @@ internal static class MetalStaticPrecompile
     private static long _keptBytes;
     private static long _keptTicks;
     private static int _budget;
+    private static int _guessBudget;
     private static int _stored;
     private static long _storedBytes;
 
@@ -280,7 +290,8 @@ internal static class MetalStaticPrecompile
             $"static_present={present} static_underivable={underivable} static_failed={failed} " +
             $"static_yielded_s={Interlocked.Read(ref _yieldedMs) / 1000} static_created={_units.CreatedCount} " +
             $"static_created_left={_units.CreatedLeft} static_computes={Volatile.Read(ref _computesStored)} " +
-            $"static_used={MetalBinaryArchive.Current?.StoredUsed ?? 0} static_extra_s={Interlocked.Read(ref _extraMs) / 1000} " +
+            $"static_used={MetalBinaryArchive.Current?.StoredUsed ?? 0} " +
+            $"static_used_earlier={MetalBinaryArchive.Current?.EarlierStoredUsed ?? 0} static_extra_s={Interlocked.Read(ref _extraMs) / 1000} " +
             $"load={PrecompileHeadroom.Shared.Load:F2}");
     }
 
@@ -393,6 +404,9 @@ internal static class MetalStaticPrecompile
 
         MeasureKept(archive);
         _budget = hold ? int.MaxValue : ReadInt(BudgetVariable, DefaultBudget, 0, int.MaxValue);
+        // A number that was asked for is the number, here too.
+        _guessBudget = hold || Environment.GetEnvironmentVariable(BudgetVariable) is { Length: > 0 }
+            ? _budget : GuessBudget(planner.DrawnShare);
         var always = hold ? MetalShaderPrewarm.WorkerCount : ReadInt(JobsVariable, DefaultJobs, 1, 16);
         // A number of threads that was asked for is the number.
         var jobs = hold || Environment.GetEnvironmentVariable(JobsVariable) is { Length: > 0 }
@@ -451,7 +465,8 @@ internal static class MetalStaticPrecompile
         Console.Error.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"[LOADER][INFO] Shader precompile (static): programs={planner.Programs} pairs={planner.Pairs} " +
             $"signatures={planner.Signatures} states={planner.States} jobs={plan.Count} done_before={_done.Count} " +
-            $"created_jobs={_units.CreatedCount} budget={(hold ? "all" : _budget.ToString(CultureInfo.InvariantCulture))} " +
+            $"created_jobs={_units.CreatedCount} budget={(hold ? "all" : _guessBudget.ToString(CultureInfo.InvariantCulture))} " +
+            $"drawn_share={planner.DrawnShare.ToString("F2", CultureInfo.InvariantCulture)} " +
             $"threads={always}+{jobs - always} computes={Computes.ToString().ToLowerInvariant()} " +
             $"archive_mb={archive.DiskBytes() / 1048576.0:F0} archive_kept_mb={Interlocked.Read(ref _keptBytes) / 1048576.0:F0} " +
             $"archive_budget_mb={archive.Budget / 1048576.0:F0} " +
@@ -514,8 +529,10 @@ internal static class MetalStaticPrecompile
         return records;
     }
 
-    // The plan and what the game created a while ago wait while its frames leave no room (SHARPEMU_SHADER_PRECOMPILE_YIELD, on
-    // unless 0). Said once.
+    // The session has stored as many guesses at graphics programs as it may; compute programs are still taken.
+    private static bool GuessesSpent() => Volatile.Read(ref _stored) - Volatile.Read(ref _computesStored) >= _guessBudget;
+
+    // The units wait while the game's frames leave no room (SHARPEMU_SHADER_PRECOMPILE_YIELD, on unless 0). Said once.
     private static bool MustYield()
     {
         if (LiveSwitches.PrecompileYield.Value == 0 || !PrecompileHeadroom.Shared.IsShort(Stopwatch.GetTimestamp()))
@@ -556,7 +573,8 @@ internal static class MetalStaticPrecompile
             Interlocked.Read(ref _keptBytes) + Interlocked.Read(ref _storedBytes) < archive.Budget * ArchiveShare;
     }
 
-    // onlyIdle: works while the game renders next to nothing, and only on what the game created.
+    // onlyIdle: works while the game renders next to nothing, and only on what the game created. The others wait with all but
+    // the compute programs it created while the game's frames leave no room.
     private static void Work(StaticShaderPlanner planner, MetalBinaryArchive archive, nint device, IGuestGpuBackend compiler, bool hold, bool onlyIdle)
     {
         using var background = MetalCompilerService.Background();
@@ -568,10 +586,9 @@ internal static class MetalStaticPrecompile
         }
 
         var lastReport = Stopwatch.GetTimestamp();
-        Func<bool> waits = hold ? static () => MetalShaderPrewarm.Gate.InBackground && MustYield() : MustYield;
-        Func<bool> planWaits = onlyIdle ? static () => true : waits;
-        // The ones that only work while nothing is rendered are there for what the game created.
-        var createdWait = onlyIdle ? null : waits;
+        Func<bool> yields = hold ? static () => MetalShaderPrewarm.Gate.InBackground && MustYield() : static () => GuessesSpent() || MustYield();
+        var createdWaits = onlyIdle ? GuessesSpent : yields;
+        var planWaits = onlyIdle ? static () => true : yields;
         var lowered = !hold;
         while (!_stopping)
         {
@@ -601,13 +618,13 @@ internal static class MetalStaticPrecompile
                 continue;
             }
 
-            var taken = _units.Take(planWaits, createdWait, out var job);
+            var taken = _units.Take(createdWaits, planWaits, out var job);
             if (taken == StaticUnitQueue.Taken.PlanDone && hold)
             {
                 break;
             }
 
-            if (taken == StaticUnitQueue.Taken.PlanWaits && !onlyIdle)
+            if (taken == StaticUnitQueue.Taken.Waits && !onlyIdle && !GuessesSpent())
             {
                 Thread.Sleep(YieldPollMs);
                 Interlocked.Add(ref _yieldedMs, YieldPollMs);

@@ -23,9 +23,12 @@ public enum StaticShaderKind : byte
 /// geometry program it was paired with, or none) under one draw state of its signature.
 /// <see cref="Id"/> is stable across starts, so a finished unit is not done again.
 /// <see cref="CodeHash"/> and <see cref="CodeSize"/> are the (pixel or compute) program's, as its draw or dispatch looks it up.
+/// <see cref="State"/> counts the states of the program's signature from the most used one. <see cref="Drawn"/>: a recorded
+/// draw used the pixel program, under one of these states or another.
 /// </summary>
 public readonly record struct StaticShaderJob(
-    ulong Id, StaticShaderKind Kind, ulong Program, ulong Partner, int State, int Uses, bool Created, ulong CodeHash = 0, uint CodeSize = 0);
+    ulong Id, StaticShaderKind Kind, ulong Program, ulong Partner, int State, int Uses, bool Created, ulong CodeHash = 0, uint CodeSize = 0,
+    bool Drawn = false);
 
 /// <summary>What a unit translates: a compute record and its code, or a pixel record and, when
 /// its vertex half derived, a vertex record.</summary>
@@ -59,6 +62,8 @@ public sealed class StaticShaderPlanner : IDisposable
     private readonly HashSet<(ulong Vertex, ulong Pixel)> _seedPairs = [];
     private readonly Dictionary<ulong, List<ulong>> _seedVerticesOf = new();
     private readonly ConcurrentDictionary<ulong, ulong> _signatures = new();
+    // The pixel programs recorded draws used, by code.
+    private readonly HashSet<(ulong Hash, uint CodeSize)> _drawn = [];
     // What the live host answers a dispatch's plan and request. A recorded graphics program's answers are not it: a graphics
     // record does not keep whether the host has the bindless heap (GraphicsPrewarmList.Record), and a compute program with an
     // image table planned without it is another program.
@@ -72,6 +77,13 @@ public sealed class StaticShaderPlanner : IDisposable
     }
 
     public int Programs => _inventory.ProgramCount;
+
+    /// <summary>
+    /// Of the pixel programs the game had created up to this start, the share a recorded draw used; 1 while it has created
+    /// none. It says what a guess at a created program is worth: some titles create what an area needs while they load it,
+    /// others every program they have before the first frame.
+    /// </summary>
+    public double DrawnShare { get; private set; } = 1;
 
     public int Pairs => _inventory.PairCount + _seedPairs.Count;
 
@@ -304,7 +316,8 @@ public sealed class StaticShaderPlanner : IDisposable
             foreach (var vertex in vertices.Take(VerticesPerPixel))
             {
                 yield return new StaticShaderJob(JobId(StaticShaderKind.Graphics, program.Identity, vertex, palette[index].Key),
-                    StaticShaderKind.Graphics, program.Identity, vertex, index, palette[index].Uses, created, program.Hash, program.CodeSize);
+                    StaticShaderKind.Graphics, program.Identity, vertex, index, palette[index].Uses, created, program.Hash, program.CodeSize,
+                    _drawn.Contains((program.Hash, program.CodeSize)));
             }
         }
     }
@@ -329,11 +342,16 @@ public sealed class StaticShaderPlanner : IDisposable
     private void Learn(List<ShaderCorpusRecord> records, ShaderSeedFile? seed)
     {
         var byCode = new Dictionary<(ulong Hash, uint CodeSize), ulong>();
+        var created = new HashSet<(ulong Hash, uint CodeSize)>();
         foreach (var program in _inventory.Programs())
         {
             if (program.Type == AgcShaderType.Pixel)
             {
                 byCode.TryAdd((program.Hash, program.CodeSize), program.Identity);
+                if (program.Source == InventorySource.Created)
+                {
+                    created.Add((program.Hash, program.CodeSize));
+                }
             }
         }
 
@@ -373,6 +391,12 @@ public sealed class StaticShaderPlanner : IDisposable
 
             AddPixel(Signature(identity, header), record, 1);
             Vote(identity, header, pixelInfo);
+            _drawn.Add((record.Hash, record.Code.CodeSize));
+        }
+
+        if (created.Count != 0)
+        {
+            DrawnShare = _drawn.Count(created.Contains) / (double)created.Count;
         }
 
         if (seed is not null)

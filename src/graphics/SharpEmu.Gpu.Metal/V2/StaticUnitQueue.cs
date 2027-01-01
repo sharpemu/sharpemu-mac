@@ -1,35 +1,24 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
 using SharpEmu.Libs.Gpu.ShaderCache;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
-/// The units <see cref="MetalStaticPrecompile"/>'s workers take: the programs the game has created this session, the largest
-/// first, then the plan in its order. A game creates the programs of an area while it loads it, more of them than can be
-/// compiled in that time, and what a program costs at its first use grows with its size: the ones that would freeze a frame
-/// for seconds go first.
-///
+/// The units <see cref="MetalStaticPrecompile"/>'s workers take: the compute programs the game has created this session, the
+/// largest first, then the graphics programs it has created, then the plan in its order.
 /// <para>
-/// The plan can be told to wait, and so can a program created more than <see cref="FreshSeconds"/> ago: one just created is
-/// likely to be used soon, but an open-world title creates 2,000 of them while it loads, compiles a few of the largest and
-/// uses hardly any of the rest. As long as none of them waited, one compile followed the other through the whole session, on
-/// a core and with power its frames were short of.
+/// Compute programs never wait: they are few, and one that is compiled at its first dispatch stops a frame for seconds, the
+/// longer the larger it is. The others wait like the plan. Created does not mean drawn soon: an open-world title that creates
+/// 3,500 pixel programs before play begins had drawn 17 % of them after a day of sessions, and nothing told which come
+/// next. Of its first 1,000 undrawn ones in any of ten orders (size, creation, neighbours and partners of drawn ones among
+/// them) 18 to 46 were drawn later, where chance finds 33. So each program gets its most likely state before any gets its
+/// second, programs no draw has used go before those whose real states are recorded already, and larger ones first among equals.
 /// </para>
 /// </summary>
 internal sealed class StaticUnitQueue
 {
-    internal const double FreshSeconds = 30;
-
-    private sealed class Created(StaticShaderJob job, long order)
-    {
-        public readonly StaticShaderJob Job = job;
-        public readonly long Order = order;
-        public double At;
-    }
-
     internal enum Taken
     {
         /// <summary>A unit to compile.</summary>
@@ -41,21 +30,20 @@ internal sealed class StaticUnitQueue
         /// <summary>The plan is worked off; only programs created from now on can follow.</summary>
         PlanDone,
 
-        /// <summary>What is left, of the plan or of the programs created a while ago, was told to wait.</summary>
-        PlanWaits,
+        /// <summary>There are units left, and they were told to wait.</summary>
+        Waits,
     }
 
-    // Under itself. A few thousand at most, and looked through once for each compile: seconds apart.
-    private readonly List<Created> _created = [];
-    // What was ever added, null once taken: a game creates its programs again whenever it loads an area again.
-    private readonly Dictionary<ulong, Created?> _createdIds = [];
+    // Under itself; by code size, then in the order of creation.
+    private readonly PriorityQueue<StaticShaderJob, (long Size, long Order)> _computes = new();
+    private readonly PriorityQueue<StaticShaderJob, (bool Drawn, int State, long Size, long Order)> _graphics = new();
+    // What was ever added: a game creates its programs again whenever it loads an area again.
+    private readonly HashSet<ulong> _createdIds = [];
+    private readonly object _created = new();
     private List<StaticShaderJob> _plan = [];
     private int _last = -1;
     private int _createdCount;
     private volatile bool _planned;
-
-    /// <summary>Seconds, monotonic (tests replace it).</summary>
-    internal Func<double> Clock { get; set; } = static () => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
 
     public bool Planned => _planned;
 
@@ -73,7 +61,7 @@ internal sealed class StaticUnitQueue
         {
             lock (_created)
             {
-                return _created.Count;
+                return _computes.Count + _graphics.Count;
             }
         }
     }
@@ -82,56 +70,21 @@ internal sealed class StaticUnitQueue
     {
         lock (_created)
         {
-            if (!_createdIds.TryGetValue(job.Id, out var created))
+            if (!_createdIds.Add(job.Id))
             {
-                created = new Created(job, _createdCount);
-                _createdIds.Add(job.Id, created);
-                _created.Add(created);
-                Interlocked.Increment(ref _createdCount);
+                return;
             }
 
-            if (created is not null)
+            if (job.Kind == StaticShaderKind.Compute)
             {
-                created.At = Clock();
+                _computes.Enqueue(job, (-(long)job.CodeSize, _createdCount));
             }
-        }
-    }
-
-    // The largest one, of the fresh ones only when the others wait; the older of two of one size. left: whether others wait.
-    private bool TryTakeCreated(Func<bool>? othersWait, out StaticShaderJob job, out bool left)
-    {
-        lock (_created)
-        {
-            left = false;
-            job = default;
-            if (_created.Count == 0)
+            else
             {
-                return false;
+                _graphics.Enqueue(job, (job.Drawn, job.State, -(long)job.CodeSize, _createdCount));
             }
 
-            var from = othersWait?.Invoke() == true ? Clock() - FreshSeconds : double.NegativeInfinity;
-            var best = -1;
-            for (var index = 0; index < _created.Count; index++)
-            {
-                var created = _created[index];
-                if (created.At >= from && (best < 0 || created.Job.CodeSize > _created[best].Job.CodeSize ||
-                    (created.Job.CodeSize == _created[best].Job.CodeSize && created.Order < _created[best].Order)))
-                {
-                    best = index;
-                }
-            }
-
-            if (best < 0)
-            {
-                left = true;
-                return false;
-            }
-
-            job = _created[best].Job;
-            _createdIds[job.Id] = null;
-            _created[best] = _created[^1];
-            _created.RemoveAt(_created.Count - 1);
-            return true;
+            Interlocked.Increment(ref _createdCount);
         }
     }
 
@@ -142,22 +95,38 @@ internal sealed class StaticUnitQueue
     }
 
     /// <summary>
-    /// The next unit. <paramref name="planWaits"/> is asked only when the plan is next and has units left,
-    /// <paramref name="createdWait"/> (null: never) only when a created program is left: those that are not fresh then wait.
+    /// The next unit. <paramref name="createdWaits"/> is asked only when a created graphics program is next, and
+    /// <paramref name="planWaits"/> only when the plan is and has units left.
     /// </summary>
-    public Taken Take(Func<bool> planWaits, Func<bool>? createdWait, out StaticShaderJob job)
+    public Taken Take(Func<bool> createdWaits, Func<bool> planWaits, out StaticShaderJob job)
     {
         while (true)
         {
-            if (TryTakeCreated(createdWait, out job, out var createdLeft))
+            bool graphics;
+            lock (_created)
             {
-                return Taken.Unit;
+                if (_computes.TryDequeue(out job, out _))
+                {
+                    return Taken.Unit;
+                }
+
+                graphics = _graphics.Count != 0;
             }
 
-            if (createdLeft)
+            if (graphics)
             {
-                // Before the plan in any case, so nothing of it is next.
-                return Taken.PlanWaits;
+                if (createdWaits())
+                {
+                    return Taken.Waits;
+                }
+
+                lock (_created)
+                {
+                    if (_graphics.TryDequeue(out job, out _))
+                    {
+                        return Taken.Unit;
+                    }
+                }
             }
 
             // Read before the plan: "planned" with the empty list from before would end a worker with the plan untouched.
@@ -171,7 +140,7 @@ internal sealed class StaticUnitQueue
 
             if (planWaits())
             {
-                return Taken.PlanWaits;
+                return Taken.Waits;
             }
 
             if (Interlocked.CompareExchange(ref _last, index, index - 1) == index - 1)

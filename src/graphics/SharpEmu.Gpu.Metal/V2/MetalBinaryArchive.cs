@@ -245,6 +245,7 @@ internal sealed partial class MetalBinaryArchive : IDisposable
     // The libraries StoreLibrary wrote this session and no one has loaded yet.
     private readonly ConcurrentDictionary<UInt128, byte> _guesses = new();
     private int _guessesUsed;
+    private int _earlierGuessesUsed;
     private long _libraryBytesStored;
     private long _loadedSegmentBytes;
 
@@ -356,6 +357,9 @@ internal sealed partial class MetalBinaryArchive : IDisposable
 
     /// <summary>The library files <see cref="StoreLibrary"/> wrote this session that the game has asked for since.</summary>
     public int StoredUsed => Volatile.Read(ref _guessesUsed);
+
+    /// <summary>The library files <see cref="StoreLibrary"/> wrote in an earlier session that the game asked for first in this one.</summary>
+    public int EarlierStoredUsed => Volatile.Read(ref _earlierGuessesUsed);
 
     /// <summary>The budget the archive keeps its files under, in bytes.</summary>
     public long Budget => _budget;
@@ -541,11 +545,17 @@ internal sealed partial class MetalBinaryArchive : IDisposable
                 return 0;
             }
 
+            // Read before the file is touched, which makes it one like any other.
+            var guess = IsUnusedGuess(new FileInfo(path));
             Touch(path);
             Interlocked.Increment(ref _libraryHits);
             if (_guesses.TryRemove(key, out _))
             {
                 Interlocked.Increment(ref _guessesUsed);
+            }
+            else if (guess)
+            {
+                Interlocked.Increment(ref _earlierGuessesUsed);
             }
 
             return library;

@@ -937,6 +937,30 @@ public sealed class MetalBinaryArchiveTests(ITestOutputHelper output) : IDisposa
         Assert.Equal(0, archive.KeptDiskBytes([key]));
     }
 
+    // The next session finds the guess unused, and counts it once: from then on it is a file like any other.
+    [Fact]
+    public void AGuessOfAnEarlierSessionTheGameLoadsIsCountedApart()
+    {
+        if (!RequireDevice()) return;
+        var key = MetalBinaryArchive.LibraryKey(PixelSource, usesPerVertexInputs: false);
+        using (var writing = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget))
+        {
+            Assert.True(writing.WaitLoaded(TimeSpan.FromSeconds(10)));
+            Assert.True(Store(writing, PixelSource, "gen5_ps", Gen5MslStage.Pixel, key) > 0);
+            Assert.Equal((0, 0), (writing.StoredUsed, writing.EarlierStoredUsed));
+        }
+
+        using var archive = MetalBinaryArchive.Open(_root, Device.Value, "translator-a", Budget);
+        Assert.True(archive.WaitLoaded(TimeSpan.FromSeconds(10)));
+        for (var load = 0; load < 2; load++)
+        {
+            var library = archive.TryLoadLibrary(key);
+            Assert.NotEqual(0, library);
+            MetalNative.SendVoid(library, MetalNative.Selector("release"));
+            Assert.Equal((0, 1), (archive.StoredUsed, archive.EarlierStoredUsed));
+        }
+    }
+
     // A library compiled from MSL that no pipeline is made from (a prewarm's, or a module the
     // game creates and never draws) is stored from its source once noted, after the delay a
     // pipeline has to store it first, and the next start loads it instead of compiling it.

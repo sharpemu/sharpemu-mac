@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.ShaderCache;
 using SharpEmu.Libs.Tests.Gpu.Pipelines;
 using SharpEmu.ShaderCompiler;
@@ -139,6 +140,58 @@ public sealed class ShaderInventoryTests : IDisposable
         Assert.True(reopened.TryGetProgram(identity, out var again));
         Assert.Equal(InventorySource.Created, again.Source);
         Assert.Equal(1, reopened.ProgramCount);
+    }
+
+    // Three pixel programs of one signature: the game created two, a recorded draw used one of those. The share is of the
+    // created ones, and the units of the drawn one say so, whatever state they are of.
+    [Fact]
+    public void ThePlannerTellsWhichCreatedProgramsWereDrawnAndHowMany()
+    {
+        ulong Add(ShaderInventoryFile file, uint word, InventorySource source, out ShaderCodeCapture code)
+        {
+            var bytes = AgcHeaderBuilder.Code([0x7E000200 | word, 0xBF810000]);
+            Assert.True(AgcShaderHeader.TryParse(AgcHeaderBuilder.Build(PixelType, bytes.Length), 0, out var header));
+            Assert.True(ShaderInventory.TryHash(bytes, (uint)bytes.Length, ShaderInventoryFile.CodeAddress, out var hash));
+            var identity = file.RecordProgram(header, hash, (uint)bytes.Length, bytes, source);
+            Assert.True(file.TryRead(identity, out _, out code));
+            return identity;
+        }
+
+        ulong drawn, undrawn, scanned;
+        ShaderCodeCapture code;
+        using (var file = Open())
+        {
+            drawn = Add(file, 1, InventorySource.Created, out code);
+            undrawn = Add(file, 2, InventorySource.Created, out _);
+            scanned = Add(file, 3, InventorySource.Scanned, out _);
+        }
+
+        using (var nothingDrawn = StaticShaderPlanner.Open(_directory, [], null)!)
+        {
+            Assert.Equal(0, nothingDrawn.DrawnShare);
+        }
+
+        var record = new ShaderCorpusRecord
+        {
+            Stage = ShaderStage.Pixel,
+            Hash = code.Hash,
+            Registered = new RegisteredShader(0, 0, 0, 0, 0, 0, 0),
+            UserData = [],
+            Options = new StageCompileOptions { PixelInfo = new PixelInputInfo() },
+            Code = code,
+        };
+        using var planner = StaticShaderPlanner.Open(_directory, [record, record], null)!;
+        Assert.Equal(0.5, planner.DrawnShare);
+        Assert.Equal(
+            new[] { (drawn, true), (undrawn, false), (scanned, false) }.Order(),
+            planner.Plan(static _ => false).Select(static job => (job.Program, job.Drawn)).Order());
+    }
+
+    [Fact]
+    public void APlannerOfATitleThatCreatedNothingYetHoldsNothingAgainstIt()
+    {
+        using var planner = StaticShaderPlanner.Open(_directory, [], null)!;
+        Assert.Equal(1, planner.DrawnShare);
     }
 
     [Fact]
