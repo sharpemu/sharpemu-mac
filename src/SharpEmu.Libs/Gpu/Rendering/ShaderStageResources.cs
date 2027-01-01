@@ -105,6 +105,12 @@ public class ShaderProgramInfo
     /// </summary>
     public uint[]? HeapImageArrays { get; init; }
 
+    /// <summary>
+    /// The sampler arrays the program reads each of its heap views through (a bit per BindlessHeap slot), in the order of
+    /// HeapImageArrays. Null when it reads no sampler from the heap.
+    /// </summary>
+    public uint[]? HeapSamplerArrays { get; init; }
+
     public BufferResourceInfo[] Buffers { get; init; } = [];
 
     /// <summary>

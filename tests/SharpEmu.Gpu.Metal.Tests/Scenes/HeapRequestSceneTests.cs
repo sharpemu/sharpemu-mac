@@ -54,6 +54,8 @@ public sealed partial class BindlessHeapSceneTests
         using var rig = CreateRig();
         if (rig is null) return;
         rig.Host.HeapScanEnabled = false;
+        // The marks alone make the entries: a record resolved before its first read, without a texture, is counted again.
+        rig.Host.HeapEagerEnabled = false;
         const int textures = 8;
         var heap = Build(rig, textures, records: 16, tableRecords: 16);
         // Record 15 names a texture far past the scene's guest memory.

@@ -497,7 +497,8 @@ public sealed class GraphicsPrewarmList : IDisposable
             property is nameof(MeshTaskLaunchInfo.PackInstances) or nameof(MeshTaskLaunchInfo.Indexed)) ||
         // Found from the program again when it is made (ShaderProgramCache); the defaults say that nothing is known.
         (type == typeof(ShaderProgramInfo) &&
-            property is nameof(ShaderProgramInfo.HeapImageArrays) or nameof(ShaderProgramInfo.RecordTableSources)
+            property is nameof(ShaderProgramInfo.HeapImageArrays) or nameof(ShaderProgramInfo.HeapSamplerArrays)
+                or nameof(ShaderProgramInfo.RecordTableSources)
                 or nameof(ShaderProgramInfo.DeviceAddressHandleCount) or nameof(ShaderProgramInfo.DeviceWritesOnlyThroughTables)
                 or nameof(ShaderProgramInfo.FixedStores)) ||
         // A frontend's own counter of the textures it prepared; no translation reads it.

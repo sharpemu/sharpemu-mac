@@ -158,6 +158,8 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
         using var rig = CreateRig();
         if (rig is null) return;
         Assert.True(rig.Host.SupportsBindlessHeap);
+        // The way of a heap too large to be resolved before its first read (HeapEagerSceneTests has the other).
+        rig.Host.HeapEagerEnabled = false;
         const int textures = 8;
         var heap = Build(rig, textures, records: 16, tableRecords: 16);
         var keys = Enumerable.Range(0, Lanes).Select(lane => lane * 5 % 16).ToArray();
@@ -401,12 +403,14 @@ public sealed partial class BindlessHeapSceneTests(ITestOutputHelper output) : S
 
         rig.Memory.Write<uint>(heap.Block + 0x10, [Descriptors.Lo(table), Descriptors.Hi(table) & 0xFFFF, samplers * 16, 0x00038FAC]);
         var keys = Enumerable.Range(0, Lanes).Select(lane => lane * 3 % samplers).ToArray();
-        _ = Pass(rig, heap, keys, SamplerProgram);
+        // The first dispatch filters as the later ones do: it reads no null sampler while its marks are on their way.
+        var first = Pass(rig, heap, keys, SamplerProgram);
         var result = Pass(rig, heap, keys, SamplerProgram);
         var point = Expected(1);
         var linear = Expected(0).Zip(Expected(1), (a, b) => (a + b) / 2).ToArray();
         for (var lane = 0; lane < Lanes; lane++)
         {
+            AssertTexel(first[lane], keys[lane] % 2 == 0 ? point : linear, $"first dispatch lane {lane} sampler record {keys[lane]}");
             AssertTexel(result[lane], keys[lane] % 2 == 0 ? point : linear, $"lane {lane} sampler record {keys[lane]}");
         }
     }

@@ -3433,6 +3433,32 @@ internal sealed partial class ShaderProgramCache
         return arrays;
     }
 
+    // The sampler arrays each view of a program is read through (ShaderProgramInfo.HeapSamplerArrays), as the emitters pick
+    // them: the comparison array for an image the program compares with, the plain one for any other.
+    internal static uint[]? FindHeapSamplerArrays(ShaderCompileRequest request)
+    {
+        if (request.HeapSamplerByMemoryIndex.Count == 0)
+        {
+            return null;
+        }
+
+        var arrays = new uint[request.Bindings.HeapViewCount];
+        foreach (var (memoryIndex, use) in request.HeapSamplerByMemoryIndex)
+        {
+            var resource = request.Memory[memoryIndex].Resource;
+            if ((uint)use.View >= (uint)arrays.Length || resource >= (uint)request.Resources.Info.Images.Count)
+            {
+                return null;
+            }
+
+            arrays[use.View] |= 1u << (request.Resources.Info.Images[(int)resource].DepthCompare
+                ? BindlessHeap.CompareSamplerSlot
+                : BindlessHeap.SamplerSlot);
+        }
+
+        return arrays;
+    }
+
     // The record tables a plan's device-descriptor stores read their V#s from (ShaderProgramInfo.RecordTableSources): only
     // when every table is a record table whose four V# words are, word for word, the descriptor of one buffer the program
     // binds (at the snapshot index that buffer's source has), and no device-descriptor store has another source.
@@ -4877,6 +4903,7 @@ internal sealed partial class ShaderProgramCache
             DeviceAddressReadsWindowed = entry.Plan.DeviceAddressReadsWindowed,
             DeviceAddressWindowBytes = entry.Plan.DeviceAddressWindowBytes,
             HeapImageArrays = FindHeapImageArrays(request),
+            HeapSamplerArrays = FindHeapSamplerArrays(request),
             RecordTableSources = FindRecordTableSources(entry.Plan),
             DeviceAddressHandleCount = entry.Plan.DeviceAddressRanges.Count,
             DeviceWritesOnlyThroughTables = DeviceWritesOnlyThroughTables(entry.Plan),

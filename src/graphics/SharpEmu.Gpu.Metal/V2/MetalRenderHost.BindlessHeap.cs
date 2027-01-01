@@ -476,7 +476,7 @@ internal sealed partial class MetalRenderHost
 
     // The runs of elements of a stage's heap views, as the stage's shader data (HeapView, two dwords each), each view's
     // records compared with the guest's when due, and its textures current for this submission.
-    private void WriteHeapViews(ReadOnlySpan<BindlessHeapDescriptor> heaps, uint[]? arrays, Span<uint> words)
+    private void WriteHeapViews(ReadOnlySpan<BindlessHeapDescriptor> heaps, uint[]? arrays, uint[]? samplerArrays, Span<uint> words)
     {
         var serial = SubmissionSerial;
         var completed = HeapCompletedSerialForTest ?? CompletedSerial;
@@ -535,9 +535,12 @@ internal sealed partial class MetalRenderHost
             }
 
             // A small access needs its descriptors before its first read, even when a longer V# shares the run: the records it
-            // can name are resolved, and the shared tail is left to its own users.
+            // can name are resolved, and the shared tail is left to its own users. The arrays are the ones the program itself
+            // reads the view through, so a view of a shape no shader has read yet waits for no marks either: a dispatch the
+            // guest runs once, to bake a texture, would keep the nulls it read for good.
             if (HeapEagerEnabled && view.Records is > 0 and <= EagerHeapRecords)
             {
+                region.Slots |= NamedHeapArrays(heap.Sampler ? samplerArrays : arrays, index);
                 ResolveEagerHeapRecords(region, view.Records);
             }
 
@@ -653,9 +656,9 @@ internal sealed partial class MetalRenderHost
     private bool HeapCompareDue(HeapRegionEntries entries, ulong serial) =>
         (HeapEpochEnabled && entries.ValidatedEpoch != _heapMemoryEpoch) || serial - entries.ValidatedSerial >= HeapRevalidationSerials;
 
-    // Gives the records an access can name an entry in each array the shaders have read the run through, or one of its
-    // shape before it (BindlessHeapViewTable.Region.Slots). A shape no shader has read yet waits for its first marks, which
-    // name the arrays. No shader has asked for these records either, so an image one is held to the record scan's rules
+    // Gives the records an access can name an entry in each array its program reads the view through, the shaders have read
+    // the run through, or one of its shape before it (BindlessHeapViewTable.Region.Slots). A shape no shader has read yet
+    // waits for its first marks only when its program does not name the arrays. No shader has asked for these records either, so an image one is held to the record scan's rules
     // (IsScanOnly): it takes only a T# the cache can make an image of, leaves the images the GPU writes as they are, and is
     // dropped when it resolves to nothing, until a shader marks it.
     private void ResolveEagerHeapRecords(BindlessHeapViewTable.Region region, uint records)
@@ -992,6 +995,10 @@ internal sealed partial class MetalRenderHost
     // The arrays a stage reads a view through, one bit each; all of them when its program does not say.
     private static uint HeapArraysOf(uint[]? arrays, int view) =>
         HeapArraysApart && arrays is not null && view < arrays.Length ? arrays[view] : uint.MaxValue;
+
+    // The arrays a stage's program names for a view, and none when it does not say: an entry is made in each of them.
+    private static uint NamedHeapArrays(uint[]? arrays, int view) =>
+        arrays is not null && view < arrays.Length && arrays[view] != uint.MaxValue ? arrays[view] : 0;
 
     private static void AddToHeapArray(HeapRegionEntries entries, HeapEntry entry)
     {
@@ -2141,7 +2148,7 @@ internal sealed partial class MetalRenderHost
             stage.HeapViews = new uint[count];
         }
 
-        WriteHeapViews(snapshot.Heaps, stage.Program.HeapImageArrays, stage.HeapViews.AsSpan(0, count));
+        WriteHeapViews(snapshot.Heaps, stage.Program.HeapImageArrays, stage.Program.HeapSamplerArrays, stage.HeapViews.AsSpan(0, count));
     }
 
     // The heap buffers named to the encoders, and its textures resident or declared, for a stage that reads the heap.
