@@ -642,6 +642,82 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }
     }
 
+    // A main loop waits for its jobs, then for the GPU. The second wait is found soon after the first was put to sleep, not after
+    // the ten seconds a thread that works is left alone for.
+    [GuestExecutionFact]
+    public Task AThreadWithTwoWaitsIsSoonAsleepInBoth() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(AThreadWithTwoWaitsIsSoonAsleepInBoth), PutAThreadWithTwoWaitsToSleep);
+
+    private void PutAThreadWithTwoWaitsToSleep()
+    {
+        Assert.True(IdleWaitHooks.IsSupported);
+        const int stopOffset = 32;
+        const int secondOffset = WorkOffset + 8;
+        var calls = Assemble(a =>
+        {
+            var first = a.CreateLabel();
+            var second = a.CreateLabel();
+            var pollFirst = a.CreateLabel();
+            var pollSecond = a.CreateLabel();
+            a.push(rbx);
+            a.mov(rbx, (ulong)_data);
+            a.nop();
+            a.Label(ref first);
+            a.call(pollFirst);
+            a.test(al, al);
+            a.je(first);
+            a.nop(8);
+            a.Label(ref second);
+            a.call(pollSecond);
+            a.test(al, al);
+            a.je(second);
+            a.cmp(__dword_ptr[rbx + stopOffset], 0);
+            a.je(first);
+            a.pop(rbx);
+            a.ret();
+            foreach (var (label, offset) in new[] { (pollFirst, WorkOffset), (pollSecond, secondOffset) })
+            {
+                var poll = label;
+                a.Label(ref poll);
+                a.cmp(__qword_ptr[rbx + offset], 0);
+                a.setne(al);
+                a.ret();
+            }
+
+            return [first, second];
+        });
+        var threadId = 0;
+        var entry = (nint)_code;
+        *(long*)(_data + secondOffset) = 1;
+        var worker = new Thread(() =>
+        {
+            Volatile.Write(ref threadId, unchecked((int)DirectExecutionPlatform.Current.CurrentThreadId));
+            _caller.Call(entry);
+        });
+        worker.Start();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
+        IReadOnlyList<(ulong, ulong)> ranges = [((ulong)_code, _codeEnd)];
+        IReadOnlyList<IdleThreadMonitor.GuestThread> threads = [new(threadId, 0, 0, 0, "two waits")];
+        // Next to other suites the thread gets much less than a core.
+        var monitor = new IdleThreadMonitor(() => threads, () => ranges, uint.MaxValue) { SuspiciousShare = 0.01 };
+        try
+        {
+            monitor.Start();
+            Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleepers(calls[0]) != 0, 20_000), "it never slept in the first wait");
+            Volatile.Write(ref *(long*)(_data + secondOffset), 0);
+            Volatile.Write(ref *(long*)(_data + WorkOffset), 1);
+            Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleepers(calls[1]) != 0, 5_000), "it did not soon sleep in the second wait");
+        }
+        finally
+        {
+            monitor.Stop();
+            Volatile.Write(ref *(int*)(_data + stopOffset), 1);
+            Volatile.Write(ref *(long*)(_data + WorkOffset), 1);
+            Volatile.Write(ref *(long*)(_data + secondOffset), 1);
+            worker.Join();
+        }
+    }
+
     // The code of one wait call changes under threads that run it all the time. The displacements of its two targets differ
     // in every byte, and each address that a mix of the two would call answers with a wrong number.
     [GuestExecutionFact]
