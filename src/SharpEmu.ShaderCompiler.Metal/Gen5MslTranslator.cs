@@ -1240,7 +1240,7 @@ public static partial class Gen5MslTranslator
             // dispatch instead of being queried in-shader.
             var preludes = ModulePreludes();
             AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls, UsesAddressRegions,
-                _options.FlatDeviceAddresses && _hasDeviceAddressTable);
+                _options.FlatDeviceAddresses && _hasDeviceAddressTable, ReportsByBytes, InlinesDeviceWalks);
 
             // A request binds one argument buffer per stage; its lengths replace the uniforms.
             EmitResourceStruct(source);
@@ -1923,9 +1923,12 @@ public static partial class Gen5MslTranslator
         private bool ShadesSamplesBesideTheCounters => _stage == Gen5MslStage.Pixel &&
             (_request.Bindings.UsesBindlessHeap || _options.GraphicsLoopStepCap || ProgramWritesDeviceMemory() ||
              _request.Resources.Info.Images.Any(static image => image.Written) ||
-             // The device-address walk reports pages with atomics and its fallbacks are calls (resource_prelude.msl); a GLC
-             // load is an atomic one (coherent_load_prelude.msl); a linked program marks and reports its calls.
-             _hasDeviceAddressTable || _usesCoherentLoads || _hasCallMarks ||
+             // The device-address lookup has atomics unless it reports by bytes, and what takes a load's dwords one by one is
+             // called unless the program inlines it (InlinesDeviceWalks); a GLC load is an atomic one
+             // (coherent_load_prelude.msl); a linked program marks and reports its calls.
+             (_hasDeviceAddressTable && (!ReportsByBytes || _outOfLineDeviceAddresses || _usesDeviceFormatFetch || UsesBvhPrelude() ||
+                 (!InlinesDeviceWalks && (_usesDeviceFallbackCalls || UsesAddressRegions || _usesDeviceDwords)))) ||
+             _usesCoherentLoads || _hasCallMarks ||
              _argumentLayout?.Fields.Any(static entry => entry.FieldKind == MslArgumentFieldKind.CallFaults) == true ||
              // A pixel program has no LDS: these reach GDS, which is device memory here. DS_SWIZZLE_B32 only moves lanes.
              _request.Program.Instructions.Any(static instruction =>
@@ -2028,7 +2031,8 @@ public static partial class Gen5MslTranslator
         // The helpers ahead of the resource struct: the unified-format decoder and the
         // device-address page table.
         internal static void AppendLeadingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool outOfLineDeviceAddresses = false,
-            bool deviceFallbackCalls = false, bool addressRegions = false, bool flatDeviceAddresses = false)
+            bool deviceFallbackCalls = false, bool addressRegions = false, bool flatDeviceAddresses = false,
+            bool byteReports = false, bool inlineWalks = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
             if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch | Gen5MslPreludes.DeviceFormatFetch)) != 0)
@@ -2040,10 +2044,11 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0, deviceFallbackCalls, flatDeviceAddresses);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0, deviceFallbackCalls, flatDeviceAddresses,
+                byteReports);
             if (addressRegions)
             {
-                source.Append(AddressRegionPrelude(flatDeviceAddresses));
+                source.Append(AddressRegionPrelude(flatDeviceAddresses, inlineWalks));
             }
         }
 

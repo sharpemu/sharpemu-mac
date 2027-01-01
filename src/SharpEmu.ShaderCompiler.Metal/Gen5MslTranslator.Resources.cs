@@ -31,11 +31,12 @@ public static partial class Gen5MslTranslator
     public const uint AddressRangeSearchSteps = 17;
     public const uint MaxAddressRangeCount = 65536;
 
-    /// <summary>The device-address helpers every program with a page table carries, for device tests.</summary>
-    internal static string DeviceAddressPrelude(bool flat = false)
+    /// <summary>The device-address helpers every program with a page table carries, for device tests;
+    /// <paramref name="byteReports"/>: with the reports of a pixel program (<see cref="Gen5MslCodegenOptions.PerPixelDeviceWalks"/>).</summary>
+    internal static string DeviceAddressPrelude(bool flat = false, bool byteReports = false)
     {
         var source = new StringBuilder();
-        CompilationContext.EmitResourcePreludeForTests(source, flat);
+        CompilationContext.EmitResourcePreludeForTests(source, flat, byteReports);
         return source.ToString();
     }
 
@@ -569,8 +570,8 @@ public static partial class Gen5MslTranslator
             return imageClass.Resources.Any(resource => resource < _ownPixelImages.Length && _ownPixelImages[resource]);
         }
 
-        internal static void EmitResourcePreludeForTests(StringBuilder source, bool flat) =>
-            EmitResourcePrelude(source, flatDeviceAddresses: flat);
+        internal static void EmitResourcePreludeForTests(StringBuilder source, bool flat, bool byteReports) =>
+            EmitResourcePrelude(source, flatDeviceAddresses: flat, byteReports: byteReports);
 
         // The Metal form of #1138's compact device-address lowering. A single-dword device-address
         // access calls sharpemu_load_device_dword / sharpemu_store_device_dword: one call in the MSL,
@@ -582,10 +583,10 @@ public static partial class Gen5MslTranslator
         // and only the programs CompactMemoryAccessPolicy selects take this form. Below its threshold
         // both stay static inline and the module text is unchanged.
         private static void EmitResourcePrelude(StringBuilder source, bool outOfLineDeviceAddresses = false, bool walksBvh = false,
-            bool deviceFallbackCalls = false, bool flatDeviceAddresses = false) =>
+            bool deviceFallbackCalls = false, bool flatDeviceAddresses = false, bool byteReports = false) =>
             source.Append(MslTemplates.Render(
                 "resource_prelude",
-                ("resolve_device_address", ResolveDeviceAddress(flatDeviceAddresses)),
+                ("resolve_device_address", ResolveDeviceAddress(flatDeviceAddresses, byteReports)),
                 ("device_address_linkage", DeviceAddressLinkage(outOfLineDeviceAddresses)),
                 ("device_fallbacks", deviceFallbackCalls ? DeviceFallbackHelpers : string.Empty),
                 ("missing_device_word", MissingDeviceWord(walksBvh)),
@@ -596,6 +597,17 @@ public static partial class Gen5MslTranslator
 
         private static string DeviceAddressLinkage(bool outOfLine) =>
             outOfLine ? "__attribute__((noinline)) static" : "static inline";
+
+        // Of the functions that take a load's dwords one by one where they do not lie together.
+        private static string ApartLinkage(bool inline) => DeviceAddressLinkage(!inline);
+
+        /// <summary>The lookup reports by plain stores (<see cref="Gen5MslCodegenOptions.PerPixelDeviceWalks"/>).</summary>
+        private bool ReportsByBytes => _stage == Gen5MslStage.Pixel && _hasDeviceAddressTable && _options.PerPixelDeviceWalks &&
+            _options.FlatDeviceAddresses;
+
+        /// <summary>The program is shaded once per pixel in a pass with more depth samples, and a call of a function that is not
+        /// inlined would make Metal shade every sample as an atomic does. The flat table's lookup is small enough to repeat.</summary>
+        private bool InlinesDeviceWalks => ReportsByBytes && _request.PixelPerPixelSampleInputs && !_outOfLineDeviceAddresses;
 
         // The per-dword path of a multi-dword device-address access whose span did not resolve whole
         // (Gen5MslCodegenOptions.DeviceFallbackCalls): out of line, so each dword of the rare path is a call
@@ -628,7 +640,7 @@ public static partial class Gen5MslTranslator
         // the preludes hold only those (a program with no multi-dword device access is unchanged).
         private string DeviceFallback(string function)
         {
-            if (!_options.DeviceFallbackCalls || _outOfLineDeviceAddresses)
+            if (!_options.DeviceFallbackCalls || _outOfLineDeviceAddresses || InlinesDeviceWalks)
             {
                 return function;
             }

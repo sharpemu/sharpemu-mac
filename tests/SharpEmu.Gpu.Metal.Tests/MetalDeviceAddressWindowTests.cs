@@ -41,8 +41,8 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
 
     private static readonly bool[] Mapped = [true, true, true, true, true, true, true, true, false, false];
 
-    private static string KernelSource(bool flat) =>
-        "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude(flat) + """
+    private static string KernelSource(bool flat, bool byteReports) =>
+        "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude(flat, byteReports) + """
 
         kernel void probe(device const Gen5AddressRange* ranges [[buffer(0)]],
                           constant uint& range_count [[buffer(1)]],
@@ -131,9 +131,10 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
     // reports both granules, which the host adds to the reach set and the title's
     // profile: the next table flags nothing and the next run reports no miss.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AMissInAnUnnamedGranuleNamesItFromTheNextSubmission(bool flat)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AMissInAnUnnamedGranuleNamesItFromTheNextSubmission(bool flat, bool byteReports)
     {
         if (!RequireDevice())
         {
@@ -145,7 +146,7 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         {
             var profile = MetalDeviceAddressReachProfile.Open(directory, Granule);
             Assert.NotNull(profile);
-            using var fixture = new Fixture(profile, flat: flat);
+            using var fixture = new Fixture(profile, flat: flat, byteReports: byteReports);
             fixture.Reach.Reached.Add(0);
             fixture.Reach.Reached.Add(1);
             var named = new MetalWindowSet();
@@ -165,7 +166,8 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
             Assert.Equal([0, 1, 2, 3], fixture.Reach.Reached.ToArray());
             var (misses, learned) = fixture.Reach.TakeCounters();
             Assert.Equal(2L, learned);
-            Assert.True(misses >= 4, $"misses={misses}");
+            // Six probes land there, in two granules; a byte is one report however many lanes store it.
+            Assert.True(misses >= (byteReports ? 2 : 4), $"misses={misses}");
             output.WriteLine($"misses={misses} learned={learned}");
 
             named.SetIntersection(fixture.Table.Granules, fixture.Reach.Reached);
@@ -464,6 +466,31 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         Assert.Equal(address, again);
     }
 
+    // A pixel program's report that lands while the host takes the others is there for the next take, and a trapped page's
+    // byte may land after the word that announces it.
+    [Fact]
+    public void AByteReportThatLandsLateIsTakenLater()
+    {
+        if (!RequireDevice())
+        {
+            return;
+        }
+
+        using var fixture = new Fixture();
+        var words = new Span<uint>((void*)MetalNative.Send(fixture.Reach.Buffer, MetalNative.Selector("contents")), MetalDeviceAddressReach.HeaderWords);
+        var granules = (byte*)MetalNative.Send(fixture.Reach.Buffer, MetalNative.Selector("contents")) +
+            (words[MetalDeviceAddressReach.PixelBytesWord] * sizeof(uint));
+        granules[2] = 1;
+        Assert.Equal(1, fixture.Reach.TakeFeedback());
+        Assert.Equal(0, granules[2]);
+        granules[3] = 1;
+        granules[2] = 1;
+        Assert.Equal(1, fixture.Reach.TakeFeedback());
+        Assert.Equal([2, 3], fixture.Reach.Reached.ToArray());
+        Assert.Equal((3L, 2L), fixture.Reach.TakeCounters());
+        Assert.Equal(0, fixture.Reach.TakeFeedback());
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly MetalGuestWindowGranuleTests.Backing _backing = new();
@@ -472,7 +499,7 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
         private readonly MetalFlatAddressTable? _flat;
         private ulong _serial;
 
-        public Fixture(MetalDeviceAddressReachProfile? profile = null, bool movedEdge = false, bool flat = false)
+        public Fixture(MetalDeviceAddressReachProfile? profile = null, bool movedEdge = false, bool flat = false, bool byteReports = false)
         {
             for (var address = GuestBase; address < GuestBase + MetalGuestWindowGranuleTests.BackingSize; address += 4)
             {
@@ -499,7 +526,7 @@ public sealed unsafe class MetalDeviceAddressWindowTests(ITestOutputHelper outpu
                 }
             }, (int)Gen5MslTranslator.MaxAddressRangeCount);
             Reach = new MetalDeviceAddressReach(Memory, profile);
-            _pipeline = MetalGuestWindowResidencyTests.ComputePipeline(KernelSource(flat), "probe");
+            _pipeline = MetalGuestWindowResidencyTests.ComputePipeline(KernelSource(flat, byteReports), "probe");
             _flat = flat ? new MetalFlatAddressTable(Memory, Reach.FlatFeedback) : null;
         }
 

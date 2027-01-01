@@ -59,11 +59,11 @@ public sealed partial class MslPixelHelperExecTests
         Assert.Equal(writes, access >= 0 && access < source.IndexOf(AllThreads, StringComparison.Ordinal));
     }
 
-    // The same for what a helper brings: the device-address walk reports pages with atomics and falls back to out-of-line
-    // functions, a GLC load is an atomic load.
+    // The same for what a helper brings: the device-address walk of a multi-word load falls back to out-of-line functions, a
+    // GLC load is an atomic load.
     [Theory]
     [InlineData("nothing", false, new uint[0])]
-    [InlineData("global_load_dword v10, v1, s[4:5]", true, new[] { 0xDC308000u, 0x0A040001u })]
+    [InlineData("global_load_dword v10, v1, s[4:5]", false, new[] { 0xDC308000u, 0x0A040001u })]
     [InlineData("global_load_dwordx4 v[10:13], v1, s[4:5]", true, new[] { 0xDC388000u, 0x0A040001u })]
     [InlineData("buffer_load_dword v10, v1, s[4:7], 0 idxen", false, new[] { 0xE0302000u, 0x80010A01u })]
     [InlineData("buffer_load_dword v10, v1, s[4:7], 0 idxen glc", true, new[] { 0xE0306000u, 0x80010A01u })]
@@ -78,6 +78,27 @@ public sealed partial class MslPixelHelperExecTests
 
         Assert.Equal(samples, ShadesSamples(shader!.Source));
         AssertLiveLanes(shader.Source, samples);
+    }
+
+    // A pass with more depth samples than colour samples shades once per pixel, and a program translated for one keeps it
+    // that way: its lookups have no atomics and no calls (PerPixelDeviceWalks). The switch brings both back.
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public void AWalkInAMixedSamplePassShadesNoSamples(bool mixed, bool perPixelWalks, bool samples)
+    {
+        // v_mov_b32 v1, 0; global_load_dwordx4 v[10:13], v1, s[4:5]; exp mrt0 v10, v11, v12, v13 done vm; s_endpgm.
+        uint[] words = [0x7E020280, 0xDC388000, 0x0A040001, 0xF800180F, 0x0D0C0B0A, 0xBF810000];
+        var program = Gen5ComputeFixtures.DecodeOrThrow(new Gen5ComputeFixture("walk", words, 0, 0));
+        var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Pixel, pixelPerPixelSampleInputs: mixed,
+            pixelOutputs: [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float, default)]);
+        Assert.True(Gen5MslTranslator.TryCompileProgram(
+            request, out var shader, out var error, WaveMasks() with { PerPixelDeviceWalks = perPixelWalks }), error);
+
+        Assert.Equal(samples, ShadesSamples(shader!.Source));
+        AssertLiveLanes(shader.Source, samples);
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var compileError) || !MetalNative.IsAvailable, compileError);
     }
 
     [Theory]

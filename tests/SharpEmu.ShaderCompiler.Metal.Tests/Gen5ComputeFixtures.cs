@@ -1025,7 +1025,7 @@ internal static class Gen5ComputeFixtures
         int baseVertexUserData = -1, int startInstanceUserData = -1,
         bool subgroupArithmetic = false, uint packedParameterMask = 0, Action<ResourceSnapshot>? materializedSnapshot = null,
         uint localSizeY = 1, uint threadCountX = ShaderCompileRequest.UnboundedThreadCount,
-        uint? meshOutputLocationMask = null, uint? groupIdRegister = null, uint pixelInputs = 0)
+        uint? meshOutputLocationMask = null, uint? groupIdRegister = null, uint pixelInputs = 0, bool pixelPerPixelSampleInputs = false)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, RequestHash, userDataBase, UserDataCount,
             excludedUserDataRegisters: excludedUserDataRegisters);
@@ -1061,6 +1061,7 @@ internal static class Gen5ComputeFixtures
             MeshPerVertexParameterMask = meshPerVertexParameterMask,
             ComputeSystemRegisters = groupIdRegister is null ? null : new Gen5ComputeSystemRegisters(groupIdRegister, null, null, null),
             MeshOutputLocationMask = meshOutputLocationMask,
+            PixelPerPixelSampleInputs = pixelPerPixelSampleInputs,
             PackedParameterMask = packedParameterMask,
             VertexInterpolants = vertexInterpolants ?? [],
             ScratchDwords = scratchDwords,

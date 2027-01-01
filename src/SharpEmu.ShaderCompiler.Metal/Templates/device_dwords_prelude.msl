@@ -23,7 +23,7 @@ static inline uint4 sharpemu_read_dword_span(device const uint* span)
 }
 
 // The dwords of an S_BUFFER_LOAD: in range where they end within the V#'s size.
-__attribute__((noinline)) static uint4 sharpemu_load_device_dwords_apart(
+{{apart_linkage}} uint4 sharpemu_load_device_dwords_apart(
     device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, ulong base, ulong size, uint offset, uint count)
 {
     Gen5RangeCache cache = { 0ul, 0ul, nullptr };

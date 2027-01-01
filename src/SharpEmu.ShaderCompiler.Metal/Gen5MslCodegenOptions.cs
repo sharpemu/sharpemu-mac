@@ -578,6 +578,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_FLAT_ADDRESSES=0 searches again; the host reads the same variable and leaves the flat table out.</summary>
     public bool FlatDeviceAddresses { get; init; } = true;
 
+    /// <summary>The device-address lookup of a pixel program has no atomics, and where the pass shades once per pixel over more
+    /// depth samples (PixelPerPixelSampleInputs) no function of it is called: either makes Metal shade every sample, twice the
+    /// work or more in a two-sample pass. It reports by one byte a page and granule. Needs <see cref="FlatDeviceAddresses"/>.
+    /// SHARPEMU_MSL_PER_PIXEL_WALKS=0 has the lookup of the other stages again.</summary>
+    public bool PerPixelDeviceWalks { get; init; } = true;
+
     /// <summary>The dwords of a BUFFER_LOAD_DWORDXn or an S_BUFFER_LOAD_DWORDXn through a V# the program loads itself share one range
     /// test, one placement and one look into the flat table, four at a time (Gen5MslTranslator.SharedLoads.cs), instead of one each.
     /// Words and reports are the same. Needs <see cref="FlatDeviceAddresses"/>. SHARPEMU_MSL_SHARED_LOAD_TESTS=0 emits each dword on its own.</summary>
@@ -729,6 +735,7 @@ public sealed record Gen5MslCodegenOptions(
         MeshExitJoin = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_EXIT_JOIN") == "1",
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
         FlatDeviceAddresses = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FLAT_ADDRESSES") != "0",
+        PerPixelDeviceWalks = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PER_PIXEL_WALKS") != "0",
         SharedLoadTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SHARED_LOAD_TESTS") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",

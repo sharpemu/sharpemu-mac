@@ -14,8 +14,7 @@ static inline device uint* sharpemu_resolve_device_address(device const Gen5Addr
     if ((int)page < 0)
     {
         uint note = flat[slot + {{flat_leaf_pages}}u];
-        atomic_fetch_or_explicit((device atomic_uint*)(faults + (extract_bits(note, 5u, 25u))), 1u << (note & 31u), memory_order_relaxed);
-        atomic_fetch_add_explicit((device atomic_uint*)(faults + extract_bits(note, 30u, 1u)), 1u - (note >> 31u), memory_order_relaxed);
+{{report}}
         page &= 0x7FFFFFFFu;
     }
     valid = page != 0u;

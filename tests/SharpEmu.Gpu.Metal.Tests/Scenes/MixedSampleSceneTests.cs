@@ -295,6 +295,35 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
         Assert.Equal(0, rig.Host.TakeMixedDepthPasses());
     }
 
+    // A pixel program that reads its colour through a guest pointer, four words from 8 bytes below a page edge on, in a pass of
+    // one-sample colour over two-sample depth: the form of the load without atomics and calls reads both pages.
+    [Fact]
+    public void AMixedPassReadsWordsThroughAPointerAcrossAPageEdge()
+    {
+        if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
+        {
+            Output.WriteLine("Device scene: runs with SHARPEMU_TEST_REQUIRE_DEVICE=1.");
+            return;
+        }
+
+        // v_mov_b32 v1, 0; global_load_dwordx4 v[10:13], v1, s[0:1]; s_waitcnt vmcnt(0); exp mrt0 v10, v11, v12, v13 done vm.
+        uint[] program = [0x7E020280, 0xDC388000, 0x0A000001, 0xBF8C3F70, 0xF800180F, 0x0D0C0B0A, 0xBF810000];
+        using var rig = CreateRig()!;
+        rig.Host.MixedColorTemporaries = true;
+        var color = rig.ColorTarget(Size, Size);
+        var depth = rig.Memory.Allocate(0x100000, 0x10000);
+        var words = rig.Memory.Allocate(0x8000, 0x4000) + 0x3FF8;
+        rig.Memory.Write<uint>(words, [SceneState.F(1f), SceneState.F(0f), SceneState.F(1f), SceneState.F(0.2f)]);
+        var pm4 = new ScenePm4();
+        rig.DrawMesh(pm4, State(color, depth, 1).DepthControl(true, true, CompareFunc.Always), Rect(0.5f, 0, 0, 0, 0, 0, Size, Size),
+            program, [(uint)words, (uint)(words >> 32)]);
+        rig.Submit(pm4);
+
+        Assert.Empty(rig.Fatals);
+        Assert.All(rig.ReadImage<uint>(color, Size, Size), static pixel => Assert.Equal(0x33FF00FFu, pixel));
+        Assert.True(rig.Host.TakeMixedColorPasses() >= 1);
+    }
+
     // SHARPEMU_METAL_V2_MIXED_ONE_SAMPLE: over two-sample depth the colour is drawn at one sample, at sample 0's position, and
     // a pass that writes no depth leaves both samples of the target as they were. The prepass puts a quad at 0.5 whose top
     // edge is 0.4 into row Row: it covers sample 0 of that row (y 0.5) and not sample 1 (y 0.25). The colour pass then tests
