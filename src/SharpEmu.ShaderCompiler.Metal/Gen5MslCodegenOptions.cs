@@ -597,6 +597,14 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_DEVICE_FALLBACK_CALLS=0 inlines every dword's walk again.</summary>
     public bool DeviceFallbackCalls { get; init; } = true;
 
+    /// <summary>A pixel program reads the bindless heap without atomics and, where the pass shades once per pixel over more
+    /// depth samples, without the functions of <see cref="HeapHelperThreshold"/>, for the reason given at
+    /// <see cref="PerPixelDeviceWalks"/>: the program of Ghost of Tsushima's near ground took 4.9 ms of a two-sample pass and
+    /// 2.2 of a one-sample one. It marks an element by a byte of its own (Gen5MslArgumentLayout.HeapPixelMarkWordBase), so no lane
+    /// loses another's mark, and asks for more records by a plain store. SHARPEMU_MSL_PER_PIXEL_HEAP=0 has the atomics
+    /// again.</summary>
+    public bool PerPixelHeapReads { get; init; } = true;
+
     /// <summary>A program that reads through one scalar base address many times (GLOBAL_LOAD_DWORDxN with SADDR), and
     /// loads that base from memory or gets it as user data, walks the page table once, where the base is written, and
     /// indexes the host range behind it at each load after one compare (Gen5MslTranslator.AddressRegions.cs). A load
@@ -736,6 +744,7 @@ public sealed record Gen5MslCodegenOptions(
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
         FlatDeviceAddresses = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FLAT_ADDRESSES") != "0",
         PerPixelDeviceWalks = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PER_PIXEL_WALKS") != "0",
+        PerPixelHeapReads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PER_PIXEL_HEAP") != "0",
         SharedLoadTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SHARED_LOAD_TESTS") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",

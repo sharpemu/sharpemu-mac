@@ -3,6 +3,7 @@
 
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -197,7 +198,8 @@ internal sealed partial class MetalRenderHost
     private static ulong HeapElementTableBytes =>
         (ulong)BindlessHeap.ArrayCount * Gen5MslArgumentLayout.HeapElementsPerArray * Gen5MslArgumentLayout.HeapElementBytes;
 
-    private static ulong HeapFeedbackBytes => (ulong)BindlessHeap.FeedbackWords * sizeof(uint);
+    private static ulong HeapFeedbackBytes => ((ulong)Gen5MslArgumentLayout.HeapPixelMarkWordBase * sizeof(uint)) +
+        Gen5MslArgumentLayout.HeapPixelMarkBytes + Gen5MslArgumentLayout.HeapPixelMarkBlocks;
 
     // Why a record's resolve found no texture: Permanent while its words stay the same (a T# the builder rejects, or whose
     // range is none); Unmapped until its memory is mapped; Lookup until an image comes or goes. None: resolved, or not
@@ -411,6 +413,30 @@ internal sealed partial class MetalRenderHost
 
     private unsafe Span<uint> FeedbackWords =>
         new((void*)_heapFeedbackContents, (int)BindlessHeap.FeedbackWords);
+
+    // The marks of the pixel programs (Gen5MslArgumentLayout.HeapPixelMarkWordBase), a byte for each bit of a mark word.
+    private const int WordsPerPixelMarkBlock = 1 << (Gen5MslArgumentLayout.HeapPixelMarkBlockShift - 5);
+
+    private unsafe Span<byte> PixelMarkBytes(int word) => new(
+        (byte*)_heapFeedbackContents + ((nint)Gen5MslArgumentLayout.HeapPixelMarkWordBase * sizeof(uint)) + ((nint)word * 32), 32);
+
+    private unsafe Span<byte> PixelMarkBlocks => new(
+        (byte*)_heapFeedbackContents + ((nint)Gen5MslArgumentLayout.HeapPixelMarkWordBase * sizeof(uint)) +
+        (nint)Gen5MslArgumentLayout.HeapPixelMarkBytes, (int)Gen5MslArgumentLayout.HeapPixelMarkBlocks);
+
+    // The bits of one mark word that pixel programs set.
+    private uint PixelMarks(int word)
+    {
+        if (Volatile.Read(ref PixelMarkBlocks[word / WordsPerPixelMarkBlock]) == 0)
+        {
+            return 0;
+        }
+
+        var bytes = PixelMarkBytes(word);
+        var none = Vector128.Equals(Vector128.Create<byte>(bytes[..16]), Vector128<byte>.Zero).ExtractMostSignificantBits() |
+            (Vector128.Equals(Vector128.Create<byte>(bytes[16..]), Vector128<byte>.Zero).ExtractMostSignificantBits() << 16);
+        return ~none;
+    }
 
     // Shutdown only, once every submission has drained; the image cache owns the textures.
     private void DisposeBindlessHeap()
@@ -852,6 +878,7 @@ internal sealed partial class MetalRenderHost
             for (var word = start + firstWord; word < start + endWord; word++)
             {
                 Volatile.Write(ref feedback[word], 0);
+                PixelMarkBytes(word).Clear();
                 _heapShaderMarks[word] = 0;
             }
         }
@@ -872,7 +899,8 @@ internal sealed partial class MetalRenderHost
             // this loop is.
             if (word % blockWords == 0)
             {
-                while (word + blockWords <= marked.Length && !marked.Slice(word, blockWords).ContainsAnyExcept(0u))
+                while (word + blockWords <= marked.Length && !marked.Slice(word, blockWords).ContainsAnyExcept(0u) &&
+                    !PixelMarkBlocks.Slice(word / WordsPerPixelMarkBlock, blockWords / WordsPerPixelMarkBlock).ContainsAnyExcept((byte)0))
                 {
                     word += blockWords;
                 }
@@ -883,7 +911,7 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            var live = Volatile.Read(ref marked[word]);
+            var live = Volatile.Read(ref marked[word]) | PixelMarks(word);
             _heapShaderMarks[word] |= live;
             var fresh = live & ~_heapMarked[word];
             if (fresh == 0)
@@ -1276,7 +1304,7 @@ internal sealed partial class MetalRenderHost
     private static readonly int HeapReadFrames =
         int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_HEAP_READ_FRAMES"), out var readFrames) && readFrames >= 0 ? readFrames : 30;
 
-    // The marks of the period before; those of this one are the feedback words themselves.
+    // The marks of the period before; those of this one are in the feedback buffer.
     private uint[] _heapReadBefore = [];
     private long _heapReadSince = -1;
     private int _heapReadPeriods;
@@ -1314,6 +1342,27 @@ internal sealed partial class MetalRenderHost
             }
         }
 
+        var blocks = PixelMarkBlocks;
+        for (var block = 0; block < blocks.Length; block++)
+        {
+            if (Volatile.Read(ref blocks[block]) == 0)
+            {
+                continue;
+            }
+
+            for (var word = block * WordsPerPixelMarkBlock; word < (block + 1) * WordsPerPixelMarkBlock; word++)
+            {
+                _heapReadBefore[word] |= PixelMarks(word);
+            }
+
+            // Its byte first: a shader that finds an element unmarked after this sets both again.
+            Volatile.Write(ref blocks[block], 0);
+            for (var word = block * WordsPerPixelMarkBlock; word < (block + 1) * WordsPerPixelMarkBlock; word++)
+            {
+                PixelMarkBytes(word).Clear();
+            }
+        }
+
         _heapReadSince = frame;
         _heapReadPeriods++;
     }
@@ -1348,7 +1397,7 @@ internal sealed partial class MetalRenderHost
 
         var word = entry.Slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(entry.Index >> 5);
         var bit = 1u << (int)(entry.Index & 31);
-        return ((_heapReadBefore[word] | Volatile.Read(ref FeedbackWords[word])) & bit) == 0;
+        return ((_heapReadBefore[word] | Volatile.Read(ref FeedbackWords[word]) | PixelMarks(word)) & bit) == 0;
     }
 
     // Report counters (worker): the passes over a view's textures, those that looked only at what changed, the entries

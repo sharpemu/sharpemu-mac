@@ -24,7 +24,7 @@ public sealed class MultisampledWaterfallSceneTests(ITestOutputHelper output) : 
     /// at the guest pointer in s[0:1] instead. MRT0 is green when every lane was served, red
     /// when 200 rounds were not enough.
     /// </summary>
-    private static uint[] Waterfall(bool walk) =>
+    internal static uint[] Waterfall(bool walk) =>
     [
         0xBEFC0308,                // s_mov_b32 m0, s8
         0xBEA8047E,                // s_mov_b64 s[40:41], exec

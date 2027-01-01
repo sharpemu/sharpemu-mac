@@ -1921,7 +1921,7 @@ public static partial class Gen5MslTranslator
         private bool RunsQuadsNoThreadExecutes => (_usesMipStatistics && _stage == Gen5MslStage.Pixel) || ShadesSamplesBesideTheCounters;
 
         private bool ShadesSamplesBesideTheCounters => _stage == Gen5MslStage.Pixel &&
-            (_request.Bindings.UsesBindlessHeap || _options.GraphicsLoopStepCap || ProgramWritesDeviceMemory() ||
+            ((_request.Bindings.UsesBindlessHeap && (!ReadsHeapPerPixel || HeapOutOfLine)) || _options.GraphicsLoopStepCap || ProgramWritesDeviceMemory() ||
              _request.Resources.Info.Images.Any(static image => image.Written) ||
              // The device-address lookup has atomics unless it reports by bytes, and what takes a load's dwords one by one is
              // called unless the program inlines it (InlinesDeviceWalks); a GLC load is an atomic one

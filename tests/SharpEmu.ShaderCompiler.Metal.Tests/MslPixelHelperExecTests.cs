@@ -101,6 +101,24 @@ public sealed partial class MslPixelHelperExecTests
         Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var compileError) || !MetalNative.IsAvailable, compileError);
     }
 
+    // The same for a program that reads the bindless heap: it marks the elements by bytes, and in such a pass it has no
+    // functions, however many accesses it makes (PerPixelHeapReads).
+    [Theory]
+    [InlineData(true, true, 1, false)]
+    [InlineData(true, true, 0, false)]
+    [InlineData(true, false, 0, true)]
+    [InlineData(false, true, 0, false)]
+    [InlineData(false, true, 1, true)]
+    public void AHeapReadInAMixedSamplePassShadesNoSamples(bool mixed, bool perPixelReads, int functionsFrom, bool samples)
+    {
+        Assert.True(Gen5MslTranslator.TryCompileProgram(MetalBindlessHeapTests.PixelRequest(mixed), out var shader, out var error,
+            new Gen5MslCodegenOptions { PerPixelHeapReads = perPixelReads, HeapHelperThreshold = functionsFrom }), error);
+
+        Assert.Equal(samples, ShadesSamples(shader!.Source));
+        AssertLiveLanes(shader.Source, samples);
+        Assert.True(MetalNative.CompilesOnDevice(shader.Source, out var compileError) || !MetalNative.IsAvailable, compileError);
+    }
+
     [Theory]
     [InlineData("ImageStore")]
     [InlineData("ImageLoad")]

@@ -40,7 +40,11 @@ public static partial class Gen5MslTranslator
         // While the body of a load function is emitted: it marks its element in place, not by another call.
         private bool _insideHeapFunction;
 
+        // A pixel program: its feedback takes no atomics (Gen5MslCodegenOptions.PerPixelHeapReads).
+        private bool ReadsHeapPerPixel => _stage == Gen5MslStage.Pixel && _options.PerPixelHeapReads;
+
         private bool HeapOutOfLine => _heapOutOfLine ??= _options.HeapHelperThreshold > 0 &&
+            !(ReadsHeapPerPixel && _request.PixelPerPixelSampleInputs) &&
             _request.HeapImageByMemoryIndex.Count + _request.HeapSamplerByMemoryIndex.Count +
             _request.CallRecordImageByMemoryIndex.Count >= _options.HeapHelperThreshold;
 

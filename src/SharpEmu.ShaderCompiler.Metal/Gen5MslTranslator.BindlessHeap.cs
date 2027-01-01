@@ -67,8 +67,11 @@ public static partial class Gen5MslTranslator
 
         private static string HeapLiteral(uint value) => value.ToString(CultureInfo.InvariantCulture) + "u";
 
-        private string HeapFeedbackWord(string index) =>
-            $"{ResourcesName}.{Gen5MslArgumentLayout.HeapFeedbackName}[{index}]";
+        private string HeapFeedbackWord(string index) => ReadsHeapPerPixel
+            ? $"((device uint*){ResourcesName}.{Gen5MslArgumentLayout.HeapFeedbackName})[{index}]"
+            : $"{ResourcesName}.{Gen5MslArgumentLayout.HeapFeedbackName}[{index}]";
+
+        private string LoadHeapFeedback(string word) => ReadsHeapPerPixel ? word : $"atomic_load_explicit(&{word}, memory_order_relaxed)";
 
         // The element of the heap a read picks: the dynamic offset its key read kept plus the read's immediate is a byte
         // offset in the heap, whose record the draw's heap view has an element for. A read the view has no element for
@@ -132,8 +135,20 @@ public static partial class Gen5MslTranslator
             Line($"if ({ExecCondition($"{atField} && {record} >= {records} && {records} != 0u && {first} < {HeapLiteral(BindlessHeap.Capacity)}")})");
             Line("{");
             _indent++;
-            Line($"atomic_fetch_max_explicit(&{HeapFeedbackWord($"{requestBase} + {first}")}, {record} + 1u, memory_order_relaxed);");
-            Line($"atomic_fetch_or_explicit(&{HeapFeedbackWord(HeapLiteral(BindlessHeap.RequestFlagWord))}, 1u, memory_order_relaxed);");
+            var request = HeapFeedbackWord($"{requestBase} + {first}");
+            var flag = HeapFeedbackWord(HeapLiteral(BindlessHeap.RequestFlagWord));
+            if (ReadsHeapPerPixel)
+            {
+                // The most that another lane asks for at the same moment may lose; it asks again at the next draw.
+                Line($"{request} = max({request}, {record} + 1u);");
+                Line($"{flag} = 1u;");
+            }
+            else
+            {
+                Line($"atomic_fetch_max_explicit(&{request}, {record} + 1u, memory_order_relaxed);");
+                Line($"atomic_fetch_or_explicit(&{flag}, 1u, memory_order_relaxed);");
+            }
+
             _indent--;
             Line("}");
         }
@@ -143,7 +158,7 @@ public static partial class Gen5MslTranslator
         {
             var word = HeapFeedbackWord($"{HeapLiteral(BindlessHeap.ClassWordBase)} + ({index} >> {HeapLiteral(BindlessHeap.ClassWordShift)})");
             return Temp("uint",
-                $"(atomic_load_explicit(&{word}, memory_order_relaxed) >> (({index} & {HeapLiteral(BindlessHeap.ClassesPerWord - 1)}) * " +
+                $"({LoadHeapFeedback(word)} >> (({index} & {HeapLiteral(BindlessHeap.ClassesPerWord - 1)}) * " +
                 $"{HeapLiteral(BindlessHeap.ClassBits)})) & {HeapLiteral(BindlessHeap.ClassMask)}");
         }
 
@@ -177,6 +192,12 @@ public static partial class Gen5MslTranslator
                 return;
             }
 
+            if (ReadsHeapPerPixel)
+            {
+                MarkHeapElementByte(slot, index);
+                return;
+            }
+
             if (HeapOutOfLine && !_insideHeapFunction)
             {
                 EmitHeapMarkCall(slot, index);
@@ -190,6 +211,23 @@ public static partial class Gen5MslTranslator
             Line("{");
             _indent++;
             Line($"atomic_fetch_or_explicit(&{feedback}, {bit}, memory_order_relaxed);");
+            _indent--;
+            Line("}");
+        }
+
+        // The mark of a pixel program: the element's byte, and that of its block, by which the host finds it. Both are asked
+        // for, since the host clears them and one of the two stores can land before that and the other after it.
+        private void MarkHeapElementByte(int slot, string index)
+        {
+            var marks = Temp("device uchar*", $"(device uchar*)({HeapFeedback} + {HeapLiteral(Gen5MslArgumentLayout.HeapPixelMarkWordBase)})");
+            var element = Temp("uint", $"{HeapLiteral((uint)slot * BindlessHeap.LogicalElements)} + {index}");
+            var block = Temp("uint",
+                $"{HeapLiteral(Gen5MslArgumentLayout.HeapPixelMarkBytes)} + ({element} >> {HeapLiteral(Gen5MslArgumentLayout.HeapPixelMarkBlockShift)})");
+            Line($"if ({ExecCondition($"({marks}[{element}] & {marks}[{block}]) == 0")})");
+            Line("{");
+            _indent++;
+            Line($"{marks}[{element}] = 1;");
+            Line($"{marks}[{block}] = 1;");
             _indent--;
             Line("}");
         }
