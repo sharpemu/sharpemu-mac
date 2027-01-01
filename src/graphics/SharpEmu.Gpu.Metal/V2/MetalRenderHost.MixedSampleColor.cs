@@ -19,9 +19,13 @@ namespace SharpEmu.Gpu.Metal.V2;
 ///   end    per texel, the lowest sample whose bits differ from the real texel is written to it;
 ///          a texel whose samples all still equal it was covered by no draw and is left alone.
 ///
+/// A colour attachment that already holds the depth sample count needs no temporary and is attached itself: the id
+/// target of a checkerboard G-buffer (ObjectIdOutput) keeps two samples beside one-sample colour.
+///
 /// Depth keeps every sample the pass wrote. SHARPEMU_METAL_V2_MIXED_TEMPORARIES=0 goes back to
 /// the one-sample depth proxy (MetalRenderHost.MixedSampleDepth), which tests each pixel at its
-/// centre only and writes one depth value to every sample.
+/// centre only and writes one depth value to every sample; colour attachments that differ among
+/// themselves go through temporaries all the same.
 /// </summary>
 internal sealed partial class MetalRenderHost
 {
@@ -31,8 +35,22 @@ internal sealed partial class MetalRenderHost
     // Per host, so tests can drive both designs in one process.
     internal bool MixedColorTemporaries { get; set; } = MixedColorTemporariesDefault;
 
+    // SHARPEMU_METAL_V2_MIXED_ONE_SAMPLE=1: one-sample colour over two-sample depth is drawn at one sample against the depth
+    // stand-in (MixedSampleDepth) and only other counts through temporaries. AMD hardware gives colour sample i the coverage of
+    // sample i alone (Vulkan's description of VK_AMD_mixed_attachment_samples), so such a pass colours what sample 0 covers;
+    // a two-sample pass puts that sample at the pixel centre (CentreFirstDepthSample), where one sample lies. An explicit
+    // SHARPEMU_METAL_V2_MIXED_TEMPORARIES=1 keeps the temporaries for every count.
+    private static readonly bool OneSampleMixedPassesDefault =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MIXED_ONE_SAMPLE") == "1" &&
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MIXED_TEMPORARIES") != "1";
+
+    internal bool OneSampleMixedPasses { get; set; } = OneSampleMixedPassesDefault;
+
     // Without temporaries the host stands in for the depth target itself (MixedSampleDepth).
-    public bool SupportsMixedDepthSamples => !MixedColorTemporaries;
+    public bool SupportsMixedDepthSamples(uint depthSamples) =>
+        !MixedColorTemporaries || (OneSampleMixedPasses && CentresFirstDepthSample && depthSamples == 2);
+
+    public bool SupportsMixedColorSamples => true;
 
     private const string MixedColorVertex = "sharpemu_mixed_color_vs";
 
@@ -143,12 +161,25 @@ internal sealed partial class MetalRenderHost
     private readonly uint[] _mixedColorLevel = new uint[MaxColorAttachments];
     private readonly uint[] _mixedColorSlice = new uint[MaxColorAttachments];
     private readonly bool[] _mixedColorArray = new bool[MaxColorAttachments];
+    private bool _mixedColorTargets;
     private long _mixedColorPasses;
+    private long _mixedColorDraws;
+    private long _mixedTargetPasses;
+    private long _mixedTargetDraws;
 
     /// <summary>Passes drawn through multisample colour temporaries since the last call.</summary>
     internal long TakeMixedColorPasses() => Interlocked.Exchange(ref _mixedColorPasses, 0);
 
-    private bool MixedColorActive => _mixedColorCount != 0;
+    /// <summary>
+    /// Since the last call: the passes drawn through colour temporaries and their draws, and how many of both have colour
+    /// targets that differ among themselves (one is attached directly beside the temporaries).
+    /// </summary>
+    private string TakeMixedColorReport() =>
+        $"mixed_color_passes={TakeMixedColorPasses()} mixed_color_draws={Interlocked.Exchange(ref _mixedColorDraws, 0)} " +
+        $"mixed_target_passes={Interlocked.Exchange(ref _mixedTargetPasses, 0)} mixed_target_draws={Interlocked.Exchange(ref _mixedTargetDraws, 0)}";
+
+    // Whether the open pass draws this attachment through a temporary: not one that holds the pass's sample count itself.
+    private bool DrawsThroughTemporary(int index) => index < _mixedColorCount && _mixedColorTemporary[index] != 0;
 
     private static char MixedColorClass(ulong format) =>
         format is MtlFormat.R8Uint or MtlFormat.Rg8Uint or MtlFormat.R16Uint or MtlFormat.Rg16Uint or MtlFormat.R32Uint or
@@ -157,13 +188,13 @@ internal sealed partial class MetalRenderHost
             : IsIntegerFormat(format) ? 'i' : 'f';
 
     /// <summary>
-    /// Replaces the colour attachments of a pass that draws one-sample colour against multisample depth by
-    /// temporaries of the depth sample count holding their content. Called with no encoder open, after the
-    /// attachment arrays describe the pass.
+    /// Replaces the one-sample colour attachments of a pass that rasterises at more samples by temporaries of
+    /// that count holding their content. Called with no encoder open, after the attachment arrays describe the pass.
     /// </summary>
     private void BeginMixedColor(MetalCommandBuffer commandBuffer, in RenderingState opening)
     {
         _mixedColorCount = 0;
+        _mixedColorTargets = false;
         var samples = opening.Samples;
         if (samples is not (2 or 4 or 8))
         {
@@ -182,13 +213,21 @@ internal sealed partial class MetalRenderHost
 
             var type = (ulong)MetalV2Native.SendValue(real, SelTextureType);
             var realSamples = (uint)MetalV2Native.SendValue(real, SelSampleCount);
+            if (realSamples == samples)
+            {
+                _mixedColorTargets = true;
+                _mixedColorReal[index] = 0;
+                _mixedColorTemporary[index] = 0;
+                continue;
+            }
+
             var format = (ulong)MetalV2Native.SendValue(real, SelPixelFormat);
             if ((type != Mtl.TextureType2D && type != Mtl.TextureType2DArray) || realSamples != 1 ||
                 _attachmentDepthPlanes[index] != 0)
             {
                 throw Fatal(
                     $"Mixed colour and depth sample counts cannot be drawn through temporaries: attachment={index} " +
-                    $"textureType={type} colorSamples={realSamples} depthSamples={samples}: " +
+                    $"textureType={type} colorSamples={realSamples} rasterSamples={samples}: " +
                     "the colour target is not a one-sample 2D image.");
             }
 
@@ -242,9 +281,21 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        Interlocked.Add(ref _mixedColorDraws, _passDrawCount);
+        if (_mixedColorTargets)
+        {
+            Interlocked.Increment(ref _mixedTargetPasses);
+            Interlocked.Add(ref _mixedTargetDraws, _passDrawCount);
+        }
+
         var commandBuffer = EnsureCommandBuffer();
         for (var index = 0; index < _mixedColorCount; index++)
         {
+            if (_mixedColorTemporary[index] == 0)
+            {
+                continue;
+            }
+
             for (var layer = 0u; layer < _mixedColorLayers; layer++)
             {
                 EncodeMixedColorResolve(commandBuffer, index, layer);

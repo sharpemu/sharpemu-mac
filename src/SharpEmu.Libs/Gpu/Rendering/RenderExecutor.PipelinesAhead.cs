@@ -235,7 +235,7 @@ public sealed partial class RenderExecutor
             {
                 samples = target.Samples;
             }
-            else if (samples != target.Samples && (DropMixedSampleDepth || samples > target.Samples || !_host.SupportsMixedDepthSamples))
+            else if (samples != target.Samples && (DropMixedSampleDepth || samples > target.Samples || !_host.SupportsMixedDepthSamples(target.Samples)))
             {
                 return false;
             }

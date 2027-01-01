@@ -1,6 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.Rendering;
+
 namespace SharpEmu.Gpu.Metal.V2;
 
 /// <summary>
@@ -9,7 +12,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// pixel against two depth samples. Metal wants every attachment at one sample count, so the
 /// pass is drawn against a one-sample proxy of the depth target instead: before it, sample 0
 /// of each pixel's depth and stencil is resolved into the proxy (unless the pass clears every
-/// plane it attaches), and after it, the proxy is written back to every sample. The depth test then sees the prepass,
+/// plane it attaches), and after it, the proxy is written back to every sample, unless no draw of the pass could write
+/// depth or stencil: the target then keeps what each sample holds. The depth test then sees the prepass,
 /// the pass's own depth lands where lighting reads it, and the colour targets are untouched.
 /// Dropping the depth attachment instead (SHARPEMU_MIXED_SAMPLES=drop-depth) drew the G-buffer
 /// with no depth test and left the prepass depth behind it, so lighting took the katana, the
@@ -122,6 +126,8 @@ internal sealed partial class MetalRenderHost
     private readonly Dictionary<(ulong Format, uint Width, uint Height), nint> _mixedDepthProxies = [];
     private readonly Dictionary<nint, nint> _mixedStencilViews = [];
     private long _mixedDepthPasses;
+    private long _mixedDepthKept;
+    private bool _mixedDepthWritten;
 
     // The open pass's proxy: the multisampled target it stands for, at which level and slice.
     private nint _mixedDepthTarget;
@@ -135,6 +141,23 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Passes drawn against a one-sample proxy of their depth target since the last call.</summary>
     internal long TakeMixedDepthPasses() => Interlocked.Exchange(ref _mixedDepthPasses, 0);
+
+    /// <summary>Of those, the passes that wrote no depth or stencil and left the target alone.</summary>
+    internal long TakeMixedDepthKept() => Interlocked.Exchange(ref _mixedDepthKept, 0);
+
+    // A draw goes into the open pass with this state.
+    private void NoteMixedDepthWrites(in DynamicDrawState state)
+    {
+        if (_mixedDepthProxy != 0 && !_mixedDepthWritten)
+        {
+            _mixedDepthWritten = state.DepthWriteEnabled || (state.StencilTestEnabled &&
+                (WritesStencil(state.FrontStencil, state.FrontStencilOperations) || WritesStencil(state.BackStencil, state.BackStencilOperations)));
+        }
+
+        static bool WritesStencil(StencilMasks masks, StencilOperations operations) => masks.WriteMask != 0 &&
+            (operations.FailOperation, operations.PassOperation, operations.DepthFailOperation) !=
+            (GpuStencilOp.Keep, GpuStencilOp.Keep, GpuStencilOp.Keep);
+    }
 
     private static bool FormatHasDepth(ulong format) =>
         format is MtlDepthFormats.Depth16Unorm or MtlDepthFormats.Depth32Float or MtlDepthFormats.Depth32FloatStencil8;
@@ -152,6 +175,7 @@ internal sealed partial class MetalRenderHost
     {
         _mixedDepthTarget = 0;
         _mixedDepthProxy = 0;
+        _mixedDepthWritten = clearsDepth || clearsStencil;
         if (target == 0)
         {
             return target;
@@ -200,9 +224,16 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var commandBuffer = EnsureCommandBuffer();
-        EncodeMixedDepthCopy(commandBuffer, source: _mixedDepthProxy, destination: _mixedDepthTarget, _mixedDepthFormat,
-            _mixedDepthSamples, _mixedDepthLevel, _mixedDepthSlice);
+        if (_mixedDepthWritten)
+        {
+            EncodeMixedDepthCopy(EnsureCommandBuffer(), source: _mixedDepthProxy, destination: _mixedDepthTarget, _mixedDepthFormat,
+                _mixedDepthSamples, _mixedDepthLevel, _mixedDepthSlice);
+        }
+        else
+        {
+            Interlocked.Increment(ref _mixedDepthKept);
+        }
+
         _mixedDepthTarget = 0;
         _mixedDepthProxy = 0;
     }

@@ -730,6 +730,70 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.Equal(4u, rendering.Samples);
     }
 
+    // Ghost of Tsushima's checkerboard G-buffer: one-sample color in slot 0, and in slot 7 the 32-bit target that takes the
+    // object and primitive id (VGT_DRAW_PAYLOAD_CNTL.OBJPRIM_ID_EN) with two samples, as the depth target has.
+    private RegisterBanks CheckerboardBanks(bool withDepth = true, bool writesObjectId = true)
+    {
+        var banks = Banks(withDepth: withDepth);
+        if (withDepth)
+        {
+            banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 1);
+        }
+
+        banks.Context.ColorTargets[7] = RegisterWords.Color(RecordingRenderHost.MemoryBase + 0x40_0000, 64, 64, GuestTileMode.RenderTarget,
+            samplesLog2: 1, fragmentsLog2: 1, layout: ChannelLayout.Bits32, type: ChannelType.UInt);
+        banks.Context.RenderTargetMask = 0xF000_000F;
+        banks.Context.ShaderInterface.TargetOutputModes[0] = 4;
+        banks.Context.ShaderInterface.DrawPayloadControl = writesObjectId ? 1u : 0u;
+        _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = 0xF }));
+        return banks;
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void Attachments_ColorTargetsOfDifferentSampleCountsRasterizeAtTheHighest(bool withDepth, bool depthStandIn)
+    {
+        _host.SupportsMixedColorSamples = true;
+        _host.SupportsMixedDepthSamples = depthStandIn;
+        _executor.DrawIndexed(1, CheckerboardBanks(withDepth), Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal((2u, 2u), (rendering.ColorAttachmentCount, rendering.Samples));
+        Assert.Equal((1u, 0u), (rendering.SubstitutedColorSamples, rendering.ColorSamples));
+        Assert.Equal(1, _host.MixedSampleFallbackPreparations);
+    }
+
+    [Fact]
+    public void Attachments_ColorTargetsOfDifferentSampleCountsAreFatalWhereTheHostCannotDrawThem()
+    {
+        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, CheckerboardBanks(), Indexed(3)));
+        Assert.Contains("Mixed color attachment sample counts are not supported", fatal.Message);
+        Assert.Contains("objectIdSlot=7", fatal.Message);
+        Assert.Contains("samplesLog2=1 fragmentsLog2=1", fatal.Message);
+        Assert.Empty(_host.BegunRenderings);
+    }
+
+    [Fact]
+    public void Attachments_AnIdTargetTheDrawDoesNotWriteTakesNoPartInTheSampleCount()
+    {
+        _executor.DrawIndexed(1, CheckerboardBanks(writesObjectId: false), Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal((1u, 2u, 1u), (rendering.ColorAttachmentCount, rendering.Samples, rendering.SubstitutedColorSamples));
+    }
+
+    [Fact]
+    public void Attachments_AColorTargetWithMoreSamplesThanTheDepthStaysFatalBesideAOneSampleOne()
+    {
+        _host.SupportsMixedColorSamples = true;
+        var banks = CheckerboardBanks();
+        banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64);
+        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, banks, Indexed(3)));
+        Assert.Contains("Mixed color and depth sample counts are not supported: color=2 depth=1", fatal.Message);
+    }
+
     [Fact]
     public void RenderingBoundary_ADispatchEndsRenderingBeforeItsPipeline()
     {

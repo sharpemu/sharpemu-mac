@@ -610,10 +610,17 @@ public interface IRenderHost
     bool SamplesDepthAttachment(in DepthAttachmentState depth) => true;
 
     /// <summary>
-    /// Whether a pass may attach a depth target with more samples than its colour targets: the
+    /// Whether a pass may attach a depth target of this many samples, more than its colour targets have: the
     /// host then draws the pass at the colour's sample count against a stand-in for the depth.
     /// </summary>
-    bool SupportsMixedDepthSamples => false;
+    bool SupportsMixedDepthSamples(uint depthSamples) => false;
+
+    /// <summary>
+    /// Whether the color attachments of one draw may differ in sample count (CB_COLORn_ATTRIB.NUM_FRAGMENTS is each
+    /// target's own). The host draws at the highest count, through temporaries for the attachments below it
+    /// (<see cref="RenderingState.SubstitutedColorSamples"/> is the lowest count) and into the others directly.
+    /// </summary>
+    bool SupportsMixedColorSamples => false;
 
     // The next draw stores to buffers or storage images; called before its BeginRendering.
     void PrepareMemoryWritingDraw() { }

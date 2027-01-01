@@ -4015,6 +4015,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.ColorCount = colorCount;
         renderingState.ColorCount = colorCount;
         var routing = PixelExportRouting.Routing.Of(context.ShaderInterface);
+        var objectIdSlot = ObjectIdOutput.SlotFor(context);
         for (var index = 0; index < colors.Length; index++)
         {
             ref readonly var color = ref colors[index];
@@ -4031,17 +4032,19 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             var exportTarget = color.Slot == 0 && context.BlendControls[0].UsesSecondarySource &&
                 (context.ColorTargets[0].Info & (1u << 16)) == 0
                 ? 0 : routing.ExportForSlot(color.Slot);
-            // The ObjPrimID slot has no export: the program stores its value itself (ObjectIdOutput).
+            // The ObjPrimID slot has no export: the program stores its value itself (ObjectIdOutput). CB_SHADER_MASK names
+            // the slots the exports reach and so leaves this one out; CB_TARGET_MASK alone gates its write.
+            var isObjectId = color.Slot == objectIdSlot;
             var exported = pixelStage is not null &&
-                ((exportTarget >= 0 && ((pixelStage.PixelColorExportMasks >> (exportTarget * 4)) & 0xFu) != 0) ||
-                 color.Slot == ObjectIdOutput.SlotFor(context));
-            var colorMask = exported ? color.Resolution.ExportMapping.ApplyMask(context.ColorWriteMaskForSlot(color.Slot)) : 0;
+                ((exportTarget >= 0 && ((pixelStage.PixelColorExportMasks >> (exportTarget * 4)) & 0xFu) != 0) || isObjectId);
+            var guestMask = isObjectId ? context.RenderTargetMaskForSlot(color.Slot) : context.ColorWriteMaskForSlot(color.Slot);
+            var colorMask = exported ? color.Resolution.ExportMapping.ApplyMask(guestMask) : 0;
             parameters.SetColorMask(index, colorMask);
             if (RenderTrace.Enabled && RenderTrace.Pipeline())
             {
                 RenderTrace.Write(
                     $"PipelineCache output slot={color.Slot} export={exportTarget} " +
-                    $"guestMask=0x{context.ColorWriteMaskForSlot(color.Slot):X} " +
+                    $"guestMask=0x{guestMask:X} " +
                     $"exported={(exported ? 1 : 0)} shaderMask=0x{pixelStage?.PixelColorExportMasks ?? 0:X8} " +
                     $"mapping=0x{color.Resolution.ExportMapping.Packed:X2} hostMask=0x{colorMask:X} format={(int)format}");
             }

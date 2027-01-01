@@ -7,6 +7,7 @@ using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -1405,6 +1406,35 @@ public sealed class ShaderPipelineCacheTests : IDisposable
         Assert.Equal(Parameters(false, 5), Parameters(false, 9));
         Assert.NotEqual(Parameters(true, 5), Parameters(true, 9));
         Assert.NotEqual(Parameters(true, 5), Parameters(false, 5));
+    }
+
+    // Ghost of Tsushima's G-buffer: CB_SHADER_MASK enables the slots the exports reach and not slot 7, where the hardware
+    // writes the object id; only CB_TARGET_MASK can hold that write back.
+    [Theory]
+    [InlineData(1u, 0xF000_000Fu, 0xFu)]
+    [InlineData(1u, 0x1000_000Fu, 0x1u)]
+    [InlineData(0u, 0xF000_000Fu, 0x0u)]
+    public void ObjectIdTarget_IsWrittenUnderTheTargetMaskAlone(uint drawPayload, uint targetMask, uint expectedMask)
+    {
+        var banks = Banks();
+        banks.Context.RenderTargetMask = targetMask;
+        banks.Context.ShaderInterface.ColorShaderMask = 0xF;
+        banks.Context.ShaderInterface.TargetOutputModes[0] = 4;
+        banks.Context.ShaderInterface.DrawPayloadControl = drawPayload;
+        banks.Context.ColorTargets[7] = RegisterWords.Color(0x20000, 64, 64, layout: ChannelLayout.Bits32, type: ChannelType.UInt);
+        var programs = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = 0xF }));
+        var resolution = new ColorTargetResolution(
+            default, 0x20000, 0x10000, new GpuExtent2D(64, 64), 0, 0, 1, ColorComponentMap.Identity, false, false, default);
+        ColorTargetState[] colors = [new(in resolution, 7, new SharpEmu.Libs.Gpu.Buffers.ResourceSlotIdentifier(1, 1))];
+        var rendering = new RenderingState { Samples = 1, ColorAttachmentCount = 1 };
+        rendering.ColorAttachments[0] = new RenderingAttachment(
+            default, GpuFormat.R32Uint, 0, 0, 0, 0, false, false, false, false, false);
+
+        var description = ShaderPipelineCache.BuildGraphicsDescription(
+            colors, default, programs.VertexInput, programs.PixelInput, banks.Context, in rendering, GpuPrimitiveTopology.TriangleList, false, false,
+            programs.Vertex, programs.Pixel, GpuSampleCount.Count1Bit);
+
+        Assert.Equal(expectedMask, description.StaticParameters.GetColorMask(0));
     }
 
     [Fact]

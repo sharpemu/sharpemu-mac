@@ -609,8 +609,8 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            // A mixed-sample pass's attachments are temporaries the pass's end still reads.
-            var discard = MixedColorActive ? false : hasNext
+            // A mixed-sample pass's temporaries are still read by the pass's end.
+            var discard = DrawsThroughTemporary(index) ? false : hasNext
                 ? NextPassClearsColorAttachment(in next, index)
                 : index < MaxColorAttachments && NotedClearCoversAttachment(
                     _passTextures[index],
@@ -1162,7 +1162,7 @@ internal sealed partial class MetalRenderHost
                             : _overrideClearColor[index]);
                 }
 
-                if (MixedColorActive)
+                if (DrawsThroughTemporary(index))
                 {
                     // Drawn into the temporary, which holds the real texel (cleared first) in every sample.
                     MetalNative.SendVoid(slot, SelSetTexture, _mixedColorTemporary[index]);
@@ -2815,6 +2815,7 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _drawCount);
         SharpEmu.Libs.VideoOut.PerfOverlay.RecordDraw();
         NotePassDraw(_boundGraphicsPipeline?.Profile);
+        NoteMixedDepthWrites(in _dynamicState);
         if (startedTicks != 0)
         {
             Interlocked.Add(ref _drawTicks, (System.Diagnostics.Stopwatch.GetTimestamp() - startedTicks) * (DrawTimingSampleMask + 1));

@@ -76,6 +76,7 @@ public struct RenderingState : IEquatable<RenderingState>
     public uint ColorSamples;
     // Sample count of the color attachments when the device cannot mix it with the depth attachment's: the host draws the scope
     // through temporaries of the depth sample count and resolves them back (the Vulkan MixedSampleColorResolver; rules in MixedSampleRules); 0 otherwise.
+    // The lowest count when the color attachments differ (IRenderHost.SupportsMixedColorSamples): one that holds Samples is drawn directly.
     public uint SubstitutedColorSamples;
 
     public readonly GpuFormat DepthFormat => DepthStencilAttachment.HasDepth ? DepthStencilAttachment.Format : GpuFormat.Undefined;

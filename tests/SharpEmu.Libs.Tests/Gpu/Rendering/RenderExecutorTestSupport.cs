@@ -104,6 +104,12 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool SupportsMixedAttachmentSamples { get; set; }
 
+    public bool SupportsMixedDepthSamples { get; set; }
+
+    bool IRenderHost.SupportsMixedDepthSamples(uint depthSamples) => SupportsMixedDepthSamples;
+
+    public bool SupportsMixedColorSamples { get; set; }
+
     public int MixedSampleFallbackPreparations { get; private set; }
 
     void IRenderHost.PrepareMixedSampleFallback() => MixedSampleFallbackPreparations++;
