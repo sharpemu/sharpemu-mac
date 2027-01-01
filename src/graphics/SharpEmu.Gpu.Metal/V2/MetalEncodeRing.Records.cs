@@ -74,6 +74,7 @@ internal enum MetalRingOp : byte
     DrawPatches,
     DispatchThreadgroups,
     DispatchThreads,
+    DispatchTiles,
     DispatchIndirect,
     CopyBuffer,
     CopyBufferToTexture,
@@ -368,6 +369,9 @@ internal sealed unsafe partial class MetalEncodeRing
                 break;
             }
 
+            case MetalRingOp.DispatchTiles:
+                encoder.DispatchTiles();
+                break;
             case MetalRingOp.DispatchThreads:
             {
                 ref readonly var a = ref As<RingGrid>(arguments);

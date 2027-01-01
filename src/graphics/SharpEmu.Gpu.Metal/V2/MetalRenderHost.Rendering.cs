@@ -137,7 +137,9 @@ internal sealed partial class MetalRenderHost
         if (render)
         {
             // Same shape as waitForFence:beforeStages: (encoder, selector, fence, stages).
-            encoder.UpdateFence(EncoderFence(), Mtl.RenderStageFragment);
+            encoder.UpdateFence(EncoderFence(), _mixedTiled != 0 && encoder == _renderEncoder
+                ? Mtl.RenderStageFragment | Mtl.RenderStageTile
+                : Mtl.RenderStageFragment);
         }
         else
         {
@@ -603,9 +605,9 @@ internal sealed partial class MetalRenderHost
         ref readonly var open = ref _renderingState;
         for (var index = 0; index < open.ColorAttachmentCount; index++)
         {
-            if (index < 32 && (_passScratchMask & (1u << index)) != 0)
+            if ((index < 32 && (_passScratchMask & (1u << index)) != 0) || CopiesInTiles(index))
             {
-                // A stand-in was created with its store action named.
+                // A stand-in was created with its store action named; SettleMixedColorTiles names a temporary's.
                 continue;
             }
 
@@ -1169,7 +1171,14 @@ internal sealed partial class MetalRenderHost
                     MetalV2Native.SendVoidValue(slot, SelSetLevel, 0);
                     MetalV2Native.SendVoidValue(slot, SelSetSlice, 0);
                     MetalV2Native.SendVoidValue(slot, SelSetDepthPlane, 0);
-                    MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionLoad);
+                    if (CopiesInTiles(index))
+                    {
+                        AttachMixedColorTiles(slot, index);
+                    }
+                    else
+                    {
+                        MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionLoad);
+                    }
                 }
             }
 
@@ -1410,6 +1419,7 @@ internal sealed partial class MetalRenderHost
         var ending = _renderingState;
         if (!_renderEncoder.IsNull)
         {
+            SettleMixedColorTiles();
             if (MetalV2Diagnostics.DeferStoreActions)
             {
                 ResolveStoreActions(in next, hasNext);
@@ -1713,6 +1723,11 @@ internal sealed partial class MetalRenderHost
         if (_renderEncoder.IsNull)
         {
             throw Fatal("A draw has no open Metal render encoder.");
+        }
+
+        if (_mixedTilesUndrawn)
+        {
+            FillMixedColorTiles();
         }
 
         var entry = _pendingGraphicsPipeline ??

@@ -115,6 +115,7 @@ internal sealed unsafe class Metal4Encoder(Metal4Recording recording)
                     MetalStage.Vertex => Mtl.RenderStageVertex,
                     MetalStage.Fragment => Mtl.RenderStageFragment,
                     MetalStage.Object => Mtl.RenderStageObject,
+                    MetalStage.Tile => Mtl.RenderStageTile,
                     _ => Mtl.RenderStageMesh,
                 });
             }

@@ -19,6 +19,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 ///   end    per texel, the lowest sample whose bits differ from the real texel is written to it;
 ///          a texel whose samples all still equal it was covered by no draw and is left alone.
 ///
+/// Both are tile kernels of the pass itself where that leaves the same picture (MetalRenderHost.MixedSampleTiles).
+///
 /// A colour attachment that already holds the depth sample count needs no temporary and is attached itself: the id
 /// target of a checkerboard G-buffer (ObjectIdOutput) keeps two samples beside one-sample colour.
 ///
@@ -195,6 +197,7 @@ internal sealed partial class MetalRenderHost
     {
         _mixedColorCount = 0;
         _mixedColorTargets = false;
+        (_mixedTiled, _mixedTileFills, _mixedTileResolves, _mixedTilesUndrawn) = (0, 0, 0, false);
         var samples = opening.Samples;
         if (samples is not (2 or 4 or 8))
         {
@@ -213,6 +216,8 @@ internal sealed partial class MetalRenderHost
 
             var type = (ulong)MetalV2Native.SendValue(real, SelTextureType);
             var realSamples = (uint)MetalV2Native.SendValue(real, SelSampleCount);
+            var format = (ulong)MetalV2Native.SendValue(real, SelPixelFormat);
+            _mixedColorFormat[index] = format;
             if (realSamples == samples)
             {
                 _mixedColorTargets = true;
@@ -221,7 +226,6 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            var format = (ulong)MetalV2Native.SendValue(real, SelPixelFormat);
             if ((type != Mtl.TextureType2D && type != Mtl.TextureType2DArray) || realSamples != 1 ||
                 _attachmentDepthPlanes[index] != 0)
             {
@@ -251,7 +255,8 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            for (var layer = 0u; layer < layers; layer++)
+            var tiled = TakeMixedColorTiles(index, real, format, level, layers, opening.Width, opening.Height, clears);
+            for (var layer = 0u; layer < layers && !tiled; layer++)
             {
                 EncodeMixedColorBroadcast(commandBuffer, real, type == Mtl.TextureType2DArray, format, level, slice + layer,
                     temporary, layer, samples, opening.Width, opening.Height);
@@ -259,7 +264,6 @@ internal sealed partial class MetalRenderHost
 
             _mixedColorReal[index] = real;
             _mixedColorTemporary[index] = temporary;
-            _mixedColorFormat[index] = format;
             _mixedColorLevel[index] = level;
             _mixedColorSlice[index] = slice;
             _mixedColorArray[index] = layers > 1;
@@ -289,6 +293,7 @@ internal sealed partial class MetalRenderHost
         }
 
         var commandBuffer = EnsureCommandBuffer();
+        CopyStoredMixedColor(commandBuffer);
         for (var index = 0; index < _mixedColorCount; index++)
         {
             if (_mixedColorTemporary[index] == 0)
@@ -296,7 +301,7 @@ internal sealed partial class MetalRenderHost
                 continue;
             }
 
-            for (var layer = 0u; layer < _mixedColorLayers; layer++)
+            for (var layer = 0u; layer < _mixedColorLayers && !CopiesInTiles(index); layer++)
             {
                 EncodeMixedColorResolve(commandBuffer, index, layer);
             }
@@ -306,6 +311,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _mixedColorCount = 0;
+        (_mixedTiled, _mixedTileFills, _mixedTileResolves, _mixedTilesUndrawn) = (0, 0, 0, false);
     }
 
     private nint MixedColorTemporary(int index, ulong format, uint width, uint height, uint layers, uint samples)
@@ -359,7 +365,13 @@ internal sealed partial class MetalRenderHost
 
     private MetalEncoder OpenMixedColorEncoder(MetalCommandBuffer commandBuffer, nint descriptor, string label)
     {
-        var encoder = RetainEncoder(commandBuffer.RenderEncoder(descriptor));
+        var times = PassProfileEnabled ? PassProfileRender() : default;
+        if (_ppOpen is { } record)
+        {
+            record.Shape = label;
+        }
+
+        var encoder = RetainEncoder(commandBuffer.RenderEncoder(descriptor, times));
         if (encoder.IsNull)
         {
             throw Fatal($"A mixed-sample colour encoder ({label}) could not be created.");
@@ -368,6 +380,12 @@ internal sealed partial class MetalRenderHost
         WaitForPreviousEncoder(encoder, render: true);
         LabelEncoder(encoder, label);
         return encoder;
+    }
+
+    private void CloseMixedColorEncoder(MetalEncoder encoder)
+    {
+        EndAndReleaseEncoder(encoder, render: true);
+        PassProfileClose();
     }
 
     private void EncodeMixedColorClear(MetalCommandBuffer commandBuffer, nint real, uint level, uint slice, MtlClearColor color)
@@ -381,7 +399,7 @@ internal sealed partial class MetalRenderHost
             MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionClear);
             MetalV2Native.SendVoidValue(slot, SelSetStoreAction, Mtl.StoreActionStore);
             MetalNative.SendVoidClearColor(slot, SelSetClearColor, color);
-            EndAndReleaseEncoder(OpenMixedColorEncoder(commandBuffer, descriptor, "mixed-sample colour clear"), render: true);
+            CloseMixedColorEncoder(OpenMixedColorEncoder(commandBuffer, descriptor, "mixed-sample colour clear"));
         }
         finally
         {
@@ -407,7 +425,7 @@ internal sealed partial class MetalRenderHost
             encoder.SetBytes(MetalStage.Fragment, (nint)(&args),
                 (nuint)sizeof(MixedColorArgs), 0);
             encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
-            EndAndReleaseEncoder(encoder, render: true);
+            CloseMixedColorEncoder(encoder);
         }
         finally
         {
@@ -437,7 +455,7 @@ internal sealed partial class MetalRenderHost
             encoder.SetBytes(MetalStage.Fragment, (nint)(&args),
                 (nuint)sizeof(MixedColorArgs), 0);
             encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
-            EndAndReleaseEncoder(encoder, render: true);
+            CloseMixedColorEncoder(encoder);
         }
         finally
         {

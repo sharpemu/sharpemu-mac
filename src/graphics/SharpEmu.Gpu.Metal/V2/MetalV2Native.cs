@@ -45,6 +45,7 @@ internal static class Mtl
     public const nuint LoadActionClear = 2;
     public const nuint StoreActionDontCare = 0;
     public const nuint StoreActionStore = 1;
+    public const nuint StoreActionMultisampleResolve = 2;
     public const nuint StoreActionStoreAndMultisampleResolve = 3;
 
     // A descriptor that asks for Unknown promises to name the real action on the
@@ -372,6 +373,10 @@ internal static partial class MetalV2Native
     // -waitForFence:beforeStages:
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
     public static partial void SendWaitForFence(nint receiver, nint selector, nint fence, nuint stages);
+
+    // -dispatchThreadsPerTile: on a render encoder.
+    [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]
+    public static partial void SendDispatchThreadsPerTile(nint receiver, nint selector, MtlSize threads);
 
     // -drawPrimitives:indirectBuffer:indirectBufferOffset:
     [LibraryImport(ObjCLibrary, EntryPoint = "objc_msgSend")]

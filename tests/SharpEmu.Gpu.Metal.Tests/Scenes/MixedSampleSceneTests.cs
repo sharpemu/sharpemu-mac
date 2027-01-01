@@ -186,16 +186,16 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
     }
 
     /// <summary>
-    /// 8x8 threads: both samples of texel (x, y) of the two-sample T# in s[0:7] to records 2 * (y * 32 + x) and the next of
+    /// 8x8 threads: both samples of texel (x, y) of the two-sample T# in s[0:7] to records 2 * (y * width + x) and the next of
     /// the V# in s[8:11] (group ids in s12 and s13).
     /// </summary>
-    private static readonly uint[] ReadTwoSamples =
+    private static uint[] ReadTwoSamples(uint width) =>
     [
         0x8F0E830C,                // s_lshl_b32 s14, s12, 3
         0x8F0F830D,                // s_lshl_b32 s15, s13, 3
         0x4A04000E,                // v_add_nc_u32_e32 v2, s14, v0
         0x4A06020F,                // v_add_nc_u32_e32 v3, s15, v1
-        0x34100685,                // v_lshlrev_b32_e32 v8, 5, v3
+        0x34100680 | (uint)System.Numerics.BitOperations.Log2(width),    // v_lshlrev_b32_e32 v8, log2(width), v3
         0x4A100508,                // v_add_nc_u32_e32 v8, v8, v2
         0x34101081,                // v_lshlrev_b32_e32 v8, 1, v8
         0x7E080280,                // v_mov_b32_e32 v4, 0
@@ -209,6 +209,24 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
         0xE0702000, 0x80020508,    // buffer_store_dword v5, v8, s[8:11], 0 idxen
         0xBF810000,                // s_endpgm
     ];
+
+    /// <summary>Both samples of every texel of a two-sample R32_UINT target, after each other.</summary>
+    internal static uint[] ReadSamplePairs(SceneRig rig, ulong target, uint size)
+    {
+        const uint RenderTargetTile = 27;
+        // A 2D_MSAA T# (type 14) counts its samples, as a log2, in LAST_LEVEL.
+        var records = rig.Memory.Allocate(size * size * 2 * 4, 256);
+        uint[] userData =
+        [
+            .. Descriptors.Texture(target, 20, size, size, type: 14, tileMode: RenderTargetTile, lastLevel: 1),
+            .. Descriptors.Buffer(records, 4, size * size * 2, format: 20),
+        ];
+        var read = new SceneState(size, size);
+        read.ComputeShader(rig.Program(ReadTwoSamples(size)), 8, 8, 1, userData, groupIdX: true, groupIdY: true, threadIdComponents: 1);
+        rig.Submit(read.Emit(new ScenePm4()).DispatchDirect(size / 8, size / 8, 1));
+        Assert.Empty(rig.Fatals);
+        return rig.Read<uint>(records, (int)(size * size * 2));
+    }
 
     // Ghost of Tsushima's checkerboard G-buffer: one-sample colour in slot 0 beside the two-sample 32-bit target in slot 7
     // that takes the object id (no export feeds it), over two-sample depth or none. The colour pixel is written when either
@@ -258,21 +276,9 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
         rig.Submit(pm4);
         Assert.Empty(rig.Fatals);
 
-        // A 2D_MSAA T# (type 14) counts its samples, as a log2, in LAST_LEVEL.
-        var records = rig.Memory.Allocate(Size * Size * 2 * 4, 256);
-        uint[] userData =
-        [
-            .. Descriptors.Texture(ids, 20, Size, Size, type: 14, tileMode: RenderTargetTile, lastLevel: 1),
-            .. Descriptors.Buffer(records, 4, Size * Size * 2, format: 20),
-        ];
-        var read = new SceneState(Size, Size);
-        read.ComputeShader(rig.Program(ReadTwoSamples), 8, 8, 1, userData, groupIdX: true, groupIdY: true, threadIdComponents: 1);
-        rig.Submit(read.Emit(new ScenePm4()).DispatchDirect(Size / 8, Size / 8, 1));
-        Assert.Empty(rig.Fatals);
-
         var errors = new List<string>();
         Expect(errors, rig.ReadImage<uint>(color, Size, Size), "colour", (_, y) => y >= Row ? Red : Black);
-        var samples = rig.Read<uint>(records, (int)(Size * Size * 2));
+        var samples = ReadSamplePairs(rig, ids, Size);
         Expect(errors, samples.Where((_, index) => index % 2 == 0).ToArray(), "id sample 0", (_, y) => y >= Row ? Front : Background);
         Expect(errors, samples.Where((_, index) => index % 2 == 1).ToArray(), "id sample 1", (_, y) => y > Row ? Front : Background);
         Assert.True(errors.Count == 0, string.Join('\n', errors));
