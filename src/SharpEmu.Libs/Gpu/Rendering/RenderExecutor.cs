@@ -137,9 +137,13 @@ public sealed partial class RenderExecutor
     // The draw packet asked to be executed even when its pipeline is still compiling.
     private bool _drawMustExecute;
 
+    // The draw packet lies between an occlusion query's begin and end dumps.
+    private bool _drawInOcclusionQuery;
+
     public void DrawIndexed(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments)
     {
         _drawMustExecute = arguments.MustExecute;
+        _drawInOcclusionQuery = arguments.InOcclusionQuery;
         using var meshTrace = MeshDrawTrace.Begin(submitId, banks.Shader.Vertex.ExportAddress, banks.Context.ShaderStages);
         try
         {
@@ -394,6 +398,7 @@ public sealed partial class RenderExecutor
     internal bool DrawIndexedRun(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments, uint[] offsets)
     {
         _drawMustExecute = arguments.MustExecute;
+        _drawInOcclusionQuery = arguments.InOcclusionQuery;
         _recordedRun = false;
         DrawIndexedCore(submitId, banks, in arguments, offsets);
         return _recordedRun;
@@ -835,6 +840,7 @@ public sealed partial class RenderExecutor
     public void DrawAuto(ulong submitId, RegisterBanks banks, in DrawAutoArguments arguments)
     {
         _drawMustExecute = arguments.MustExecute;
+        _drawInOcclusionQuery = arguments.InOcclusionQuery;
         NoteUnreadEmptyDraw();
         using var meshTrace = MeshDrawTrace.Begin(submitId, banks.Shader.Vertex.ExportAddress, banks.Context.ShaderStages);
         try

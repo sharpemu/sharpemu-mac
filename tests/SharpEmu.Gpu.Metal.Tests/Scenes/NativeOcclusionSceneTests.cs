@@ -47,6 +47,99 @@ public sealed partial class NativeOcclusionSceneTests(ITestOutputHelper output) 
         Assert.Equal(0xFF0000FFu, SceneDraws.Pixel(rig.ReadImage(target, Size, Size), Size, Size / 2, Size / 2));
     }
 
+    // A draw with neither a colour nor a depth target writes nothing, but the DB counts the samples it covers, and a query
+    // around it reads them. It used to be left out, so such a query read zero.
+    [Theory]
+    [InlineData(0u, false)]
+    [InlineData(0u, true)]
+    [InlineData(1u, false)]
+    [InlineData(1u, true)]
+    [InlineData(2u, true)]
+    public void AQueryAroundADrawWithoutTargetsCountsTheSamplesItCovers(uint samplesLog2, bool scissored)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.NativeOcclusionEnabled = true;
+        var small = Query(rig); var whole = Query(rig); var uncounted = Query(rig); var after = Query(rig);
+        SceneState State(int left, int top, int right, int bottom, bool counts = true)
+        {
+            var state = new SceneState(Size, Size).ScreenScissor(left, top, right, bottom);
+            state.Context[Cx.CbTargetMask] = 0;
+            state.Context[Cx.PaScAaConfig] = samplesLog2 | (samplesLog2 << 4);
+            state.Context[Cx.DbCountControl] = counts ? 1u << 8 : 0u;
+            return state;
+        }
+
+        var pm4 = new ScenePm4();
+        // The smaller area first: the next draw must not inherit the pass it made.
+        Dump(pm4, small);
+        rig.DrawMesh(pm4, scissored ? State(5, 3, 20, 17) : State(0, 0, 8, 8), SceneDraws.Quad(0.1f, 1, 0, 0));
+        Dump(pm4, small + 8);
+        Dump(pm4, whole);
+        rig.DrawMesh(pm4, State(0, 0, (int)Size, (int)Size), SceneDraws.Quad(0.1f, 1, 0, 0));
+        Dump(pm4, whole + 8);
+        Dump(pm4, uncounted);
+        rig.DrawMesh(pm4, State(0, 0, (int)Size, (int)Size, counts: false), SceneDraws.Quad(0.1f, 1, 0, 0));
+        Dump(pm4, uncounted + 8);
+        // Outside a query nobody reads the count, and the draw is still left out.
+        rig.DrawMesh(pm4, State(0, 0, (int)Size, (int)Size), SceneDraws.Quad(0.1f, 1, 0, 0));
+        Dump(pm4, after);
+        Dump(pm4, after + 8);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        var samples = 1UL << (int)samplesLog2;
+        Assert.Equal((scissored ? 15UL * 14UL : 64UL) * samples, Delta(rig, small));
+        Assert.Equal((ulong)Size * Size * samples, Delta(rig, whole));
+        Assert.Equal(0UL, Delta(rig, uncounted));
+        Assert.Equal(0UL, Delta(rig, after));
+        Assert.True(rig.Host.TryReadOcclusionCounter(0, out var count));
+        Assert.Equal(((scissored ? 15UL * 14UL : 64UL) + ((ulong)Size * Size)) * samples, count);
+    }
+
+    // How a title measures how much of a light is visible (Ghost of Tsushima's glare): the samples of a shape with the depth
+    // test over those of the same shape without it. The second draw binds no depth target.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheShareOfAShapeInSightIsItsTestedCountOverItsUntestedOne(bool laterSubmission)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.NativeOcclusionEnabled = true;
+        var depth = new DepthRig(rig, Size, Size, 3);
+        var tested = Query(rig); var untested = Query(rig);
+        var pm4 = depth.Pm4;
+        var occluder = depth.State().DepthControl(true, true, CompareFunc.Always);
+        occluder.Context[Cx.DbCountControl] = 0;
+        depth.Draw(occluder, depth.Full(0.1f, 0, 0, 0));
+        depth.Draw(occluder, depth.Rect(0.9f, 0, 0, 0, 0, 0, (int)Size / 4, (int)Size));
+        SceneState Shape(bool test)
+        {
+            var state = depth.State().DepthControl(test, false, CompareFunc.GreaterEqual);
+            state.Context[Cx.CbTargetMask] = 0;
+            state.Context[Cx.DbCountControl] = 1u << 8;
+            return state;
+        }
+
+        var shape = depth.Rect(0.5f, 1, 0, 0, 0, 0, (int)Size, (int)Size / 2);
+        Dump(pm4, tested);
+        rig.DrawMesh(pm4, Shape(true), shape);
+        Dump(pm4, tested + 8);
+        if (laterSubmission)
+        {
+            rig.Submit(pm4);
+            pm4 = new ScenePm4();
+        }
+
+        Dump(pm4, untested);
+        rig.DrawMesh(pm4, Shape(false), shape);
+        Dump(pm4, untested + 8);
+        rig.Submit(pm4);
+        Assert.Empty(rig.Fatals);
+        Assert.Equal((ulong)Size * Size / 2, Delta(rig, untested));
+        Assert.Equal((ulong)Size * Size * 3 / 8, Delta(rig, tested));
+    }
+
     [Fact]
     public void DisabledCountingPassesDoNotReduceOrChangeTheCounter()
     {

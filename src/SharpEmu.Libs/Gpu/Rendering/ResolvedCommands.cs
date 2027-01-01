@@ -40,6 +40,8 @@ internal struct DrawState
     public bool DepthResolved;
     public bool WritesStencil;
     public bool PixelActive;
+    // Inside an occlusion query with the sample count on: it rasterizes even without an attachment.
+    public bool CountsSamples;
     public RenderingState Rendering;
     public GraphicsPrograms Programs;
     public int StartInstanceUserData;
@@ -54,6 +56,7 @@ internal struct DrawState
         Depth = default;
         DepthResolved = false;
         PixelActive = true;
+        CountsSamples = false;
         Rendering.ColorAttachmentCount = 0;
         Programs = null!;
         SetDrawOffsets(startInstanceUserData, baseVertexUserData);
@@ -76,6 +79,7 @@ internal struct DrawState
         destination.DepthResolved = source.DepthResolved;
         destination.WritesStencil = source.WritesStencil;
         destination.PixelActive = source.PixelActive;
+        destination.CountsSamples = source.CountsSamples;
         destination.Rendering = source.Rendering;
         destination.Programs = source.Programs;
         destination.StartInstanceUserData = source.StartInstanceUserData;

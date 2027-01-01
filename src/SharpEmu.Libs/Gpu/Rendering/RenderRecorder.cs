@@ -238,6 +238,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     {
         restoreMask = uint.MaxValue;
         var kept = _inPlace;
+        if (state.ColorCount == 0 && !state.DepthResolved && (state.CountsSamples || (kept.Valid && kept.Rendering.RasterizesWithoutAttachments)))
+        {
+            // Nothing to keep, and a pass that rasterizes without an attachment takes its area and its sample count from its
+            // draw: the previous draw's scissor may be smaller than this one's.
+            return countMiss && NoteInPlaceMiss(InPlaceMiss.Shape);
+        }
+
         if (!kept.Valid || !token.IsActive || token != kept.Token || ImageClearTrace.Enabled ||
             state.ColorCount != kept.FoundCount || state.DepthResolved != kept.DepthResolved)
         {
@@ -2539,9 +2546,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             rendering.Width = _host.Limits.MaxFramebufferWidth;
             rendering.Height = _host.Limits.MaxFramebufferHeight;
-            if (state.PixelActive)
+            // No attachment gives the sample count: the pass takes the one the draw's pipeline is made with
+            // (ShaderPipelineCache.FillGraphicsState), which is also what an occlusion query counts by.
+            rendering.Samples = attachmentSamples = 1u << context.AntialiasingConfig.SampleCountLog2;
+            if (state.PixelActive || state.CountsSamples)
             {
-                // Rasterization with no attachment: the scissor bounds the pixels the program runs on.
+                // Rasterization with no attachment: the scissor bounds the pixels the program runs on, or the query counts.
                 var scissor = context.Clip.RasterizationKill
                     ? default
                     : RenderExecutor.ResolveScissor(context.ScreenViewport, context.ScanMode, rendering.Width, rendering.Height);

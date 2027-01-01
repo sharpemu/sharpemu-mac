@@ -372,7 +372,25 @@ internal sealed partial class MetalRenderHost :
     // (ShaderProgramCache applies the switch on top of this answer).
     public bool RuntimeImageSwizzlesSupported => PrewarmRuntimeImageSwizzles;
 
-    public GpuSampleCount NoAttachmentSampleCounts => GpuSampleCount.Count1Bit;
+    // A pass without attachments takes its sample count from the descriptor (ConfigureAttachmentlessPass): any the device has.
+    public GpuSampleCount NoAttachmentSampleCounts => _noAttachmentSampleCounts != 0
+        ? _noAttachmentSampleCounts
+        : _noAttachmentSampleCounts = FindSampleCounts(_device);
+
+    private GpuSampleCount _noAttachmentSampleCounts;
+
+    private static GpuSampleCount FindSampleCounts(nint device)
+    {
+        var supports = MetalNative.Selector("supportsTextureSampleCount:");
+        var counts = GpuSampleCount.Count1Bit;
+        foreach (var (samples, flag) in (ReadOnlySpan<(int, GpuSampleCount)>)
+            [(2, GpuSampleCount.Count2Bit), (4, GpuSampleCount.Count4Bit), (8, GpuSampleCount.Count8Bit)])
+        {
+            counts |= MetalNative.SendBool(device, supports, samples) ? flag : 0;
+        }
+
+        return counts;
+    }
 
     // A pixel shader's wave32 row scan read at lane 15 or 31 becomes a SIMD-group reduction over the row
     // (Gen5MslTranslator.WaveReductions): a fragment simdgroup can hold only some of the guest wave's lanes, and a
