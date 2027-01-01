@@ -191,17 +191,6 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
     public void ASessionOnMetalTakesTheProgramTheMetalPrewarmPrepared()
     {
         var limits = MetalStableImagePrewarmTests.MetalLimits;
-        void AnswerAsMetal(FakePipelineHost host)
-        {
-            host.ComputeImageDescriptorLimits = limits;
-            host.GraphicsImageDescriptorLimits = limits;
-            host.MaxComputeSharedMemoryBytes = SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes;
-            host.SupportsBindlessHeap = SharpEmu.Gpu.Metal.V2.MetalRenderHost.BindlessHeapEnabled;
-            host.ShaderSignedZeroInfNanPreserveFloat32Supported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmSignedZeroInfNanPreserve;
-            host.RuntimeImageSwizzlesSupported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmRuntimeImageSwizzles;
-            host.NonUniformSampledImageIndexingEnabled = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmNonUniformSampledImageIndexing;
-        }
-
         var (record, code) = RecordedComputeProgram(AnswerAsMetal);
         TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
         using var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
@@ -216,6 +205,90 @@ public sealed class ComputePrewarmTranslationCacheTests : IDisposable
 
         Session(list, answer: AnswerAsMetal);
         Assert.Single(CacheEntries());
+    }
+
+    // A counted loop that reads three textures reserves every slot its table may ever name, the rest null. A session that
+    // plans the program itself does not count those and keeps the table; one that takes the prewarm's plan must decide the
+    // same, or the program moves to the bindless heap, where a dispatch's first reads are null, and the list remembers it.
+    [Fact]
+    public void AProgramThePrewarmPreparedKeepsTheTableASessionGaveIt()
+    {
+        var host = AnswerAsMetal;
+        using (var list = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not open."))
+        {
+            var recorded = CountedLoopSession(list, host);
+            Assert.False(recorded.Resources.Info.UsesBindlessHeap);
+            // As many slots as the loop may reach, far more than the three it names.
+            Assert.True(recorded.Resources.Info.Images.Count >= 64);
+        }
+
+        TranslationDiskCache.UseGameFolder(Path.Combine(_directory, "translations"), "test-stamp");
+        using var reloaded = ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not reopen.");
+        var (record, code) = Assert.Single(reloaded.LoadedComputes());
+        Assert.False(record.PreferHeapRecords);
+        Assert.True(SharpEmu.Gpu.Metal.V2.MetalShaderPrewarm.TryCompileCompute(record, code, new FakeShaderCompiler(static _ => [1, 2, 3, 4]),
+            MetalStableImagePrewarmTests.MetalLimits, reloaded.Prepared, out _, out var error), error);
+        Assert.Equal(1, reloaded.Prepared.Count);
+
+        var request = CountedLoopSession(reloaded, host);
+        Assert.Equal(0, reloaded.Prepared.Count);
+        Assert.False(request.Resources.Info.UsesBindlessHeap);
+        Assert.False(reloaded.PrefersHeapRecords(record.Hash, record.CodeSize, record.ContinuationAddressOffset));
+    }
+
+    private static void AnswerAsMetal(FakePipelineHost host)
+    {
+        var limits = MetalStableImagePrewarmTests.MetalLimits;
+        host.ComputeImageDescriptorLimits = limits;
+        host.GraphicsImageDescriptorLimits = limits;
+        host.MaxComputeSharedMemoryBytes = SharpEmu.ShaderCompiler.Metal.Gen5MslTranslator.MaxComputeSharedMemoryBytes;
+        host.SupportsBindlessHeap = SharpEmu.Gpu.Metal.V2.MetalRenderHost.BindlessHeapEnabled;
+        host.ShaderSignedZeroInfNanPreserveFloat32Supported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmSignedZeroInfNanPreserve;
+        host.RuntimeImageSwizzlesSupported = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmRuntimeImageSwizzles;
+        host.NonUniformSampledImageIndexingEnabled = SharpEmu.Gpu.Metal.V2.MetalRenderHost.PrewarmNonUniformSampledImageIndexing;
+    }
+
+    // for (i = 0; i < table[0x108]; i++) sum += sample(T# at table + 32 * i, S# at table + 0xE0)
+    private static readonly uint[] CountedLoopProgram =
+    [
+        0x7E060280,                // v_mov_b32 v3, 0
+        0x7E080280,                // v_mov_b32 v4, 0
+        0x7E0C0280,                // v_mov_b32 v6, 0
+        0xBE900380,                // s_mov_b32 s16, 0
+        0xF4000440, 0xFA000108,    // s_load_dword s17, s[0:1], 0x108
+        0xBF8CC07F,                // s_waitcnt lmcnt(0)
+        0xBF041110,                // s_cmp_lt_i32 s16, s17
+        0xBF84000B,                // s_cbranch_scc0 end
+        0x8F6A8510,                // s_lshl_b32 vcc_lo, s16, 5
+        0xF4080300, 0xFA0000E0,    // s_load_dwordx4 s[12:15], s[0:1], 0xE0
+        0xF40C0100, 0xD4000000,    // s_load_dwordx8 s[4:11], s[0:1], vcc_lo
+        0xBF8CC07F,                // s_waitcnt lmcnt(0)
+        0xF09C2108, 0x00610703,    // image_sample_lz v7, v[3:4], s[4:11], s[12:15] dmask:0x1 dim:2d
+        0x3E0C0E6A,                // v_mac_f32 v6, vcc_lo, v7
+        0x81108110,                // s_add_i32 s16, s16, 1
+        0xBF82FFF3,                // s_branch loop
+        0xBF810000,                // s_endpgm
+    ];
+
+    // One launch that dispatches the loop over three textures. Returns what it asked its compiler for.
+    private static ShaderCompileRequest CountedLoopSession(ShaderPrewarmList list, Action<FakePipelineHost> answer)
+    {
+        var guest = new PipelineTestGuest(static _ => [1, 2, 3, 4]);
+        guest.Host.ShaderPrewarm = list;
+        answer(guest.Host);
+        guest.RegisterProgram(CodeAddress, HeaderAddress, CountedLoopProgram);
+        for (var record = 0u; record < 3; record++)
+        {
+            guest.WriteWords(BufferAddress + record * 32, 0x2000 + record, 22u << 20, 0, 0xFACu | (9u << 28), 0, 0, 0, 0);
+        }
+
+        guest.WriteWords(BufferAddress + 0xE0, 0x880, 0x00FFF000, 0x0A503F44, 0);
+        guest.WriteWords(BufferAddress + 0x108, 3);
+        var cursor = 0u;
+        guest.Programs.GetOrCompile(
+            guest.Source(CodeAddress, ShaderStage.Compute, [unchecked((uint)BufferAddress), (uint)(BufferAddress >> 32)]),
+            PipelineTestGuest.ComputeOptions(threadsX: 64), ref cursor, out _);
+        return Assert.Single(guest.Compiler.Requests);
     }
 
     private static void Session(ShaderPrewarmList list, uint threadsX = 64, Action<FakePipelineHost>? answer = null)

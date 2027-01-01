@@ -3126,7 +3126,9 @@ internal sealed partial class ShaderProgramCache
                 if (prepared is not null)
                 {
                     program = prepared.Program;
-                    plan = prepared.Plan;
+                    // The prewarm extracts without a host. Without its policy the slots a table reserves count as images it
+                    // names (NamedImages), and a program that reads three textures is replanned with heap records.
+                    plan = WithHostPolicy(prepared.Plan);
                     plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
                 }
                 else

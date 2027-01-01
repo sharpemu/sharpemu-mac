@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using System.IO.Hashing;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -198,9 +199,36 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         Assert.False(Assert.Single(guest.Compiler.Requests).Resources.Info.UsesBindlessHeap);
     }
 
-    private static ComputePrewarmRecord ComputeRecord(bool deviceRecordCounts, bool preferHeapRecords) => new()
+    // Gives the first compute record of the list on disk the heap flag of an earlier build: the extension byte that ends it
+    // holds 2 where it holds 4 now.
+    private void WriteTheHeapFlagAsBefore()
     {
-        Hash = 0xC0DE, CodeSize = 12, Address = Code, UserDataBase = 0, UserDataCount = 4, PushDataCursor = 0,
+        const int recordHeaderBytes = sizeof(uint) + sizeof(ulong);
+        const byte computeKind = 2;
+        var path = Path.Combine(_directory, ShaderPrewarmList.Stem + ".bin");
+        var content = File.ReadAllBytes(path);
+        for (var offset = 3 * sizeof(uint); offset < content.Length;)
+        {
+            var length = BitConverter.ToInt32(content, offset);
+            var body = content.AsSpan(offset + recordHeaderBytes, length);
+            if (body[0] == computeKind)
+            {
+                Assert.Equal(4, body[^1] & ~1);
+                body[^1] = (byte)(2 | (body[^1] & 1));
+                BitConverter.TryWriteBytes(content.AsSpan(offset + sizeof(uint)), XxHash3.HashToUInt64(body));
+                File.WriteAllBytes(path, content);
+                return;
+            }
+
+            offset += recordHeaderBytes + length;
+        }
+
+        Assert.Fail("The list holds no compute record.");
+    }
+
+    private static ComputePrewarmRecord ComputeRecord(bool deviceRecordCounts, bool preferHeapRecords, ulong hash = 0xC0DE) => new()
+    {
+        Hash = hash, CodeSize = 12, Address = Code, UserDataBase = 0, UserDataCount = 4, PushDataCursor = 0,
         Info = new ComputeInputInfo { ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1, WaveSize = 64 },
         Specialization = new ResourceSpecialization(),
         DeviceRecordCounts = deviceRecordCounts,
@@ -213,6 +241,35 @@ public sealed class HeapRecordPrewarmTests : IDisposable
         Fused = continuationOffset == 0 ? null : new FusedCodeParts(Header, Code + continuationOffset, Header + 0x100),
         Ranges = [new CodeRange(Code, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])],
     };
+
+    // A record whose heap flag an earlier build wrote is left out, the records after it still load, and the program is
+    // recorded again with the flag the session gives it now.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AHeapFlagFromBeforeTheSlotsWereCountedIsDecidedAgain(bool deviceRecordCounts)
+    {
+        var flagged = ComputeRecord(deviceRecordCounts, preferHeapRecords: true);
+        var after = ComputeRecord(deviceRecordCounts: false, preferHeapRecords: false, hash: flagged.Hash + 1);
+        using (var list = Open())
+        {
+            list.RecordCompute(Capture(flagged.Hash), flagged);
+            list.RecordCompute(Capture(after.Hash), after);
+        }
+
+        WriteTheHeapFlagAsBefore();
+        using (var reloaded = Open())
+        {
+            var (loaded, _) = Assert.Single(reloaded.LoadedComputes());
+            Assert.Equal(after.Hash, loaded.Hash);
+            Assert.False(reloaded.PrefersHeapRecords(flagged.Hash, flagged.CodeSize, 0));
+            reloaded.RecordCompute(Capture(flagged.Hash), flagged);
+        }
+
+        using var again = Open();
+        Assert.Equal(2, again.LoadedComputes().Count);
+        Assert.True(again.PrefersHeapRecords(flagged.Hash, flagged.CodeSize, 0));
+    }
 
     // The compute extension byte is a bit set: 1, the only value written before the flag existed, still means device
     // record counts.
