@@ -200,7 +200,8 @@ internal sealed class IdleThreadMonitor(
         IdleWaitHooks.ResolveTarget,
         thread.ThreadPointer,
         threadPointerSlot,
-        ReadGuestCounter());
+        ReadGuestCounter(),
+        (ulong)(IdleLoopProver.LongestPauseMicroseconds * IdleWaitHooks.CounterFrequency / 1_000_000));
 
     // What rdtsc gives in guest code.
     private static ulong ReadGuestCounter()

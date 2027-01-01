@@ -20,6 +20,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
     private const ulong CodeArea = 0x100_0000_0000;
     private const int DataBytes = 4096;
     private const int StackBytes = 8192;
+    private const ulong ShortPauseTicks = 1000;
     private const int LockOffset = 0;
     private const int WorkOffset = 8;
     private const int DoneOffset = 16;
@@ -140,6 +141,44 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.ret();
         }, static a => { a.rdtsc(); a.ret(); }, out _, out var reason));
         Assert.Contains("only for time", reason);
+    }
+
+    // A job system that has no `pause` in its wait: it looks for work, watches the clock for a moment and looks again.
+    [GuestExecutionTheory]
+    [InlineData(ShortPauseTicks / 2, false, "")]
+    [InlineData(ShortPauseTicks, false, "")]
+    // A wait for a time that is further away is a timer, which must not go off late.
+    [InlineData(ShortPauseTicks + 1, false, "no call in the loop")]
+    // The clock only runs for a thread that looks at nothing else.
+    [InlineData(ShortPauseTicks / 2, true, "no call in the loop")]
+    public void ALoopMayWatchTheClockForAShortPause(ulong ticks, bool looksAtMemoryMeanwhile, string refusal)
+    {
+        var loop = Prove((a, poll, work) =>
+        {
+            var again = a.CreateLabel();
+            var pausing = a.CreateLabel();
+            a.Label(ref again);
+            a.call(poll);
+            a.test(al, al);
+            a.je(pausing);
+            a.call(work);
+            a.jmp(again);
+            a.Label(ref pausing);
+            EmitPause(a, ticks, looksAtMemoryMeanwhile);
+            a.jmp(again);
+        }, PollUnderLock, out var labels, out var reason);
+
+        Assert.StartsWith(refusal, reason);
+        if (refusal.Length != 0)
+        {
+            Assert.Null(loop);
+            return;
+        }
+
+        Assert.Equal("", reason);
+        Assert.Equal([labels.Start], loop!.WaitCalls);
+        Assert.Equal([labels.Second], loop.WorkCalls);
+        Assert.Equal(ShortPauseTicks, loop.PausedTicks);
     }
 
     [GuestExecutionFact]
@@ -428,12 +467,17 @@ public sealed unsafe class IdleLoopTests : IDisposable
     public Task TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork), () => PutAPollingThreadToSleep(false));
 
+    // The same with a microsecond on the clock between two looks.
+    [GuestExecutionFact]
+    public Task AThreadThatPausesOnTheClockIsPutToSleepToo() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(AThreadThatPausesOnTheClockIsPutToSleepToo), () => PutAPollingThreadToSleep(false, pausesOnTheClock: true));
+
     // After a while the wait makes one more call in every round, which looked like work when the loop was found.
     [GuestExecutionFact]
     public Task AThreadWhoseWaitChangesItsRoundSleepsAgain() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(AThreadWhoseWaitChangesItsRoundSleepsAgain), () => PutAPollingThreadToSleep(true));
 
-    private void PutAPollingThreadToSleep(bool changesItsRound)
+    private void PutAPollingThreadToSleep(bool changesItsRound, bool pausesOnTheClock = false)
     {
         Assert.True(IdleWaitHooks.IsSupported);
         const int stopOffset = 32;
@@ -460,6 +504,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.@lock.inc(__qword_ptr[rbx + DoneOffset]);
             a.jmp(next);
             a.Label(ref idle);
+            if (pausesOnTheClock) EmitPause(a, IdleWaitHooks.CounterFrequency / 1_000_000, looksAtMemoryMeanwhile: false);
             a.cmp(__dword_ptr[rbx + lateOffset], 0);
             a.je(next);
             a.call(check);
@@ -718,6 +763,25 @@ public sealed unsafe class IdleLoopTests : IDisposable
         });
     }
 
+    // As a compiler writes "wait until the clock has moved on by ticks". Uses rax, rcx and rdx.
+    private static void EmitPause(Assembler a, ulong ticks, bool looksAtMemoryMeanwhile)
+    {
+        var watching = a.CreateLabel();
+        a.rdtsc();
+        a.mov(ecx, eax);
+        a.add(rcx, (int)ticks);
+        a.shl(rdx, 32);
+        a.add(rcx, rdx);
+        a.Label(ref watching);
+        a.rdtsc();
+        a.mov(eax, eax);
+        a.shl(rdx, 32);
+        a.or(rdx, rax);
+        if (looksAtMemoryMeanwhile) a.test(__byte_ptr[rbx + WorkOffset], 1);
+        a.cmp(rdx, rcx);
+        a.jl(watching);
+    }
+
     private static void PollUnderLock(Assembler a)
     {
         a.mov(ecx, 1);
@@ -766,7 +830,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         state.Registers[13] = 1;
         return new GuestCodeInterpreter(
             state, DirectExecutionBackend.TryReadGuestBytes, address => address >= (ulong)_code && address < _codeEnd,
-            static target => target, 0, 0, 12345);
+            static target => target, 0, 0, 12345, ShortPauseTicks);
     }
 
     private ulong FindCallTo(ulong target)

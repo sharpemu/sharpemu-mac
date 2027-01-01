@@ -66,7 +66,7 @@ internal static unsafe class IdleWaitHooks
     private static readonly AssemblerRegister64[] _waitRegisters = [rbx, rbp, rsi, rdi, r10, r11, r12, r13, r14, r15];
 
     // A work call counts as work while the word at its mark is not zero.
-    private readonly record struct Loop(ulong WaitCall, int Instructions, ulong Policy, (ulong Call, ulong Mark)[] Work);
+    private readonly record struct Loop(ulong WaitCall, int Instructions, ulong PausedTicks, ulong Policy, (ulong Call, ulong Mark)[] Work);
 
     private static readonly object _gate = new();
     private static readonly List<Loop> _loops = [];
@@ -101,7 +101,7 @@ internal static unsafe class IdleWaitHooks
         lock (_gate)
         {
             return _loops.TrueForAll(known => !round.WaitCalls.Contains(known.WaitCall) ||
-                (known.Instructions >= round.Instructions && !known.Work.Any(work => CountsAsWork(work, round))));
+                (known.Instructions >= round.Instructions && known.PausedTicks >= round.PausedTicks && !known.Work.Any(work => CountsAsWork(work, round))));
         }
     }
 
@@ -122,10 +122,15 @@ internal static unsafe class IdleWaitHooks
                     Volatile.Write(ref *(ulong*)work.Mark, 0);
                 }
 
-                if (round.Instructions > known.Instructions)
+                if (round.Instructions > known.Instructions || round.PausedTicks > known.PausedTicks)
                 {
-                    _loops[index] = known with { Instructions = round.Instructions };
-                    WriteRoundLimit(known.Policy, round.Instructions);
+                    var longest = known with
+                    {
+                        Instructions = Math.Max(known.Instructions, round.Instructions),
+                        PausedTicks = Math.Max(known.PausedTicks, round.PausedTicks),
+                    };
+                    _loops[index] = longest;
+                    WriteRoundLimit(known.Policy, longest.Instructions, longest.PausedTicks);
                 }
             }
         }
@@ -154,7 +159,7 @@ internal static unsafe class IdleWaitHooks
         {
             var policyAddress = (ulong)NativeMemory.AlignedAlloc(CacheLineBytes, CacheLineBytes);
             WritePolicy(policyAddress, policy);
-            WriteRoundLimit(policyAddress, loop.Instructions);
+            WriteRoundLimit(policyAddress, loop.Instructions, loop.PausedTicks);
             var marks = (ulong*)NativeMemory.Alloc((nuint)Math.Max(1, loop.WorkCalls.Length), sizeof(ulong));
             var workCalls = new (ulong Call, ulong Mark)[loop.WorkCalls.Length];
             for (var index = 0; index < workCalls.Length; index++)
@@ -163,7 +168,7 @@ internal static unsafe class IdleWaitHooks
                 workCalls[index] = (loop.WorkCalls[index], (ulong)(marks + index));
             }
 
-            _loops.Add(new Loop(loop.WaitCalls[0], loop.Instructions, policyAddress, workCalls));
+            _loops.Add(new Loop(loop.WaitCalls[0], loop.Instructions, loop.PausedTicks, policyAddress, workCalls));
             var identifier = _loops.Count;
             foreach (var (work, mark) in workCalls)
             {
@@ -283,6 +288,8 @@ internal static unsafe class IdleWaitHooks
 
     private static int AwakeLoopBit(int identifier) => identifier % 64;
 
+    internal static ulong CounterFrequency => _counterFrequency;
+
     private static ulong Ticks(double microseconds) => (ulong)(microseconds * _counterFrequency / 1_000_000);
 
     private static void WritePolicy(ulong address, in Policy policy)
@@ -295,8 +302,9 @@ internal static unsafe class IdleWaitHooks
         Volatile.Write(ref *(ulong*)(address + YieldOffset), Ticks(policy.YieldAfterMicroseconds));
     }
 
-    private static void WriteRoundLimit(ulong policyAddress, int instructions) =>
-        Volatile.Write(ref *(ulong*)(policyAddress + RoundLimitOffset), Ticks(RoundMarginMicroseconds) + (ulong)instructions * CyclesPerInstruction);
+    private static void WriteRoundLimit(ulong policyAddress, int instructions, ulong pausedTicks) =>
+        Volatile.Write(ref *(ulong*)(policyAddress + RoundLimitOffset),
+            Ticks(RoundMarginMicroseconds) + (ulong)instructions * CyclesPerInstruction + pausedTicks);
 
     private static bool TryInitialize()
     {

@@ -9,11 +9,20 @@ internal sealed record IdleLoop(int Instructions, ulong[] WaitCalls, ulong[] Wor
 {
     /// <summary>Every call a round of the wait makes, also those it makes under a lock.</summary>
     internal ulong[] RoundCalls { get; init; } = [];
+
+    /// <summary>How long a round may do nothing but look at the clock, in clock ticks.</summary>
+    internal ulong PausedTicks { get; init; }
 }
 
 internal static class IdleLoopProver
 {
     internal const int InstructionLimit = 200_000;
+
+    /// <summary>
+    /// The longest time a round may let pass by looking at the clock: a pause between two looks at what the thread waits for,
+    /// as a <c>pause</c> instruction is. A longer one is a wait for that time, which must not end late.
+    /// </summary>
+    internal const double LongestPauseMicroseconds = 2;
 
     private const int CallBytes = 5;
     private const int CacheLineBytes = 64;
@@ -167,6 +176,7 @@ internal static class IdleLoopProver
             return null;
         }
 
+        var pausedTicks = machine.PausedTicks;
         foreach (var steps in sharedStates.Values.Where(static steps => steps != 0))
         {
             var runs = CanRunBesideWaiter(machine, instructions, outerStack, steps);
@@ -182,6 +192,7 @@ internal static class IdleLoopProver
         return new IdleLoop(instructions, waitCalls.ToArray(), FindWorkCalls(machine, path))
         {
             RoundCalls = path.Where(address => IsWaitCall(machine, address)).ToArray(),
+            PausedTicks = pausedTicks,
         };
     }
 
