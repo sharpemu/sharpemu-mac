@@ -2955,7 +2955,8 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
     /// memory. Called before a buffer binding, an incompatible image request or a
     /// host read can observe the bytes. <paramref name="written"/> says the consumer also
     /// writes them, and is followed by <see cref="InvalidateMemoryFromGpu"/> over the range.
-    /// True when a GPU-modified image overlapped the range (it was published or written back).
+    /// True when a GPU-modified image overlapped the range (it was published or written back). Whoever keeps an answer
+    /// across flushes asks <see cref="UnlistedBytesUnder"/> about what this produces besides the images.
     /// </summary>
     public bool FlushGpuWrites(ulong address, ulong size, MetalWritebackCause cause, bool written = false)
     {
@@ -2999,6 +3000,29 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
 
         return found;
     }
+
+    /// <summary>What <see cref="FlushGpuWrites"/> can owe a range that neither the page index nor the image set tells of.</summary>
+    internal enum UnlistedBytes : byte
+    {
+        None,
+
+        /// <summary>A depth image's stencil plane, which a pass can make the image owe at any time.</summary>
+        StencilPlane,
+
+        /// <summary>HTile words behind the depth a pass drew, until this flush generates them.</summary>
+        HtileWords,
+    }
+
+    /// <summary>
+    /// Whether a flush of the range has bytes to produce that no image is listed for. A caller that answers a read from an
+    /// earlier flush because the images over the range stand asks this on every answer: these bytes go out of date without
+    /// an image being added, dropped or newly GPU-modified. A kind FlushGpuWrites learns to produce on a read belongs here
+    /// as well. Two span tests without the lock; words that are stale take it.
+    /// </summary>
+    public UnlistedBytes UnlistedBytesUnder(ulong address, ulong size) =>
+        MayHaveStencilPlaneUnder(address, size) ? UnlistedBytes.StencilPlane :
+        HasStaleHtile(address, size) ? UnlistedBytes.HtileWords :
+        UnlistedBytes.None;
 
     /// <summary>A GPU shader or transfer wrote these guest bytes: the images reload.</summary>
     /// <param name="held">

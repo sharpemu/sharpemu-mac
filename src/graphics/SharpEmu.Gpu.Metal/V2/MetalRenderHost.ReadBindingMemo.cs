@@ -21,7 +21,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// is what both mapping checks answered.</item>
 /// <item>The image flush: an entry is kept only when the flush found no GPU-modified image over the range, and that
 /// stays so while no image is added or dropped (ImageSetVersion) and none goes GPU-modified (Epochs.GpuModified);
-/// an image's guest range never changes in place. A range over a depth image's stencil plane always takes the chain.</item>
+/// an image's guest range never changes in place. A range over a depth image's stencil plane, or over HTile words behind
+/// their depth, always takes the chain (MetalImageCache.UnlistedBytesUnder).</item>
 /// <item>Deferred fills and label copies, staged copies and their recorded stores: checked live, a hit only while
 /// there are none at all, which leaves OrderAfterDeferredCopies, TryShare and OrderAfterStagedStores nothing to
 /// do.</item>
@@ -155,13 +156,18 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
-        // A depth image's stencil plane under the range is not in the image set, and a pass can make the image owe it with
-        // nothing the stamp holds moving.
-        if (_imageCache.MayHaveStencilPlaneUnder(address, size))
+        // What the flush produces besides the images (a depth image's stencil plane, HTile words) is in no part of the
+        // stamp, and a pass can make it owed with nothing the stamp holds moving.
+        switch (_imageCache.UnlistedBytesUnder(address, size))
         {
-            ReadBindingMemoV1.Misses++;
-            ReadBindingMemoV1.RefusedStencilPlane++;
-            return false;
+            case MetalImageCache.UnlistedBytes.StencilPlane:
+                ReadBindingMemoV1.Misses++;
+                ReadBindingMemoV1.RefusedStencilPlane++;
+                return false;
+            case MetalImageCache.UnlistedBytes.HtileWords:
+                ReadBindingMemoV1.Misses++;
+                ReadBindingMemoV1.RefusedHtileWords++;
+                return false;
         }
 
         if (!ReadBindingMemoV1.TryGet(address, size, computeStage, alias, ReadBindingStamp(), out range) ||

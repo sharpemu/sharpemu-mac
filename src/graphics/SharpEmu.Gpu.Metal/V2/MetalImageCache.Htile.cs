@@ -43,6 +43,9 @@ internal sealed partial class MetalImageCache
     internal (long Generated, long Refused) TakeHtileGenerationCounters() =>
         (Interlocked.Exchange(ref _htileSlicesGenerated, 0), Interlocked.Exchange(ref _htileSlicesRefused, 0));
 
+    /// <summary>Slices generated since those counters were last taken (the read-binding memo's verify mode).</summary>
+    internal long HtileSlicesGenerated => Interlocked.Read(ref _htileSlicesGenerated);
+
     // Only a single-sample bind of mip 0 is kept, and only its slices below 32 (the width of the stale mask); multisampled
     // targets and the HTile of other mips lie out differently and stay unmaintained, as upstream.
     internal static bool HtileIsMaintained(uint samples, uint baseLevel) => samples == 1 && baseLevel == 0;

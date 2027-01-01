@@ -23,8 +23,10 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// was added since the last check, SHARPEMU_METAL_V2_READ_BINDING_OWNER_STAMP), or when the images
 /// overlapping it are the ones the entry was stored with - none added or dropped over the range since (the image-set
 /// change ring, up to MetalImageCache.ImageSetWalkCap changes back) - and none of them is GPU-modified now (up to two
-/// held by the entry, checked live). An image's guest range never changes in place. A range over a depth image's stencil
-/// plane is not kept: the plane is in neither the page index nor the image set.</item>
+/// held by the entry, checked live). An image's guest range never changes in place.</item>
+/// <item>What the flush produces besides the images (MetalImageCache.UnlistedBytesUnder): asked live on every hit, whether
+/// or not an image owns a page of the range. A range over a depth image's stencil plane is not kept; one over HTile words
+/// misses while the words are behind their depth, and the chain that generates them keeps it again.</item>
 /// <item>Single-copy holes and stale windows: an entry stands at the trap version it was checked at; when that moved,
 /// MetalGuestMemory.RevalidateInPlace asks under the window lock whether one is under this range and window.</item>
 /// <item>The mapping (the backing alias, resolved again only once the guest's mapping changed since the entry last answered,
@@ -117,6 +119,16 @@ internal sealed partial class MetalRenderHost
             memo.RevalidatedTrap++;
         }
 
+        // Neither the page index nor the image set knows these bytes, so no tier below would notice them.
+        switch (_imageCache.UnlistedBytesUnder(address, size))
+        {
+            case MetalImageCache.UnlistedBytes.StencilPlane:
+                memo.Release(index);
+                return MissReadBinding(ref memo.MissStencilPlane);
+            case MetalImageCache.UnlistedBytes.HtileWords:
+                return MissReadBinding(ref memo.MissHtileWords);
+        }
+
         // The image flush would find no GPU-modified image over the range: none can own its pages, or the images over
         // it are those the entry was stored with (none added or dropped over it since) and none is GPU-modified now.
         if (entry.Tier == MetalReadBindingMemoV2.ImageTier.NoOwnerPages)
@@ -128,14 +140,6 @@ internal sealed partial class MetalRenderHost
         }
         else
         {
-            // The tiers below know the images of the page index. A depth image's stencil plane is not in it, and a pass can
-            // make the image owe the plane to guest memory without any image being added.
-            if (_imageCache.MayHaveStencilPlaneUnder(address, size))
-            {
-                memo.Release(index);
-                return MissReadBinding(ref memo.MissStencilPlane);
-            }
-
             if (entry.ImageSet != _imageCache.ImageSetVersion)
             {
                 if (!_imageCache.ImageSetUnchangedOver(entry.ImageSet, address, size, out var now))
@@ -221,8 +225,7 @@ internal sealed partial class MetalRenderHost
         if (entry.ImageSet == additions && LiveSwitches.ReadBindingOwnerStamp.Value != 0)
         {
             memo.OwnersStand++;
-            // A depth image can be bound with its stencil plane somewhere else without being added again.
-            return _imageCache.MayHaveStencilPlaneUnder(address, size);
+            return false;
         }
 
         memo.OwnersAsked++;
@@ -272,6 +275,13 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
+        // A lookup would release the entry at once.
+        if (_imageCache.MayHaveStencilPlaneUnder(address, size))
+        {
+            memo.StoreSkipStencilPlane++;
+            return;
+        }
+
         // What the flush answered by: no owner pages (checked live), or the images over the range now, listed with the
         // version they hold at; more than two are not kept.
         var tier = MetalReadBindingMemoV2.ImageTier.NoOwnerPages;
@@ -281,12 +291,6 @@ internal sealed partial class MetalRenderHost
         var imageSet = _imageCache.OwnerAdditions;
         if (_imageCache.MayOwn(address, size))
         {
-            if (_imageCache.MayHaveStencilPlaneUnder(address, size))
-            {
-                memo.StoreSkipStencilPlane++;
-                return;
-            }
-
             _imageCache.ListOverlapping(address, size, out first, out second, out count, out imageSet);
             if (count > 2)
             {
@@ -356,7 +360,7 @@ internal sealed partial class MetalRenderHost
     /// <summary>What the chain behind a read-only binding can do, read on both sides of it in the verify mode.</summary>
     private readonly record struct ReadBindingChainSnapshot(
         int LabelCopies, bool LandLabels, int Fills, long FillsLandedEarly, MetalEncoder RenderEncoder, MetalEncoder ComputeEncoder,
-        long PassEndsOther, bool StoresOver, long WindowMoves, long WindowRenewals, long ImageWritebacks)
+        long PassEndsOther, bool StoresOver, long WindowMoves, long WindowRenewals, long ImageWritebacks, long HtileSlices)
     {
         public static ReadBindingChainSnapshot Take(MetalRenderHost host, ulong address, ulong size) => new(
             host._deferredLabelCopies.Count,
@@ -369,6 +373,7 @@ internal sealed partial class MetalRenderHost
             host._stagedStorageCopies is { Count: > 0 } staged && staged.HasRecordedStoresOver(address, size),
             host._guestMemory.WindowLayoutCounts.Moves,
             host._guestMemory.SingleCopyWindowCounts.Renewals,
-            host._imageCache.Counters.Writebacks);
+            host._imageCache.Counters.Writebacks,
+            host._imageCache.HtileSlicesGenerated);
     }
 }

@@ -295,7 +295,7 @@ public sealed unsafe partial class MetalClearFoldingTests
         Assert.Equal(depth, host.ImageCache.FindImage(ref moved));
         host.ImageCache.AcquireDepthTargetView(depth, in moved);
         Assert.Equal(additions, host.ImageCache.OwnerAdditions);
-        AssertMissesBy(host, static memo => memo.MissImagePages, () => BindRead(host));
+        AssertMissesBy(host, static memo => memo.MissStencilPlane, () => BindRead(host));
     }
 
     private static ImageRequest DepthStencilRequest(ulong address, ulong stencilAddress)

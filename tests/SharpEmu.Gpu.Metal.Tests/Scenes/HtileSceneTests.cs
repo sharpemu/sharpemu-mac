@@ -27,10 +27,11 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
         public ulong Htile { get; }
         public ulong SliceSize { get; } = HtileAddressing.SliceSize(Size, Size);
 
-        public HtileRig(SceneRig rig, uint zFormat, bool stencil)
+        // ownPages: no image shares a 64 KiB page with the words.
+        public HtileRig(SceneRig rig, uint zFormat, bool stencil, bool ownPages = false)
         {
             Depth = new DepthRig(rig, Size, Size, zFormat, stencil);
-            Htile = rig.Memory.Allocate(SliceSize, 0x8000);
+            Htile = ownPages ? rig.Memory.Allocate(Math.Max(SliceSize, 0x10000), 0x10000) : rig.Memory.Allocate(SliceSize, 0x8000);
             var words = new uint[SliceSize / 4];
             Array.Fill(words, Garbage);
             rig.Memory.Write(Htile, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()));
@@ -242,6 +243,72 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
         var words = h.Words(rig);
         Assert.Empty(rig.Fatals);
         Assert.All(words, word => Assert.Equal(Garbage, word));
+    }
+
+    // One 64-thread group; thread t copies record t of the V# in s[0:3] to record t of the one in s[4:7].
+    private static readonly uint[] CopyWords =
+    [
+        0xE0302000, 0x80000100,    // buffer_load_dword v1, v0, s[0:3], 0 idxen
+        0xBF8C3F70,                // s_waitcnt vmcnt(0)
+        0xE0702000, 0x80010100,    // buffer_store_dword v1, v0, s[4:7], 0 idxen
+        0xBF810000,                // s_endpgm
+    ];
+
+    // A title copies the words of its depth every frame, through the same read-only binding, which is then answered from
+    // the one before it (MetalReadBindingMemoV2; ranges: false, MetalReadBindingMemo). A depth pass in between leaves the
+    // words stale and adds no image, and where no image owns the words' pages that was all the ranged memo asked: the words
+    // were generated once and the copies kept the depth of that frame until the entry was evicted. Ghost of Tsushima lists
+    // the tiles of each shadow cascade from such a copy; with the words of an earlier camera the tiles near the character
+    // were in no list, and the moon shone on them through the rock.
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public void AShaderReadsTheWordsOfThePassBeforeItThroughABindingItMadeEarlier(bool ranges, bool ownPages, bool laterSubmission)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.ReadBindingMemoRanges = ranges;
+        var h = new HtileRig(rig, zFormat: 3, stencil: false, ownPages);
+        var copies = rig.Memory.Allocate(0x10000, 0x10000);
+        var words = h.Htile + HtileAddressing.TileOffset(0, 0, 0, Size, Size);
+        float[] depths = [0.5f, 0.75f, 0.625f, 0.875f];
+        var hits = rig.Host.ReadBindingMemoCounts.Hits;
+        var pm4 = h.Depth.Pm4;
+        for (var pass = 0; pass < depths.Length; pass++)
+        {
+            rig.DrawMesh(pm4, h.State().DepthControl(true, true, CompareFunc.Always), h.Depth.Full(depths[pass], 1, 0, 0));
+            for (var copy = 0; copy < 2; copy++)
+            {
+                pm4.Event(ScenePm4.EventCsPartialFlush);
+                rig.Dispatch(pm4, CopyWords,
+                    [.. Descriptors.Buffer(words, 4, 64), .. Descriptors.Buffer(copies + (ulong)((pass * 2) + copy) * 0x100, 4, 64)], 1);
+                pm4.Event(ScenePm4.EventCsPartialFlush);
+            }
+
+            if (laterSubmission && pass + 1 < depths.Length)
+            {
+                rig.Submit(pm4);
+                pm4 = new ScenePm4();
+            }
+        }
+
+        rig.Submit(pm4);
+        var copied = rig.Read<uint>(copies, depths.Length * 2 * 64);
+        Assert.Empty(rig.Fatals);
+        // The second copy behind each pass is answered from the first: the memo gives up only the bindings that owe words.
+        Assert.Equal(depths.Length, rig.Host.ReadBindingMemoCounts.Hits - hits);
+        if (ranges && ownPages)
+        {
+            Assert.Equal(depths.Length - 1, rig.Host.ReadBindingMemoV2.MissHtileWords);
+        }
+
+        for (var copy = 0; copy < depths.Length * 2; copy++)
+        {
+            var depth = depths[copy / 2] * 16383f;
+            Assert.Equal(((uint)MathF.Ceiling(depth) << 18) | ((uint)MathF.Floor(depth) << 4) | 0xFu, copied[copy * 64]);
+        }
     }
 
     // The masked clear dispatch reads the old words: preparing it generates the words a depth-writing bind still owes.
