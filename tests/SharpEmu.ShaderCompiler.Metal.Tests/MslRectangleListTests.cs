@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Text.RegularExpressions;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -108,6 +109,32 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
         Assert.Throws<ArgumentException>(() => Gen5MslRectangleList.FlatLocations(Compile(VertexIdRectangles())));
     }
 
+    // Where a pixel program has no per-vertex inputs, the halves of a param it interpolates by hand travel as a half4: a param's
+    // own, or one that several share (Gen5InterpolantPacking).
+    private static uint[] HighHalves(bool packed) => packed
+        ? [.. Enumerable.Range(0, 2).Select(channel =>
+            new Gen5PackedChannel(0, (uint)channel, 0, (uint)channel, Gen5InterpolantKind.HalfHigh, 2, Halves: true).Encoded)]
+        : [new Gen5Interpolant(0, Gen5InterpolantKind.HalfHigh, 2).EncodedFor(0)];
+
+    private static (string Field, string User) HalvesOutput(Gen5MslShader shader)
+    {
+        var member = Assert.Single(Regex.Matches(shader.Source, @"^    half4 (\w+) \[\[user\((\w+)\)\]\];", RegexOptions.Multiline));
+        return (member.Groups[1].Value, member.Groups[2].Value);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnOutputOfHalvesIsExtendedLikeAnyOther(bool packed)
+    {
+        var shader = Compile(VertexIdRectangles(), HighHalves(packed));
+        var (field, _) = HalvesOutput(shader);
+        var source = Gen5MslRectangleList.BuildSource(shader);
+
+        Assert.Contains($"o3.{field} = sharpemu_rect_corner(o0.{field}, o1.{field}, o2.{field});", source);
+        AssertCompiles(source);
+    }
+
     private void AssertCompiles(string source)
     {
         if (!MetalNative.IsAvailable)
@@ -135,6 +162,23 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
         {
             AssertRectangle(pixels, rectangle, filled: rectangle < rectangles);
         }
+    }
+
+    // The high half of PARAM0's 1.0f is the f16 1.875, and that of 0.0f is 0.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnOutputOfHalvesReachesTheDerivedCorner(bool packed)
+    {
+        if (SkipWithoutMetalDevice("the rectangle-list draw")) return;
+
+        var shader = Compile(VertexIdRectangles(), HighHalves(packed));
+        var fragment = FragmentSource
+            .Replace("float4 param0 [[user(locn0)]]", $"half4 halves [[user({HalvesOutput(shader).User})]]", StringComparison.Ordinal)
+            .Replace("in.param0.x, in.param0.y", "in.halves.x / 1.875f, in.halves.y / 1.875f", StringComparison.Ordinal);
+        var pixels = Render(shader, 2, vertexBase: 0, indices: null, positions: null, fragment);
+        AssertRectangle(pixels, 0, filled: true);
+        AssertRectangle(pixels, 1, filled: true);
     }
 
     [Fact]
@@ -181,9 +225,10 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
     // MTLVertexFormatFloat2 at the start of an 8-byte record.
     private static readonly Gen5MslVertexAttribute[] Positions = [new(0, 29, 0, MetalNative.RectanglePositionSlot, 8, false)];
 
-    private float[] Render(Gen5MslShader shader, uint rectangles, uint vertexBase, ushort[]? indices, float[]? positions)
+    private float[] Render(Gen5MslShader shader, uint rectangles, uint vertexBase, ushort[]? indices, float[]? positions,
+        string fragment = FragmentSource)
     {
-        var source = Gen5MslRectangleList.BuildSource(shader, attributes: positions is null ? null : Positions) + FragmentSource;
+        var source = Gen5MslRectangleList.BuildSource(shader, attributes: positions is null ? null : Positions) + fragment;
         if (!MetalNative.TryCompileLibrary(source, out var library, out var compileError))
         {
             throw new InvalidOperationException($"Metal rejected the rectangle-list MSL: {compileError}\n{source}");
@@ -232,9 +277,9 @@ public sealed class MslRectangleListTests(ITestOutputHelper output)
         }
     }
 
-    private static Gen5MslShader Compile(Gen5ShaderProgram program)
+    private static Gen5MslShader Compile(Gen5ShaderProgram program, uint[]? interpolants = null)
     {
-        var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Vertex, requiredVertexOutputCount: 1);
+        var request = Gen5ComputeFixtures.RequestOrThrow(program, ShaderStage.Vertex, requiredVertexOutputCount: 1, vertexInterpolants: interpolants);
         if (!Gen5MslTranslator.TryCompileProgram(request, out var shader, out var error))
         {
             throw new InvalidOperationException($"vertex emit failed: {error}");

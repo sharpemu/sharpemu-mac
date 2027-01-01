@@ -57,7 +57,7 @@ public static partial class Gen5MslRectangleList
     [GeneratedRegex(@"(\w+)\s*$")]
     private static partial Regex TrailingNamePattern();
 
-    [GeneratedRegex(@"^\s*(float4|float|uint4|uint)\s+(\w+)\s*\[\[([^\]]*)\]\]\s*(?:\[(\d+)\])?\s*;\s*$")]
+    [GeneratedRegex(@"^\s*(float4|float|half4|uint4|uint)\s+(\w+)\s*\[\[([^\]]*)\]\]\s*(?:\[(\d+)\])?\s*;\s*$")]
     private static partial Regex OutputFieldPattern();
 
     [GeneratedRegex(@"\[\[user\(locn(\d+)\)\s*,\s*flat\s*\]\]")]
@@ -437,6 +437,16 @@ public static partial class Gen5MslRectangleList
             static inline uint4 sharpemu_rect_corner(uint4 o0, uint4 o1, uint4 o2)
             {
                 return uint4(
+                    sharpemu_rect_corner(o0.x, o1.x, o2.x),
+                    sharpemu_rect_corner(o0.y, o1.y, o2.y),
+                    sharpemu_rect_corner(o0.z, o1.z, o2.z),
+                    sharpemu_rect_corner(o0.w, o1.w, o2.w));
+            }
+
+            // An interpolant that travels as halves (Gen5Interpolant.TravelsAsHalves), a param's own or a packed vector of them.
+            static inline half4 sharpemu_rect_corner(half4 o0, half4 o1, half4 o2)
+            {
+                return half4(
                     sharpemu_rect_corner(o0.x, o1.x, o2.x),
                     sharpemu_rect_corner(o0.y, o1.y, o2.y),
                     sharpemu_rect_corner(o0.z, o1.z, o2.z),
