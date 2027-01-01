@@ -120,6 +120,9 @@ internal sealed class GuestCodeInterpreter
 
     public bool ReadClock { get; private set; }
 
+    /// <summary>Whether the thread ever looked at the clock twice with nothing but that in between.</summary>
+    public bool WatchedClock { get; private set; }
+
     /// <summary>The most time that passed while the thread only looked at the clock, in clock ticks.</summary>
     public ulong PausedTicks { get; private set; }
 
@@ -318,6 +321,7 @@ internal sealed class GuestCodeInterpreter
                 {
                     clock += _pause;
                     PausedTicks += _pause;
+                    WatchedClock = true;
                 }
 
                 State.ClockRead = instruction.IP;

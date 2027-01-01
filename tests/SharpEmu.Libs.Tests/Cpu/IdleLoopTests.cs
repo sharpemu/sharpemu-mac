@@ -181,6 +181,37 @@ public sealed unsafe class IdleLoopTests : IDisposable
         Assert.Equal(ShortPauseTicks, loop.PausedTicks);
     }
 
+    // A wait written into a function that calls nothing meanwhile. Only translated code comes out for a clock read.
+    [GuestExecutionTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ALoopWithoutACallWaitsAtItsClockRead(bool clockReads)
+    {
+        var loop = Prove(static (a, _, _) =>
+        {
+            var again = a.CreateLabel();
+            a.Label(ref again);
+            EmitPause(a, ShortPauseTicks / 2, looksAtMemoryMeanwhile: false);
+            a.cmp(__qword_ptr[rbx + WorkOffset], 0);
+            a.je(again);
+            a.ret();
+        }, ReadWork, out var labels, out var reason, clockReads);
+
+        if (!clockReads)
+        {
+            Assert.Null(loop);
+            Assert.StartsWith("no call in the loop", reason);
+            return;
+        }
+
+        Assert.Equal("", reason);
+        Assert.True(loop!.WaitsAtClock);
+        Assert.Equal(2, loop.WaitCalls.Length);
+        Assert.Equal(labels.Start, loop.WaitCalls[0]);
+        Assert.Empty(loop.WorkCalls);
+        Assert.Empty(loop.RoundCalls);
+    }
+
     [GuestExecutionFact]
     public void RefusesALoopThatLeavesGuestCode()
     {
@@ -470,14 +501,21 @@ public sealed unsafe class IdleLoopTests : IDisposable
     // The same with a microsecond on the clock between two looks.
     [GuestExecutionFact]
     public Task AThreadThatPausesOnTheClockIsPutToSleepToo() => BlockedWindowExecutionTests.WithFaultHandler(
-        typeof(IdleLoopTests), nameof(AThreadThatPausesOnTheClockIsPutToSleepToo), () => PutAPollingThreadToSleep(false, pausesOnTheClock: true));
+        typeof(IdleLoopTests), nameof(AThreadThatPausesOnTheClockIsPutToSleepToo), () => PutAPollingThreadToSleep(false, pauseMicroseconds: 1));
+
+    // A title's main loop waits for the GPU this way: no call, and 50 us on the clock between two looks.
+    [GuestExecutionFact]
+    public Task AThreadThatWaitsWithoutACallIsPutToSleepToo() => !DirectExecutionBackend.TranslatesGuestCode
+        ? Task.CompletedTask
+        : BlockedWindowExecutionTests.WithFaultHandler(typeof(IdleLoopTests), nameof(AThreadThatWaitsWithoutACallIsPutToSleepToo),
+            () => PutAPollingThreadToSleep(false, pauseMicroseconds: 50, calls: false));
 
     // After a while the wait makes one more call in every round, which looked like work when the loop was found.
     [GuestExecutionFact]
     public Task AThreadWhoseWaitChangesItsRoundSleepsAgain() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(AThreadWhoseWaitChangesItsRoundSleepsAgain), () => PutAPollingThreadToSleep(true));
 
-    private void PutAPollingThreadToSleep(bool changesItsRound, bool pausesOnTheClock = false)
+    private void PutAPollingThreadToSleep(bool changesItsRound, uint pauseMicroseconds = 0, bool calls = true)
     {
         Assert.True(IdleWaitHooks.IsSupported);
         const int stopOffset = 32;
@@ -497,17 +535,31 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.Label(ref again);
             a.nop();
             a.Label(ref wait);
-            a.call(poll);
+            if (calls)
+            {
+                a.call(poll);
+            }
+            else
+            {
+                a.xor(eax, eax);
+                a.cmp(__qword_ptr[rbx + WorkOffset], 0);
+                a.setg(al);
+            }
+
             a.test(al, al);
             a.je(idle);
             a.@lock.dec(__qword_ptr[rbx + WorkOffset]);
             a.@lock.inc(__qword_ptr[rbx + DoneOffset]);
             a.jmp(next);
             a.Label(ref idle);
-            if (pausesOnTheClock) EmitPause(a, IdleWaitHooks.CounterFrequency / 1_000_000, looksAtMemoryMeanwhile: false);
-            a.cmp(__dword_ptr[rbx + lateOffset], 0);
-            a.je(next);
-            a.call(check);
+            if (pauseMicroseconds != 0) EmitPause(a, pauseMicroseconds * IdleWaitHooks.CounterFrequency / 1_000_000, looksAtMemoryMeanwhile: false);
+            if (calls)
+            {
+                a.cmp(__dword_ptr[rbx + lateOffset], 0);
+                a.je(next);
+                a.call(check);
+            }
+
             a.Label(ref next);
             a.cmp(__dword_ptr[rbx + stopOffset], 0);
             a.je(again);
@@ -544,12 +596,13 @@ public sealed unsafe class IdleLoopTests : IDisposable
             LongestBackoffPeriods = 5,
         };
         using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
+        Func<long> countSleeps = calls ? IdleWaitHooks.CountSleeps : IdleClockWaits.CountSleeps;
         try
         {
             Assert.NotNull(handle);
             monitor.Start();
-            var sleeps = IdleWaitHooks.CountSleeps();
-            Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleeps() - sleeps > 100, 20_000), "the thread never slept");
+            var sleeps = countSleeps();
+            Assert.True(SpinWait.SpinUntil(() => countSleeps() - sleeps > 100, 20_000), "the thread never slept");
             Assert.InRange(MeasureShare(handle), 0, 0.5);
 
             if (changesItsRound)
@@ -799,7 +852,8 @@ public sealed unsafe class IdleLoopTests : IDisposable
     }
 
     private IdleLoop? Prove(
-        Action<Assembler, Label, Label> emitLoop, Action<Assembler> emitPoll, out (ulong Start, ulong Second) labels, out string reason)
+        Action<Assembler, Label, Label> emitLoop, Action<Assembler> emitPoll, out (ulong Start, ulong Second) labels, out string reason,
+        bool clockReads = false)
     {
         var addresses = Assemble(a =>
         {
@@ -817,7 +871,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.ret();
             return [start, work];
         });
-        var loop = IdleLoopProver.Prove(CreateMachine(addresses[0]), (ulong)_stack, (ulong)_stack + StackBytes, out reason);
+        var loop = IdleLoopProver.Prove(CreateMachine(addresses[0]), (ulong)_stack, (ulong)_stack + StackBytes, out reason, clockReads);
         labels = (addresses[0] + 1, FindCallTo(addresses[1]));
         return loop;
     }

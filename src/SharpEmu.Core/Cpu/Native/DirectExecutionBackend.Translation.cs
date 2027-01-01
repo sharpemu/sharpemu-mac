@@ -200,7 +200,7 @@ public sealed unsafe partial class DirectExecutionBackend
                     case GuestExit.StopAddress when GuestTranslation.TryGetRoutine(state->Rip, out var routine):
                         CallRoutine(runner, routine);
                         break;
-                    case GuestExit.System when ConsoleCpu.TryExecute(state, runner.Instruction):
+                    case GuestExit.System when TryExecuteSystem(runner):
                         break;
                     case GuestExit.Spinning:
                         SpinNapRuntime.NapTranslated(runner);
@@ -219,6 +219,20 @@ public sealed unsafe partial class DirectExecutionBackend
             thread.Runner = outerRunner;
             translation.Return(runner);
         }
+    }
+
+    /// <summary>What the console's CPU answers itself, among it the clock a waiting thread watches.</summary>
+    private static bool TryExecuteSystem(GuestRunner runner)
+    {
+        var state = runner.State;
+        var address = state->Rip;
+        if (!ConsoleCpu.TryExecute(state, runner.Instruction))
+        {
+            return false;
+        }
+
+        IdleClockWaits.Look(address, state->Gpr[GuestRsp]);
+        return true;
     }
 
     /// <summary>A host routine that emitted x86-64 code calls, with the Win64 calling convention.</summary>
