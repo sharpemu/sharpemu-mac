@@ -51,7 +51,9 @@ public sealed unsafe partial class MetalDccMaterializationTests
             // The storage image took the cleared texels, and owns the bytes from here on.
             Assert.True(rig.Cache.GetImage(storageId).IsGpuModified);
             Assert.False(rig.Cache.GetImage(storageId).IsCpuDirty);
-            Assert.False(rig.Cache.GetImage(depthId).IsGpuModified);
+            // The depth image owes the stencil its bind wrote, which the store does not reach, and nothing else.
+            Assert.Equal(stencil, rig.Cache.GetImage(depthId).IsGpuModified);
+            Assert.Equal(stencil, rig.Cache.GetImage(depthId).OwesStencilAlone);
 
             // A second store with nothing pending clears nothing.
             rig.Cache.AcquireTextureView(storageId, in storage);

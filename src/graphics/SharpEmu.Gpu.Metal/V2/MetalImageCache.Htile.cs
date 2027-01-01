@@ -314,6 +314,13 @@ internal sealed partial class MetalImageCache
                 return;
             }
 
+            if (image.OwesStencilAlone && image.IsCpuDirty)
+            {
+                // The words hold the depth range too, and a bind that used the stencil alone left the depth plane stale.
+                SynchronizeAliases(entry.Image, takesGpuOwnership: false, role: "htile");
+                RefreshFromGuest(image);
+            }
+
             var stencil = image.Description.Metadata.StencilCompressed && MetalGuestFormats.HasStencilPlane((MtlPixelFormat)image.Shape.PixelFormat);
             var clear = Math.Clamp(entry.DepthClear, 0f, 1f);
             texture = image.Texture;

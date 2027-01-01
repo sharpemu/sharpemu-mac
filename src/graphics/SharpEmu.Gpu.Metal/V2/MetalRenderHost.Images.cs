@@ -249,22 +249,26 @@ internal sealed partial class MetalRenderHost
         var metadataLayer = request.SurfaceBaseLayer;
         var renderedLayers = Math.Max(request.View.LayerCount, 1);
         // The stencil plane is claimed only by a bind that tests or writes stencil (upstream DepthTargetUse).
-        var usesStencil = (depth.Target.State.Uses(resolution.Format) & DepthAttachmentUse.UsesStencil) != 0;
+        var uses = depth.Target.State.Uses(resolution.Format);
+        var usesStencil = (uses & DepthAttachmentUse.UsesStencil) != 0;
         var loadsStencilClear = usesStencil && request.Description.Metadata.StencilCompressed;
         var pending = PendingHtileClears(in resolution, metadataLayer, renderedLayers, loadsStencilClear);
         var writes = DepthAttachmentWrites(in depth, pending);
         var writesDepth = writes && DepthPlaneWrites(in depth, pending);
+        // Attachments are kept only for draws whose uses are among these: one that starts to use depth acquires again.
+        var usesDepth = (uses & DepthAttachmentUse.UsesDepth) != 0 || writesDepth || pending.Depth != 0;
         var texture = _imageCache.AcquireDepthTargetView(
             imageIdentifier, request with { Role = ImageRole.DepthTarget }, writes, writesDepth, deferRefresh: true,
-            usesStencil: usesStencil);
+            usesStencil: usesStencil, usesDepth: usesDepth);
         // Again: the acquisition registers the HTILE of a surface seen first, and applies a masked clear made before that.
         pending = PendingHtileClears(in resolution, metadataLayer, renderedLayers, loadsStencilClear);
         var metadataClear = pending.Depth == renderedLayers;
         var stencilMetadataClear = pending.Stencil == renderedLayers;
-        if ((pending.Depth != 0 || pending.Stencil != 0) && !writes)
+        if ((pending.Depth != 0 && !writesDepth) || (pending.Stencil != 0 && !writes))
         {
             // The clear was found by this acquisition (a masked HTILE clear applied when it registered the HTile): the
-            // bind acquired as read-only loads it, so it writes the surface (upstream MarkDepthTargetCleared).
+            // bind acquired as read-only, or for its stencil alone, loads it, so it writes the surface (upstream
+            // MarkDepthTargetCleared).
             _imageCache.MarkDepthTargetCleared(imageIdentifier, in request, usesStencil);
         }
 

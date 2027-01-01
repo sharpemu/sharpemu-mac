@@ -227,7 +227,11 @@ internal sealed partial class MetalCachedImage : IDisposable
     }
 
     /// <summary>The stencil plane alone was reloaded from guest memory: a stencil change, the depth plane as it was.</summary>
-    public void NoteStencilReloaded() => NoteStencilChanged();
+    public void NoteStencilReloaded()
+    {
+        ForgetStencilFrom();
+        NoteStencilChanged();
+    }
 
     // What the last device publication into this image copied: the source texture and
     // the version of its depth plane, and this image's own version once the copy landed.
@@ -283,6 +287,13 @@ internal sealed partial class MetalCachedImage : IDisposable
     public bool StencilPlaneUnclaimed { get; set; }
 
     /// <summary>
+    /// True for a GPU-written depth-stencil image that owes guest memory its stencil alone: only its stencil was written
+    /// since it owed nothing, or another image took its depth bytes over. Guest memory or the image that wrote it last holds
+    /// the depth plane, whatever this texture's holds (MetalImageCache.DepthPlaneIdle.cs).
+    /// </summary>
+    public bool OwesStencilAlone { get; private set; }
+
+    /// <summary>
     /// The stencil-owner set version (MetalImageCache._stencilOwnersVersion) at which no other image's
     /// stencil plane lay over this image's bytes; -1 when not known. Which planes overlap follows from
     /// the images' ranges alone, so while the set holds the walk over it finds nothing again.
@@ -305,6 +316,12 @@ internal sealed partial class MetalCachedImage : IDisposable
         _stencilSourceVersion = source.ContentVersion;
         StencilPlaneStale = false;
     }
+
+    /// <summary>
+    /// The stencil plane was loaded from guest memory over what the last device copy put there: the source, which may still
+    /// owe its bytes, is copied again before the plane is used (<see cref="HoldsStencilFrom"/>).
+    /// </summary>
+    public void ForgetStencilFrom() => _stencilSourceTexture = 0;
 
     /// <summary>
     /// True while the last stencil copy into this texture came from the source and the
@@ -1390,16 +1407,23 @@ internal sealed partial class MetalCachedImage : IDisposable
     /// <param name="depthPlaneChanged">
     /// False for a depth-stencil target the GPU writes only the stencil of.
     /// </param>
-    public void MarkGpuModified(bool depthPlaneChanged = true) => MarkGpuModified(depthPlaneChanged, keepStale: false);
+    public void MarkGpuModified(bool depthPlaneChanged = true) =>
+        MarkGpuModified(depthPlaneChanged, keepStale: false, owesStencilAlone: false);
 
     /// <summary>
     /// As <see cref="MarkGpuModified(bool)"/> for a write that touches no stale byte: every stale run stays as it
     /// is (MetalImageCache.TryKeepOtherLayersStaleLocked), so nothing about how the image binds moves with it.
     /// </summary>
     public void MarkGpuModifiedKeepingStale(bool depthPlaneChanged = true) =>
-        MarkGpuModified(depthPlaneChanged, keepStale: true);
+        MarkGpuModified(depthPlaneChanged, keepStale: true, owesStencilAlone: false);
 
-    private void MarkGpuModified(bool depthPlaneChanged, bool keepStale)
+    /// <summary>
+    /// The GPU wrote the stencil plane and the image took no depth over from another one: whatever is stale stays so, and
+    /// an image that owed guest memory nothing owes its stencil alone now (<see cref="OwesStencilAlone"/>).
+    /// </summary>
+    public void MarkStencilGpuModified() => MarkGpuModified(depthPlaneChanged: false, keepStale: true, owesStencilAlone: true);
+
+    private void MarkGpuModified(bool depthPlaneChanged, bool keepStale, bool owesStencilAlone)
     {
         HasTexels = true;
         // Every write path gives a texture held from a later level the whole chain first
@@ -1426,6 +1450,7 @@ internal sealed partial class MetalCachedImage : IDisposable
         var wasPublished = _publishedCount != 0;
         // Every stale run goes: a caller whose write leaves some of them stale marks those again
         // after this (MetalImageCache.CompleteDeferredLocked).
+        OwesStencilAlone = owesStencilAlone && (OwesStencilAlone || !wasModified);
         _gpuModified = true;
         if (keepStale)
         {
@@ -1609,10 +1634,24 @@ internal sealed partial class MetalCachedImage : IDisposable
         Epochs?.NoteBindingChanged();
     }
 
+    /// <summary>
+    /// Another writer took the depth bytes of an image that owed both planes, and none of the stencil's: the stencil stays
+    /// owed (<see cref="OwesStencilAlone"/>), where <see cref="ClearGpuModified"/> drops it. The caller marks what is stale.
+    /// </summary>
+    public void GiveUpDepthPlane()
+    {
+        OwesStencilAlone = true;
+        _publishedCount = 0;
+        _reloadedCount = 0;
+        BumpBindingVersion();
+        Epochs?.NoteBindingChanged();
+    }
+
     public void ClearGpuModified()
     {
         var wasModified = _gpuModified;
         _gpuModified = false;
+        OwesStencilAlone = false;
         _publishedCount = 0;
         _reloadedCount = 0;
         if (wasModified)
@@ -1633,7 +1672,11 @@ internal sealed partial class MetalCachedImage : IDisposable
             || GuestRangeOverlap.Pages(Description.Data.Address, Description.Data.Size, address, size))
         {
             MarkCpuDirty(MetalImageDirtyCause.CpuWrite);
-            ClearGpuModified();
+            if (!OwesStencilAlone)
+            {
+                // The write is to the depth plane's bytes; a stencil owed alone lies elsewhere.
+                ClearGpuModified();
+            }
         }
     }
 

@@ -409,10 +409,13 @@ public sealed class TargetReuseTests : IDisposable
         Assert.Equal(DepthAttachmentUse.None, none.Uses(depthOnly));
         Assert.Equal(DepthAttachmentUse.UsesStencil, (none with { StencilTestEnabled = true }).Uses(both));
         // Writes with the test off: the host's test becomes Always and writes.
-        Assert.Equal(DepthAttachmentUse.Writes | DepthAttachmentUse.WritesDepthPlane,
+        Assert.Equal(DepthAttachmentUse.Writes | DepthAttachmentUse.WritesDepthPlane | DepthAttachmentUse.UsesDepth,
             (none with { DepthWriteEnabled = true }).Uses(both) & ~DepthAttachmentUse.WritesAspects);
-        Assert.Equal(DepthAttachmentUse.Writes | DepthAttachmentUse.WritesDepthPlane | DepthAttachmentUse.WritesAspects,
+        Assert.Equal(DepthAttachmentUse.Writes | DepthAttachmentUse.WritesDepthPlane | DepthAttachmentUse.WritesAspects | DepthAttachmentUse.UsesDepth,
             (none with { DepthWriteEnabled = true, DepthTestEnabled = true }).Uses(depthOnly));
         Assert.True((none with { StencilClearEnabled = true }).Uses(both).HasFlag(DepthAttachmentUse.UsesStencil | DepthAttachmentUse.Writes));
+        // A test reads the depth plane, whether it writes or not.
+        Assert.Equal(DepthAttachmentUse.UsesDepth, (none with { DepthTestEnabled = true }).Uses(both));
+        Assert.Equal(DepthAttachmentUse.UsesDepth, (none with { DepthBoundsTestEnabled = true }).Uses(both));
     }
 }
