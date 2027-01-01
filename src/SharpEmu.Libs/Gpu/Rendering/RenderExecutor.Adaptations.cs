@@ -139,7 +139,7 @@ public sealed partial class RenderExecutor
         (programs.MeshInput is not null || StageMayWriteMemory(programs.VertexInput.StageRef.Program) ||
             StageMayWriteMemory(programs.PixelInput.StageRef.Program));
 
-    private static bool StageMayWriteMemory(ShaderProgramInfo? program)
+    internal static bool StageMayWriteMemory(ShaderProgramInfo? program)
     {
         if (program is null)
         {

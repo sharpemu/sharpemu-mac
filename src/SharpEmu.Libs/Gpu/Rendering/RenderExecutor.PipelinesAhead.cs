@@ -122,7 +122,7 @@ public sealed partial class RenderExecutor
         }
 
         DropUnwrittenColorTargets(context, ref state, state.PixelActive ? programs.PixelInput.StageRef.Program : null);
-        if (!TryPredictRendering(ref state))
+        if (!TryPredictRendering(context, ref state))
         {
             return PipelineAheadResult.Targets;
         }
@@ -210,7 +210,7 @@ public sealed partial class RenderExecutor
 
     // What of the rendering state RenderRecorder.AcquireAttachments will make reaches the pipeline key: the attachment
     // formats and the sample count. False for targets it refuses or draws another way.
-    private bool TryPredictRendering(ref DrawState state)
+    private bool TryPredictRendering(ContextRegisters context, ref DrawState state)
     {
         ref var rendering = ref state.Rendering;
         rendering = default;
@@ -243,7 +243,7 @@ public sealed partial class RenderExecutor
         }
 
         if (MixedSampleRules.ScopeSamples(fewest, most, depthSamples, _host.SupportsMixedAttachmentSamples,
-                depthSamples != 0 && _host.SupportsMixedDepthSamples(depthSamples)) is not { } counts)
+                depthSamples != 0 && _host.SupportsMixedDepthSamples(depthSamples, MixedSampleRules.SameAtOneSample(context, in state))) is not { } counts)
         {
             return false;
         }
@@ -251,6 +251,7 @@ public sealed partial class RenderExecutor
         rendering.Samples = counts.Samples;
         rendering.ColorSamples = counts.ColorSamples;
         rendering.SubstitutedColorSamples = counts.SubstitutedColorSamples;
+        rendering.CoverageSamples = counts.SubstitutedColorSamples != 0 ? MixedSampleRules.CoverageSamples(context, counts.Samples) : 0;
         return true;
     }
 

@@ -36,7 +36,8 @@ public sealed class RenderExecutorPipelinesAheadTests : IDisposable
 
     public static TheoryData<string> Shapes => ["colour", "two targets", "depth", "depth and stencil", "stencil only", "depth only", "no pixel", "samples",
         "half float", "strip", "rectangles", "strip restart", "fan", "blend off", "one-sample colour through temporaries",
-        "one-sample colour mixed by the device", "one-sample colour over a stand-in", "two-sample id beside one-sample colour"];
+        "one-sample colour mixed by the device", "one-sample colour over a stand-in",
+        "one-sample colour that is the same at one sample", "two-sample id beside one-sample colour"];
 
     private static RegisterBanks OneSampleColour() =>
         With(Banks(), (context, _) => context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 1));
@@ -108,6 +109,10 @@ public sealed class RenderExecutorPipelinesAheadTests : IDisposable
             case "one-sample colour over a stand-in":
                 _host.SupportsMixedDepthSamples = true;
                 return OneSampleColour();
+            case "one-sample colour that is the same at one sample":
+                _host.StandsInWhereSame = true;
+                return With(OneSampleColour(), (context, _) =>
+                    context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 1, depthWrite: false));
             case "two-sample id beside one-sample colour":
                 _host.SupportsMixedColorSamples = true;
                 _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = 0xF }));

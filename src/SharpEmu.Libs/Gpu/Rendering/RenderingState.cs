@@ -78,6 +78,8 @@ public struct RenderingState : IEquatable<RenderingState>
     // through temporaries of the depth sample count and resolves them back (the Vulkan MixedSampleColorResolver; rules in MixedSampleRules); 0 otherwise.
     // The lowest count when the color attachments differ (IRenderHost.SupportsMixedColorSamples): one that holds Samples is drawn directly.
     public uint SubstitutedColorSamples;
+    // With SubstitutedColorSamples: how many samples, from sample 0 on, write a color pixel (MixedSampleRules.CoverageSamples); 0 otherwise.
+    public uint CoverageSamples;
 
     public readonly GpuFormat DepthFormat => DepthStencilAttachment.HasDepth ? DepthStencilAttachment.Format : GpuFormat.Undefined;
 
@@ -88,7 +90,7 @@ public struct RenderingState : IEquatable<RenderingState>
         if (Width != other.Width || Height != other.Height || Layers != other.Layers ||
             ColorAttachmentCount != other.ColorAttachmentCount || Samples != other.Samples || RasterizesWithoutAttachments != other.RasterizesWithoutAttachments ||
             ColorSamples != other.ColorSamples || SubstitutedColorSamples != other.SubstitutedColorSamples ||
-            !DepthStencilAttachment.Equals(other.DepthStencilAttachment))
+            CoverageSamples != other.CoverageSamples || !DepthStencilAttachment.Equals(other.DepthStencilAttachment))
         {
             return false;
         }
@@ -109,7 +111,7 @@ public struct RenderingState : IEquatable<RenderingState>
     public override readonly int GetHashCode()
     {
         var hash = HashCode.Combine(Width, Height, Layers, ColorAttachmentCount, Samples, DepthStencilAttachment, RasterizesWithoutAttachments,
-            HashCode.Combine(ColorSamples, SubstitutedColorSamples));
+            HashCode.Combine(ColorSamples, SubstitutedColorSamples, CoverageSamples));
         for (var i = 0; i < ColorAttachmentCount; i++)
         {
             hash = HashCode.Combine(hash, ColorAttachments[i]);

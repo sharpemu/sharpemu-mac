@@ -9,15 +9,16 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// A pass whose one-sample colour targets are drawn against a multisample depth target (EQAA:
 /// Horizon Zero Dawn Remastered, Ghost of Tsushima's checkerboard G-buffer). Prospero rasterises
 /// such a pass at the depth target's sample count, tests depth per sample and writes a colour
-/// pixel when any of its samples is covered, with the value the pixel shader produced once.
+/// pixel when sample 0 is covered, or any of the first few samples where DB_EQAA says so
+/// (RenderingState.CoverageSamples, MixedSampleRules), with the value the pixel shader produced once.
 /// Metal wants one sample count per pass, so the shared recorder hands this host the pass with
 /// <see cref="RenderingState.SubstitutedColorSamples"/> set (upstream's MixedSampleColorResolver
 /// contract) and each colour attachment is replaced for the pass by a multisample temporary:
 ///
 ///   begin  the real attachment (a pending clear applied to it first) is broadcast into every
 ///          sample of its temporary; the pass then renders at the depth sample count.
-///   end    per texel, the lowest sample whose bits differ from the real texel is written to it;
-///          a texel whose samples all still equal it was covered by no draw and is left alone.
+///   end    per texel, the lowest of the samples that count whose bits differ from the real texel is written to it;
+///          a texel of which those all still equal it was covered by no draw and is left alone.
 ///
 /// Both are tile kernels of the pass itself where that leaves the same picture (MetalRenderHost.MixedSampleTiles).
 ///
@@ -37,10 +38,14 @@ internal sealed partial class MetalRenderHost
     // Per host, so tests can drive both designs in one process.
     internal bool MixedColorTemporaries { get; set; } = MixedColorTemporariesDefault;
 
-    // SHARPEMU_METAL_V2_MIXED_ONE_SAMPLE=1: one-sample colour over two-sample depth is drawn at one sample against the depth
-    // stand-in (MixedSampleDepth) and only other counts through temporaries. AMD hardware gives colour sample i the coverage of
-    // sample i alone (Vulkan's description of VK_AMD_mixed_attachment_samples), so such a pass colours what sample 0 covers;
-    // a two-sample pass puts that sample at the pixel centre (CentreFirstDepthSample), where one sample lies. An explicit
+    // One-sample colour over two-sample depth can also be drawn at one sample against the depth stand-in (MixedSampleDepth). AMD
+    // hardware gives colour sample i the coverage of sample i alone (Vulkan's description of VK_AMD_mixed_attachment_samples),
+    // so such a pass colours what sample 0 covers; a two-sample pass puts that sample at the pixel centre
+    // (CentreFirstDepthSample), where one sample lies. A draw of which nothing else is per sample (MixedSampleRules.
+    // SameAtOneSample) is drawn that way, as Ghost of Tsushima's decals are: they read the depth and write none, so the stand-in
+    // is filled once for a run of such passes, and each touches the tiles it draws into, where fill and settle touch them all.
+    // Inside an open pass of temporaries it is drawn there, so that draws which write depth and draws which do not can alternate.
+    // SHARPEMU_METAL_V2_MIXED_ONE_SAMPLE=1 draws every one-sample pass over two-sample depth that way, and 0 none. An explicit
     // SHARPEMU_METAL_V2_MIXED_TEMPORARIES=1 keeps the temporaries for every count.
     private static readonly bool OneSampleMixedPassesDefault =
         Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MIXED_ONE_SAMPLE") == "1" &&
@@ -48,9 +53,21 @@ internal sealed partial class MetalRenderHost
 
     internal bool OneSampleMixedPasses { get; set; } = OneSampleMixedPassesDefault;
 
+    internal bool OneSampleWhereSame { get; set; } =
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MIXED_ONE_SAMPLE") != "0" &&
+        Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_MIXED_TEMPORARIES") != "1";
+
+    // SHARPEMU_METAL_V2_JOIN_MIXED=0: a draw into other targets than the open mixed pass's ends it, though it could be drawn
+    // inside (SubsetJoin, DepthOnlyJoin, UnionPass). The cut shows only where more samples than sample 0 count and a later draw
+    // covers a texel by a higher one than an earlier draw did: in one pass the lower sample's value is the texel's, after a
+    // cut the later draw's.
+    internal bool JoinsMixedColor { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_METAL_V2_JOIN_MIXED") != "0";
+
     // Without temporaries the host stands in for the depth target itself (MixedSampleDepth).
-    public bool SupportsMixedDepthSamples(uint depthSamples) =>
-        !MixedColorTemporaries || (OneSampleMixedPasses && CentresFirstDepthSample && depthSamples == 2);
+    public bool SupportsMixedDepthSamples(uint depthSamples, bool sameAtOneSample) =>
+        !MixedColorTemporaries || (depthSamples == 2 && CentresFirstDepthSample && ProgrammableSamplePositions &&
+            (OneSampleMixedPasses || (OneSampleWhereSame && sameAtOneSample &&
+                !(_renderingActive && _renderingState.SubstitutedColorSamples != 0))));
 
     public bool SupportsMixedColorSamples => true;
 
@@ -154,6 +171,7 @@ internal sealed partial class MetalRenderHost
     // The open pass's substitution: per colour attachment, the real texture and where it is attached, and the temporary.
     private int _mixedColorCount;
     private uint _mixedColorSamples;
+    private uint _mixedColorCoverage;
     private uint _mixedColorLayers;
     private uint _mixedColorWidth;
     private uint _mixedColorHeight;
@@ -271,6 +289,7 @@ internal sealed partial class MetalRenderHost
 
         _mixedColorCount = (int)opening.ColorAttachmentCount;
         _mixedColorSamples = samples;
+        _mixedColorCoverage = Math.Clamp(opening.CoverageSamples, 1u, samples);
         _mixedColorLayers = layers;
         _mixedColorWidth = opening.Width;
         _mixedColorHeight = opening.Height;
@@ -450,7 +469,7 @@ internal sealed partial class MetalRenderHost
             // The temporary covers the pass's area only; the real level may be larger.
             encoder.SetScissorRect(
                 new MtlScissorRect { X = 0, Y = 0, Width = _mixedColorWidth, Height = _mixedColorHeight });
-            var args = new MixedColorArgs { Level = 0, Slice = 0, Layer = layer, Samples = _mixedColorSamples };
+            var args = new MixedColorArgs { Level = 0, Slice = 0, Layer = layer, Samples = _mixedColorCoverage };
             encoder.SetTexture(MetalStage.Fragment, _mixedColorTemporary[index], 0);
             encoder.SetBytes(MetalStage.Fragment, (nint)(&args),
                 (nuint)sizeof(MixedColorArgs), 0);

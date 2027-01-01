@@ -11,12 +11,14 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// The copies around a mixed-sample pass (MetalRenderHost.MixedSampleColor) made inside it, in tile memory:
 ///
 ///   fill    a tile kernel before the first draw reads the real texel into every sample. A cleared attachment needs none.
-///   settle  a tile kernel after the last draw gives every sample the value the pass leaves in the real texel: the lowest
-///           sample whose bits differ from it. Where the samples agree they already hold it, so only edges read the real texel.
+///   settle  a tile kernel after the last draw gives every sample the value the pass leaves in the real texel: sample 0's, or
+///           with more samples that count (RenderingState.CoverageSamples) the lowest of them whose bits differ from the real
+///           texel. Where the samples agree they already hold it, so only edges read the real texel.
 ///   store   where Metal resolves the format (8-bit and 10-bit normalized colour), the resolve of equal samples is that value bit
 ///           for bit and writes the real texture; the pass then loads and stores the target once, as one without temporaries.
 ///           Integers, 32-bit floats and 16-bit normalized formats have no resolve, and the resolve of a NaN is 0, so for those
 ///           and for every float the samples are stored and one pass copies sample 0 of them all, without reading the targets.
+///           They need no settling where sample 0 is the value.
 ///
 /// As passes of their own the copies are two encoders a target, each behind the fence of the one before it, and a load, a
 /// broadcast, a multisample load and store and a second load of memory traffic.
@@ -59,7 +61,7 @@ internal sealed partial class MetalRenderHost
 
     // Formats: the pass's colour formats, 16 bits an attachment. Attachments: those the kernel works on. Arrays: those of
     // them whose real texture is an array.
-    private readonly record struct MixedTileKey(bool Settle, uint Samples, uint Attachments, uint Arrays, UInt128 Formats);
+    private readonly record struct MixedTileKey(bool Settle, uint Samples, uint Coverage, uint Attachments, uint Arrays, UInt128 Formats);
 
     /// <summary>Attachments whose copies were made in tile memory since the last call (tests).</summary>
     internal long TakeMixedTiledAttachments() => Interlocked.Exchange(ref _mixedTiledAttachments, 0);
@@ -145,9 +147,10 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        if (!_mixedTilesUndrawn)
+        var settles = _mixedColorCoverage == 1 ? _mixedTileResolves : _mixedTiled;
+        if (!_mixedTilesUndrawn && settles != 0)
         {
-            DispatchMixedColorTiles(settle: true, _mixedTiled);
+            DispatchMixedColorTiles(settle: true, settles);
         }
 
         for (var index = 0; index < _mixedColorCount; index++)
@@ -182,7 +185,7 @@ internal sealed partial class MetalRenderHost
         }
 
         _renderEncoder.SetRenderPipelineState(
-            MixedTilePipeline(new MixedTileKey(settle, _mixedColorSamples, attachments, arrays, formats)));
+            MixedTilePipeline(new MixedTileKey(settle, _mixedColorSamples, settle ? _mixedColorCoverage : 0, attachments, arrays, formats)));
         _renderEncoder.SetBytes(MetalStage.Tile, (nint)places, 2 * MaxColorAttachments * sizeof(uint), 0);
         _renderEncoder.DispatchTiles();
     }
@@ -219,20 +222,22 @@ internal sealed partial class MetalRenderHost
                             differs |= !same(texels[sample].c{{index}}, texels[0].c{{index}}, {{channels}});
                         }
 
+                        settles |= differs;
+
+                    """) + (key.Coverage == 1 ? "" : FormattableString.Invariant($$"""
                         if (differs)
                         {
                             const {{texel}}4 real = {{read}};
                             ushort sample = 0;
-                            while (sample < samples - 1 && same(texels[sample].c{{index}}, real, {{channels}}))
+                            while (sample < {{key.Coverage - 1}} && same(texels[sample].c{{index}}, real, {{channels}}))
                             {
                                 sample++;
                             }
 
                             texel.c{{index}} = texels[sample].c{{index}};
-                            settles = true;
                         }
 
-                    """)
+                    """))
                 : FormattableString.Invariant($"    texel.c{index} = {read};\n"));
         }
 

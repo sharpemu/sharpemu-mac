@@ -612,8 +612,9 @@ public interface IRenderHost
     /// <summary>
     /// Whether a pass may attach a depth target of this many samples, more than its colour targets have: the
     /// host then draws the pass at the colour's sample count against a stand-in for the depth.
+    /// <paramref name="sameAtOneSample"/>: the draw leaves the same picture that way (MixedSampleRules.SameAtOneSample).
     /// </summary>
-    bool SupportsMixedDepthSamples(uint depthSamples) => false;
+    bool SupportsMixedDepthSamples(uint depthSamples, bool sameAtOneSample) => false;
 
     /// <summary>
     /// Whether the color attachments of one draw may differ in sample count (CB_COLORn_ATTRIB.NUM_FRAGMENTS is each

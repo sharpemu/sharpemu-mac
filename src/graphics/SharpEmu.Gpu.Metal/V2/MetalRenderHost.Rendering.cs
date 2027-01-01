@@ -107,9 +107,14 @@ internal sealed partial class MetalRenderHost
         return _encoderFence;
     }
 
+    // Encoders begun so far, and the number of the open pass's.
+    private long _encodersStarted;
+    private long _passEncoder;
+
     // Right after a render or compute encoder is created, before anything is encoded into it.
     private void WaitForPreviousEncoder(MetalEncoder encoder, bool render)
     {
+        _encodersStarted++;
         if (EncoderOrdering != EncoderOrderingMode.Fence || encoder.IsNull)
         {
             return;
@@ -551,6 +556,7 @@ internal sealed partial class MetalRenderHost
             state.Width != _renderingState.Width || state.Height != _renderingState.Height ||
             state.Layers != _renderingState.Layers || state.Samples != _renderingState.Samples ||
             state.SubstitutedColorSamples != _renderingState.SubstitutedColorSamples ||
+            state.CoverageSamples != _renderingState.CoverageSamples ||
             _attachmentCount != _passAttachmentCount)
         {
             return false;
@@ -994,8 +1000,9 @@ internal sealed partial class MetalRenderHost
 
         // A draw into the set a union pass was opened for, before any into the larger set,
         // continues it as it would have continued that set's own pass (MetalRenderHost.UnionPass.cs).
-        // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is never joined.
-        var mixedColor = state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0);
+        // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is joined like another.
+        var mixedColor = !JoinsMixedColor &&
+            (state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0));
         if (!continues && keepsPass && launch is null && scratchMask == 0 && !mixedColor &&
             _passScratchMask == 0 && ContinueUnionPass(in state, upcoming))
         {
@@ -1063,7 +1070,7 @@ internal sealed partial class MetalRenderHost
         // attachments alone, and the arrays describe them while the pass is made.
         RenderingState unionState = default;
         MetalPipelineEntry? unionVariant = null;
-        var union = state.SubstitutedColorSamples != 0 ? null
+        var union = state.SubstitutedColorSamples != 0 && !JoinsMixedColor ? null
             : PlanUnionPass(in state, upcoming, scratchMask, launch is not null, out unionState, out unionVariant);
         var ownAttachments = (int)state.ColorAttachmentCount;
         var opening = state;
@@ -1281,6 +1288,7 @@ internal sealed partial class MetalRenderHost
             }
 
             WaitForPreviousEncoder(_renderEncoder, render: true);
+            _passEncoder = _encodersStarted;
             _renderEncoder.SetBuffer(MetalStage.Fragment, _guestMemory.PixelOrderGate, 0, Gen5MslArgumentLayout.PixelOrderGateBufferIndex);
         }
         finally

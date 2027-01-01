@@ -88,7 +88,8 @@ internal sealed partial class MetalRenderHost
         if (count == 0 || count > (int)open.ColorAttachmentCount || open.ColorAttachmentCount > MaxColorAttachments ||
             _passAttachmentCount != open.ColorAttachmentCount || _attachmentCount < count ||
             state.Width != open.Width || state.Height != open.Height ||
-            state.Layers != open.Layers || state.Samples != open.Samples)
+            state.Layers != open.Layers || state.Samples != open.Samples ||
+            (state.SubstitutedColorSamples != 0 && state.CoverageSamples != open.CoverageSamples))
         {
             return RefuseSubsetJoin("shape");
         }

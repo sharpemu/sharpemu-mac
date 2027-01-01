@@ -102,6 +102,8 @@ internal sealed partial class MetalRenderHost
     private static readonly nint SelProgrammableSamplePositions = MetalNative.Selector("areProgrammableSamplePositionsSupported");
     private bool? _programmableSamplePositions;
 
+    private bool ProgrammableSamplePositions => _programmableSamplePositions ??= MetalNative.SendBool(_device, SelProgrammableSamplePositions);
+
     private unsafe void CentreFirstDepthSample(nint descriptor, uint passSamples, nint depthTexture)
     {
         if (!CentresFirstDepthSample || passSamples != 2 || depthTexture == 0 || depthTexture == _mixedDepthProxy)
@@ -109,8 +111,7 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        _programmableSamplePositions ??= MetalNative.SendBool(_device, SelProgrammableSamplePositions);
-        if (_programmableSamplePositions != true)
+        if (!ProgrammableSamplePositions)
         {
             MetalV2Diagnostics.WarnOnce(
                 "sample-positions",
@@ -127,6 +128,12 @@ internal sealed partial class MetalRenderHost
     private readonly Dictionary<nint, nint> _mixedStencilViews = [];
     private long _mixedDepthPasses;
     private long _mixedDepthKept;
+    private long _mixedDepthFills;
+
+    // What the proxy was last filled from, and the encoder after which it still held that: a pass that writes no depth leaves
+    // both as they are, and the next one that follows it directly takes the proxy as it is.
+    private (nint Target, nint Proxy, uint Level, uint Slice) _mixedDepthFilled;
+    private long _mixedDepthFilledUntil = -1;
     private bool _mixedDepthWritten;
 
     // The open pass's proxy: the multisampled target it stands for, at which level and slice.
@@ -144,6 +151,9 @@ internal sealed partial class MetalRenderHost
 
     /// <summary>Of those, the passes that wrote no depth or stencil and left the target alone.</summary>
     internal long TakeMixedDepthKept() => Interlocked.Exchange(ref _mixedDepthKept, 0);
+
+    /// <summary>Proxies filled from their target since the last call.</summary>
+    internal long TakeMixedDepthFills() => Interlocked.Exchange(ref _mixedDepthFills, 0);
 
     // A draw goes into the open pass with this state.
     private void NoteMixedDepthWrites(in DynamicDrawState state)
@@ -199,9 +209,12 @@ internal sealed partial class MetalRenderHost
         var proxy = MixedDepthProxy(format, width, height);
         var hasDepth = FormatHasDepth(format);
         var hasStencil = FormatHasStencil(format);
-        if ((hasDepth && !clearsDepth) || (hasStencil && !clearsStencil))
+        if (((hasDepth && !clearsDepth) || (hasStencil && !clearsStencil)) &&
+            (_mixedDepthFilledUntil != _encodersStarted || _mixedDepthFilled != (target, proxy, level, slice)))
         {
             EncodeMixedDepthResolve(commandBuffer, target, proxy, hasDepth, hasStencil, level, slice);
+            _mixedDepthFilled = (target, proxy, level, slice);
+            Interlocked.Increment(ref _mixedDepthFills);
         }
 
         _mixedDepthTarget = target;
@@ -232,6 +245,7 @@ internal sealed partial class MetalRenderHost
         else
         {
             Interlocked.Increment(ref _mixedDepthKept);
+            _mixedDepthFilledUntil = _passEncoder;
         }
 
         _mixedDepthTarget = 0;

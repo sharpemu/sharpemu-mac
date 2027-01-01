@@ -61,7 +61,7 @@ public sealed class MixedSampleTilesSceneTests(ITestOutputHelper output) : Scene
     }
 
     private (byte[][] Images, long Tiled, byte[][] Before) Draw(
-        bool tiles, Target[] targets, uint samplesLog2, bool ids, bool blend, bool depth, int count, bool cut = false)
+        bool tiles, Target[] targets, uint samplesLog2, bool ids, bool blend, bool depth, int count, bool cut = false, uint overRasterize = 0)
     {
         using var rig = CreateRig()!;
         rig.Host.MixedColorTemporaries = true;
@@ -111,6 +111,7 @@ public sealed class MixedSampleTilesSceneTests(ITestOutputHelper output) : Scene
             }
 
             state.Context[Cx.PaScAaConfig] = samplesLog2 | (samplesLog2 << 4);
+            state.Context[Cx.DbEqaa] = overRasterize << 24;
             return state;
         }
 
@@ -178,8 +179,17 @@ public sealed class MixedSampleTilesSceneTests(ITestOutputHelper output) : Scene
             return;
         }
 
-        var (copies, none, before) = Draw(tiles: false, targets, samplesLog2, ids, blend, depth, count, cut);
-        var (tiles, attachments, _) = Draw(tiles: true, targets, samplesLog2, ids, blend, depth, count, cut);
+        // Colour takes the coverage of sample 0, of the first two samples, of all.
+        for (var overRasterize = 0u; overRasterize <= samplesLog2; overRasterize++)
+        {
+            Compare(targets, tiled, samplesLog2, ids, blend, depth, count, cut, overRasterize);
+        }
+    }
+
+    private void Compare(Target[] targets, int tiled, uint samplesLog2, bool ids, bool blend, bool depth, int count, bool cut, uint overRasterize)
+    {
+        var (copies, none, before) = Draw(tiles: false, targets, samplesLog2, ids, blend, depth, count, cut, overRasterize);
+        var (tiles, attachments, _) = Draw(tiles: true, targets, samplesLog2, ids, blend, depth, count, cut, overRasterize);
         Assert.Equal(0, none);
         Assert.Equal(tiled == 0, attachments == 0);
         Assert.Equal(0, tiled == 0 ? 0 : attachments % tiled);
@@ -189,7 +199,7 @@ public sealed class MixedSampleTilesSceneTests(ITestOutputHelper output) : Scene
             var differ = Enumerable.Range(0, copies[image].Length / bytes)
                 .Where(texel => !Same(copies[image].AsSpan(texel * bytes, bytes), tiles[image].AsSpan(texel * bytes, bytes),
                     image < targets.Length ? targets[image] : default)).ToArray();
-            Assert.True(differ.Length == 0, $"target {image}, samples {1u << (int)samplesLog2}, blend {blend}: " +
+            Assert.True(differ.Length == 0, $"target {image}, samples {1u << (int)samplesLog2}, of which {1u << (int)overRasterize} count, blend {blend}: " +
                 $"{differ.Length} of {copies[image].Length / bytes} texels differ, first " +
                 string.Join(", ", differ.Take(6).Select(texel => $"({texel % Size},{texel / Size}) " +
                     (image < targets.Length ? $"held {Convert.ToHexString(before[image].AsSpan(texel * bytes, bytes))}, " : "") +

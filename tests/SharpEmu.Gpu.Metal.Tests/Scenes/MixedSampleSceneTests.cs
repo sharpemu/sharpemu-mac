@@ -28,7 +28,9 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
     private static SceneVertex[] Rect(float z, float r, float g, float b, float x0, float y0, float x1, float y1) =>
         SceneDraws.Quad(z, r, g, b, 1f, -1f + (2f * x0 / Size), 1f - (2f * y1 / Size), -1f + (2f * x1 / Size), 1f - (2f * y0 / Size));
 
-    private static SceneState State(ulong color, ulong depth, uint depthSamplesLog2, uint colorSamplesLog2 = 0, uint colorTile = 0)
+    // overRasterize: DB_EQAA.OVERRASTERIZATION_AMOUNT, the log2 of the samples whose coverage writes the one-sample colour.
+    private static SceneState State(ulong color, ulong depth, uint depthSamplesLog2, uint colorSamplesLog2 = 0, uint colorTile = 0,
+        uint overRasterize = 0)
     {
         var state = new SceneState(Size, Size)
             .ColorTarget(0, color, Size, Size, tileMode: colorTile, samplesLog2: colorSamplesLog2)
@@ -36,10 +38,11 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
         state.Context[Cx.DbZInfo] |= depthSamplesLog2 << 2;
         var raster = Math.Max(depthSamplesLog2, colorSamplesLog2);
         state.Context[Cx.PaScAaConfig] = raster | (raster << 4);
+        state.Context[Cx.DbEqaa] = overRasterize << 24;
         return state;
     }
 
-    private (uint[] First, uint[] Second, long ColorPasses, long DepthPasses) Run(bool temporaries)
+    private (uint[] First, uint[] Second, long ColorPasses, long DepthPasses) Run(bool temporaries, uint overRasterize = 0)
     {
         using var rig = CreateRig()!;
         rig.Host.MixedColorTemporaries = temporaries;
@@ -51,13 +54,13 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
         //   a full-width band ending 0.2 into row Row: only the samples above 0.2 of that row are covered;
         //   a band below whose right edge ends 0.6 into column Column: that column's left samples are covered, its
         //   centre too, its right samples not.
-        rig.DrawMesh(pm4, State(first, depth, 2).DepthControl(true, true, CompareFunc.Always), Rect(0.9f, 0, 0, 0, 0, 0, Size, Size));
-        rig.DrawMesh(pm4, State(first, depth, 2).DepthControl(true, true, CompareFunc.Less), Rect(0.5f, 1, 0, 0, 0, 0, Size, Row + 0.2f));
-        rig.DrawMesh(pm4, State(first, depth, 2).DepthControl(true, true, CompareFunc.Less),
+        rig.DrawMesh(pm4, State(first, depth, 2, overRasterize: overRasterize).DepthControl(true, true, CompareFunc.Always), Rect(0.9f, 0, 0, 0, 0, 0, Size, Size));
+        rig.DrawMesh(pm4, State(first, depth, 2, overRasterize: overRasterize).DepthControl(true, true, CompareFunc.Less), Rect(0.5f, 1, 0, 0, 0, 0, Size, Row + 0.2f));
+        rig.DrawMesh(pm4, State(first, depth, 2, overRasterize: overRasterize).DepthControl(true, true, CompareFunc.Less),
             Rect(0.5f, 1, 0, 0, 0, DepthRowsFrom, Column + 0.6f, Size));
         // Pass 2 (another colour target, the same depth): a green full-screen quad at 0.75 tested LESS, no depth write.
         // It shows per sample what depth pass 1 left.
-        rig.DrawMesh(pm4, State(second, depth, 2).DepthControl(true, false, CompareFunc.Less), Rect(0.75f, 0, 1, 0, 0, 0, Size, Size));
+        rig.DrawMesh(pm4, State(second, depth, 2, overRasterize: overRasterize).DepthControl(true, false, CompareFunc.Less), Rect(0.75f, 0, 1, 0, 0, 0, Size, Size));
         rig.Submit(pm4);
         Assert.Empty(rig.Fatals);
         return (rig.ReadImage<uint>(first, Size, Size), rig.ReadImage<uint>(second, Size, Size),
@@ -81,9 +84,13 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
     }
 
     // Metal's standard four-sample pattern, (0.375, 0.125) (0.875, 0.375) (0.125, 0.625) (0.625, 0.875): row Row has one
-    // sample above 0.2, column Column two left of 0.6.
-    [Fact]
-    public void OneSampleColourOverFourSampleDepthWritesEveryCoveredPixelAndKeepsDepthPerSample()
+    // sample above 0.2, sample 0, and column Column two left of 0.6, samples 0 and 2. Colour takes the coverage of sample 0
+    // alone or, over-rasterized, of the first two or of all four.
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    public void OneSampleColourOverFourSampleDepthTakesItsSamplesCoverageAndKeepsDepthPerSample(uint overRasterize)
     {
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
         {
@@ -91,30 +98,32 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
             return;
         }
 
-        var (first, second, colorPasses, depthPasses) = Run(temporaries: true);
+        var (first, second, colorPasses, depthPasses) = Run(temporaries: true, overRasterize);
         var errors = new List<string>();
         Expect(errors, first, "pass 1", (x, y) =>
             y <= Row || (y >= DepthRowsFrom && x <= Column) ? Red : Black);
-        // Pass 2 passes where any sample still holds the background: row Row's lower samples, column Column's right ones.
+        // Pass 2 shows where a sample that counts still holds the background: row Row's samples 1 to 3, column Column's 1 and 3.
         Expect(errors, second, "pass 2", (x, y) =>
-            y < Row || (y >= DepthRowsFrom && x < Column) ? Untouched : Green);
+            y < Row + (overRasterize == 0 ? 1 : 0) || (y >= DepthRowsFrom && x < Column + (overRasterize == 0 ? 1 : 0)) ? Untouched : Green);
         Assert.True(errors.Count == 0, string.Join('\n', errors));
         Assert.True(colorPasses >= 2, $"colour temporaries passes={colorPasses}");
         Assert.Equal(0, depthPasses);
     }
 
     // A pixel whose covered samples exclude sample 0 (a quad whose top edge is 0.2 into row Row covers samples 1-3 of that
-    // row, not sample 0 at y 0.125) is written for every colour format. The resolve compares each sample with the
+    // row, not sample 0 at y 0.125) keeps its colour, and is written for every colour format where more samples than sample 0
+    // count (DB_EQAA.OVERRASTERIZATION_AMOUNT). The resolve then compares each of them with the
     // framebuffer-fetched texel and writes the first that differs: for the one- and two-channel formats, sample 0 (left at
     // the target's value) compares equal only if the fetch and texture2d_ms::read fill the missing channels alike; if they
     // did not, row Row would keep the background. The target starts at the background's value, so this pass does not hit
     // the documented limit shared with upstream (two draws covering one pixel with different samples and colours resolve
     // to the lowest differing sample, not the later draw).
     [Theory]
-    [InlineData(10u, 0xFF0000FFu, 0xFF000000u)]
-    [InlineData(1u, 0xFFu, 0u)]
-    [InlineData(3u, 0x00FFu, 0u)]
-    public void APixelCoveredOnlyAtLaterSamplesIsWrittenForEveryChannelCount(uint format, uint red, uint black)
+    [InlineData(10u, 0xFF0000FFu, 0xFF000000u, 1u)]
+    [InlineData(1u, 0xFFu, 0u, 1u)]
+    [InlineData(3u, 0x00FFu, 0u, 1u)]
+    [InlineData(10u, 0xFF0000FFu, 0xFF000000u, 0u)]
+    public void APixelCoveredOnlyAtLaterSamplesIsWrittenWhereTheyCount(uint format, uint red, uint black, uint overRasterize)
     {
         if (Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") != "1")
         {
@@ -130,7 +139,7 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
         var depth = rig.Memory.Allocate(0x100000, 0x10000);
         SceneState Pass(CompareFunc compare)
         {
-            var state = State(color, depth, 2).DepthControl(true, true, compare);
+            var state = State(color, depth, 2, overRasterize: overRasterize).DepthControl(true, true, compare);
             state.ColorTarget(0, color, Size, Size, format: format, samplesLog2: 0);
             return state;
         }
@@ -152,7 +161,7 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
                     got |= (uint)raw[(int)(((y * Size) + x) * bytes) + b] << (8 * b);
                 }
 
-                var want = y >= Row ? red : black;
+                var want = y >= Row + (overRasterize == 0 ? 1 : 0) ? red : black;
                 if (got != want && errors.Count < 24 && (errors.Count == 0 || !errors[^1].Contains($",{y})")))
                 {
                     errors.Add($"format {format} ({x},{y}): got {SceneDraws.Hex(got)} want {SceneDraws.Hex(want)}");
@@ -229,8 +238,8 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
     }
 
     // Ghost of Tsushima's checkerboard G-buffer: one-sample colour in slot 0 beside the two-sample 32-bit target in slot 7
-    // that takes the object id (no export feeds it), over two-sample depth or none. The colour pixel is written when either
-    // sample is covered; the id target keeps the id of each sample. Sample 1 lies at y 0.25 and sample 0 at y 0.75, or at
+    // that takes the object id (no export feeds it), over two-sample depth or none. The colour pixel is written when sample 0
+    // is covered; the id target keeps the id of each sample. Sample 1 lies at y 0.25 and sample 0 at y 0.75, or at
     // the pixel centre over a depth target (CentreFirstDepthSample): a quad whose top edge is 0.4 into row Row covers sample
     // 0 of that row and not sample 1.
     [Theory]
@@ -326,7 +335,7 @@ public sealed class MixedSampleSceneTests(ITestOutputHelper output) : SceneTestB
 
         rig.Host.OneSampleMixedPasses = false;
         pm4 = new ScenePm4();
-        rig.DrawMesh(pm4, State(last, depth, 1).DepthControl(true, false, CompareFunc.Less), Rect(0.75f, 0, 1, 0, 0, 0, Size, Size));
+        rig.DrawMesh(pm4, State(last, depth, 1, overRasterize: 1).DepthControl(true, false, CompareFunc.Less), Rect(0.75f, 0, 1, 0, 0, 0, Size, Size));
         rig.Submit(pm4);
         Assert.Empty(rig.Fatals);
 

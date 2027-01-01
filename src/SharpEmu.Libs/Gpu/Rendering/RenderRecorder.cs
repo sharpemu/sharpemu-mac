@@ -412,6 +412,20 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
         }
 
+        // The previous draw into the same targets was rasterized at one sample over deeper depth; this one may not be.
+        if (state.ColorCount != 0 && state.Depth.HasTarget && kept.Rendering.Samples < state.Depth.Target.Target.Samples &&
+            !RenderExecutor.DropMixedSampleDepth && !StandsInForDepth(record.Context, in state))
+        {
+            return false;
+        }
+
+        // It was drawn through temporaries, of which other samples count for this one.
+        if (kept.Rendering.SubstitutedColorSamples != 0 &&
+            kept.Rendering.CoverageSamples != MixedSampleRules.CoverageSamples(record.Context, kept.Rendering.Samples))
+        {
+            return false;
+        }
+
         if (kept.Proofs != ReuseProof.None && VerifiesKeptTargets)
         {
             if (!VerifyAcquiredTargets(record, in state))
@@ -1386,7 +1400,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"colors={state.ColorCount} depth={state.Depth.HasTarget} extent={state.Rendering.Width}x{state.Rendering.Height} " +
                 $"ps=0x{(state.PixelActive ? pixelInput.StageRef.Program?.Hash ?? 0 : 0):X16} " +
                 $"ps.sampleInputs={(state.PixelActive && pixelInput.SampleShading)} " +
-                $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} " +
+                $"eqaa.psIterLog2={eqaa.PixelShaderIterationSamples} eqaa.maxAnchorLog2={eqaa.MaxAnchorSamples} eqaa.maskExportLog2={eqaa.MaskExportSamples} eqaa.overRasterizeLog2={eqaa.OverRasterizationSamples} " +
                 $"aa.samplesLog2={aa.SampleCountLog2} aa.exposedLog2={aa.ExposedSamplesLog2} " +
                 $"scModeCntl1=0x{context.ScanModeControl1:X8} psIterSample={(context.ScanModeControl1 >> 16) & 1} " +
                 $"spiPsInputEna=0x{context.ShaderInterface.PixelInputEnable:X8} spiBarycCntl=0x{context.ShaderInterface.BarycentricControl:X8} " +
@@ -1422,6 +1436,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $" eqaa.psIterSamplesLog2={context.EnhancedQualityAntialiasing.PixelShaderIterationSamples}" +
                 $" eqaa.maxAnchorLog2={context.EnhancedQualityAntialiasing.MaxAnchorSamples}" +
                 $" eqaa.staticAnchor={context.EnhancedQualityAntialiasing.StaticAnchorAssociations}" +
+                $" eqaa.overRasterizeLog2={context.EnhancedQualityAntialiasing.OverRasterizationSamples}" +
                 $" aa.samplesLog2={context.AntialiasingConfig.SampleCountLog2} aa.exposedLog2={context.AntialiasingConfig.ExposedSamplesLog2}" +
                 $" aa.maxDistance={context.AntialiasingConfig.MaxSampleDistance}" +
                 $" sampleLocs={string.Join(",", context.SampleLocations.Locations.Select(word => word.ToString("X8")))}" +
@@ -2401,6 +2416,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
     private static int _mixedSampleDepthWarned;
 
+    // Asked once a draw: the answer may depend on the pass that is open, which acquiring the targets can end.
+    private bool StandsInForDepth(ContextRegisters context, in DrawState state) =>
+        state.Depth.HasTarget && state.Depth.Target.Target.Samples > 1 &&
+        _host.SupportsMixedDepthSamples(state.Depth.Target.Target.Samples, MixedSampleRules.SameAtOneSample(context, in state));
+
     // Makes state.Rendering in place.
     private void AcquireAttachments(ContextRegisters context, ref DrawState state)
     {
@@ -2430,8 +2450,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         // A host with SupportsMixedDepthSamples (Metal) draws at the color's count and stands in for the depth target
         // itself, and drop-depth draws without the depth: neither goes through multisample temporaries, unless the color
         // attachments differ among themselves.
+        var standsInForDepth = StandsInForDepth(context, in state);
         var substitute = mixedColors || (state.ColorCount != 0 && state.Depth.HasTarget &&
-            !RenderExecutor.DropMixedSampleDepth && !_host.SupportsMixedDepthSamples(state.Depth.Target.Target.Samples) &&
+            !RenderExecutor.DropMixedSampleDepth && !standsInForDepth &&
             MixedSampleRules.NeedsSubstitution(_host.SupportsMixedAttachmentSamples, fewestSamples, rasterSamples));
         if (substitute)
         {
@@ -2553,7 +2574,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     DepthDone:
         var depthSamples = state.Depth.HasTarget ? state.Depth.Target.Target.Samples : 0;
         if (MixedSampleRules.ScopeSamples(fewestSamples, attachmentSamples, depthSamples, _host.SupportsMixedAttachmentSamples,
-                depthSamples != 0 && _host.SupportsMixedDepthSamples(depthSamples)) is not { } counts)
+                standsInForDepth) is not { } counts)
         {
             throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={depthSamples}.");
         }
@@ -2561,6 +2582,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         rendering.Samples = counts.Samples;
         rendering.ColorSamples = counts.ColorSamples;
         rendering.SubstitutedColorSamples = counts.SubstitutedColorSamples;
+        rendering.CoverageSamples = counts.SubstitutedColorSamples != 0 ? MixedSampleRules.CoverageSamples(context, counts.Samples) : 0;
         if (state.ColorCount == 0 && !state.Depth.HasTarget)
         {
             rendering.Width = _host.Limits.MaxFramebufferWidth;

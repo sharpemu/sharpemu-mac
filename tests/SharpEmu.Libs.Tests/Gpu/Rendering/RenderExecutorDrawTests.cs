@@ -191,7 +191,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Contains("acquire_color 0 100100000 image=2", _host.Calls);
     }
 
-    private const uint TargetStampBits =
+    internal const uint TargetStampBits =
         (1u << (int)RegisterStamp.ColorTargets) | (1u << (int)RegisterStamp.DepthTargets) | (1u << (int)RegisterStamp.ShaderInterface);
 
     // A material or program bind writes the target registers again with the values they held: the draw keeps the
