@@ -23,6 +23,10 @@ public static partial class Gen5MslTranslator
     //    LINEAR_SAMPLE are moved with derivatives: linear barycentrics are screen-linear, and perspective ones times
     //    [[position]].w (the interpolated 1/W) are too, so a first-order step is exact; the perspective weights are then
     //    renormalised.
+    //  - The host colours pixels whose sample 0 lies outside the triangle: its samples sit at other places than the guest's,
+    //    which may alternate from pixel to pixel. There the inputs are read a little beside it, where the triangle still
+    //    reaches, as an extrapolated one can leave the range of its vertices (a mask that ends at 0 turns negative). The
+    //    guest gives such a pixel to whatever lies there instead, so neither value is the guest's; inside, nothing moves.
     //
     // ShaderCompileRequest.PixelPerPixelSampleInputs (DrawSampleShading.Mixed): the draw shades once per pixel, so a
     // sample-rate input reads the pixel centre (sample_* qualifiers would make Metal shade per sample) and no sample id is read;
@@ -37,9 +41,15 @@ public static partial class Gen5MslTranslator
     /// <summary>Byte size of the block at <see cref="SampleOffsetsBufferIndex"/>.</summary>
     public const uint SampleOffsetsByteSize = 32;
 
+    // The barycentrics declared only to tell on which side of the triangle's edges sample 0 lies. The order of the vertices does
+    // not change that, so Gen5MslPixelVertexOrder passes over this one.
+    internal const string SampleZeroEdgeInput = "sharpemu_s0_edge";
+
     private sealed partial class CompilationContext
     {
         private const string SampleZeroOffset = "sharpemu_s0_offset";
+        // Where the barycentrics and the inputs are read: the offset, moved into the triangle.
+        private const string SampleZeroPoint = "sharpemu_s0_point";
         private const string SampleZeroOffsets = "sharpemu_s0_offsets";
         private const string SampleZeroLocalPrefix = "sharpemu_s0_";
         private const string SampleZeroPerspectiveField = "sharpemu_s0_bary_persp";
@@ -144,6 +154,10 @@ public static partial class Gen5MslTranslator
                 SampleZeroLinearBarycentrics || SampleZeroMovesPosition;
         }
 
+        // Any barycentrics the program declares serve; Metal accepts one such input, so one more is declared only without them.
+        private bool DeclaresSampleZeroEdgeInput => _perspectiveBarycentric is null && _linearBarycentric is null &&
+            TryFindSampleZeroInputs(out var owners, out var interpolants) && (owners.Length != 0 || interpolants.Length != 0);
+
         // The entry takes the offsets as draw state (SampleOffsetsBufferIndex).
         private bool ReadsSampleOffsets =>
             PixelSampleZero.TakesLocationsPerDraw(SampleZeroState) && TryFindSampleZeroInputs(out _, out _);
@@ -179,18 +193,23 @@ public static partial class Gen5MslTranslator
                 : $"    const float2 {SampleZeroOffset} = sharpemu_s0_quad == 3u ? {Offset(1, 1)} : " +
                     $"sharpemu_s0_quad == 2u ? {Offset(0, 1)} : sharpemu_s0_quad == 1u ? {Offset(1, 0)} : {Offset(0, 0)};");
 
+            if (owners.Length != 0 || interpolants.Length != 0 || SampleZeroPerspectiveBarycentrics || SampleZeroLinearBarycentrics)
+            {
+                EmitSampleZeroPoint(source);
+            }
+
             // interpolate_at_offset measures from the pixel's upper-left corner (MetalInterpolateAtOffsetProbeTests).
             foreach (var owner in owners)
             {
                 source.AppendLine($"    const float4 {SampleZeroLocalPrefix}attr{owner} = " +
-                    $"sharpemu_in.attr{owner}.interpolate_at_offset({SampleZeroOffset} + 0.5f);");
+                    $"sharpemu_in.attr{owner}.interpolate_at_offset({SampleZeroPoint} + 0.5f);");
             }
 
             foreach (var interpolant in interpolants)
             {
                 var field = InterpolantField(interpolant.Location, interpolant.Kind);
                 source.AppendLine($"    const float4 {SampleZeroLocalPrefix}{field} = " +
-                    $"sharpemu_in.{field}.interpolate_at_offset({SampleZeroOffset} + 0.5f);");
+                    $"sharpemu_in.{field}.interpolate_at_offset({SampleZeroPoint} + 0.5f);");
             }
 
             if (SampleZeroPerspectiveBarycentrics)
@@ -198,15 +217,52 @@ public static partial class Gen5MslTranslator
                 // Perspective weights times 1/W are screen-linear; step them and renormalise.
                 source.AppendLine($"    const float3 sharpemu_s0_persp_w = {PerspectiveBarycentricField} * sharpemu_in.sharpemu_frag_coord.w;");
                 source.AppendLine($"    float3 {SampleZeroPerspectiveField} = sharpemu_s0_persp_w + " +
-                    $"dfdx(sharpemu_s0_persp_w) * {SampleZeroOffset}.x + dfdy(sharpemu_s0_persp_w) * {SampleZeroOffset}.y;");
+                    $"dfdx(sharpemu_s0_persp_w) * {SampleZeroPoint}.x + dfdy(sharpemu_s0_persp_w) * {SampleZeroPoint}.y;");
                 source.AppendLine($"    {SampleZeroPerspectiveField} /= dot({SampleZeroPerspectiveField}, float3(1.0f));");
             }
 
             if (SampleZeroLinearBarycentrics)
             {
                 source.AppendLine($"    const float3 {SampleZeroLinearField} = {LinearBarycentricField} + " +
-                    $"dfdx({LinearBarycentricField}) * {SampleZeroOffset}.x + dfdy({LinearBarycentricField}) * {SampleZeroOffset}.y;");
+                    $"dfdx({LinearBarycentricField}) * {SampleZeroPoint}.x + dfdy({LinearBarycentricField}) * {SampleZeroPoint}.y;");
             }
+        }
+
+        // Moves the point into the triangle where sample 0 lies outside. With the centre inside it slides from sample 0 towards
+        // it, which ends on the edge in one step. The centre lies outside only where a pass of several samples covers the
+        // pixel by another one; there each edge the point is beyond pulls it back, twice for a corner. Helper pixels keep
+        // sample 0: they lie outside by nature, and the derivatives need the spacing.
+        private void EmitSampleZeroPoint(StringBuilder source)
+        {
+            // Weights that are linear on the screen: a factor common to the three does not change the sides.
+            var weights = _linearBarycentric is not null ? LinearBarycentricField
+                : _perspectiveBarycentric is not null ? $"{PerspectiveBarycentricField} * sharpemu_in.sharpemu_frag_coord.w"
+                : $"sharpemu_in.{SampleZeroEdgeInput}";
+            source.AppendLine($"    const float3 sharpemu_s0_centre = {weights};");
+            source.AppendLine("    const float3 sharpemu_s0_dx = dfdx(sharpemu_s0_centre);");
+            source.AppendLine("    const float3 sharpemu_s0_dy = dfdy(sharpemu_s0_centre);");
+            source.AppendLine($"    float2 {SampleZeroPoint} = {SampleZeroOffset};");
+            source.AppendLine($"    const float3 sharpemu_s0_side = sharpemu_s0_centre + sharpemu_s0_dx * {SampleZeroOffset}.x + " +
+                $"sharpemu_s0_dy * {SampleZeroOffset}.y;");
+            source.AppendLine("    if (any(sharpemu_s0_side < 0.0f) && !simd_is_helper_thread())");
+            source.AppendLine("    {");
+            source.AppendLine("        if (all(sharpemu_s0_centre >= 0.0f))");
+            source.AppendLine("        {");
+            source.AppendLine("            const float3 back = select(float3(0.0f), sharpemu_s0_side / (sharpemu_s0_side - sharpemu_s0_centre), " +
+                "sharpemu_s0_side < 0.0f);");
+            source.AppendLine($"            {SampleZeroPoint} *= 1.0f - max3(back.x, back.y, back.z);");
+            source.AppendLine("        }");
+            source.AppendLine("        else");
+            source.AppendLine("        {");
+            source.AppendLine("            for (uint edge = 0u; edge < 6u; ++edge)");
+            source.AppendLine("            {");
+            source.AppendLine("                const float2 slope = float2(sharpemu_s0_dx[edge % 3u], sharpemu_s0_dy[edge % 3u]);");
+            source.AppendLine($"                const float beyond = min(sharpemu_s0_centre[edge % 3u] + dot(slope, {SampleZeroPoint}), 0.0f);");
+            source.AppendLine($"                {SampleZeroPoint} -= slope * (beyond / max(dot(slope, slope), FLT_MIN));");
+            source.AppendLine("            }");
+            source.AppendLine($"            {SampleZeroPoint} = clamp({SampleZeroPoint}, float2(-0.5f), float2(0.4375f));");
+            source.AppendLine("        }");
+            source.AppendLine("    }");
         }
 
         // Offsets are multiples of 1/16, exact in decimal.

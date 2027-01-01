@@ -9,7 +9,8 @@ namespace SharpEmu.ShaderCompiler;
 // inputs do too when SPI_BARYC_CNTL.POS_FLOAT_LOCATION asks for the iterated sample. The host rasterizes the draw's own sample
 // count, usually one, at the pixel center and cannot vary sample locations per row, so the translated program moves its
 // interpolation point to that location instead. Coverage and depth stay at the pixel center: a triangle edge can differ by up to
-// 1/4 pixel from the guest's, an accepted limitation.
+// 1/4 pixel from the guest's, an accepted limitation. A pixel whose sample 0 lies beyond that edge must not take values from
+// there; the Metal translator reads them inside the triangle.
 //
 // The state is one value that identifies the program variant: the sample-0 location bytes of the four pixels of a 2x2 quad
 // (the programmed location depends on the pixel's position in the quad), and which inputs move. Zero means the pixel center. On

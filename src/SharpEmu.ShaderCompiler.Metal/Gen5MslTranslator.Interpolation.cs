@@ -499,6 +499,11 @@ public static partial class Gen5MslTranslator
                 source.AppendLine($"    float3 sharpemu_bary_linear [[barycentric_coord, {_linearBarycentric}]];");
             }
 
+            if (DeclaresSampleZeroEdgeInput)
+            {
+                source.AppendLine($"    float3 {SampleZeroEdgeInput} [[barycentric_coord, center_no_perspective]];");
+            }
+
             // FRONT_FACE and ANCILLARY are VGPRs the hardware fills for pixel shaders that
             // enable them; SAMPLE_COVERAGE is the pixel's coverage mask.
             var enabled = EnabledPixelInputs;

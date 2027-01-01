@@ -68,7 +68,10 @@ public sealed partial class Gen5MslPixelInputTests
         var shader = Compile(InterpolateAttributeZero, inputs, cntl: [0], supportsPerVertex: false,
             sampleZeroState: SampleZeroState(MixedLocations, inputs));
         Assert.Contains(declaration, shader.Source, StringComparison.Ordinal);
-        Assert.Contains("sharpemu_in.attr0.interpolate_at_offset(sharpemu_s0_offset + 0.5f)", shader.Source, StringComparison.Ordinal);
+        Assert.Contains("sharpemu_in.attr0.interpolate_at_offset(sharpemu_s0_point + 0.5f)", shader.Source, StringComparison.Ordinal);
+        // The barycentrics that tell where sample 0 lies outside the triangle do not make the program follow the vertex order.
+        Assert.Contains("float3 sharpemu_s0_edge [[barycentric_coord, center_no_perspective]];", shader.Source, StringComparison.Ordinal);
+        Assert.False(Gen5MslPixelVertexOrder.ReadsVertexOrder(shader));
         // X0Y0 = (-6, -2)/16, X1Y0 = (4, 5)/16, X0Y1 = (-8, 7)/16, X1Y1 = (7, -8)/16.
         Assert.Contains("sharpemu_s0_quad == 3u ? float2(0.4375f, -0.5f) : sharpemu_s0_quad == 2u ? float2(-0.5f, 0.4375f) : " +
             "sharpemu_s0_quad == 1u ? float2(0.25f, 0.3125f) : float2(-0.375f, -0.125f);", shader.Source, StringComparison.Ordinal);
@@ -123,6 +126,7 @@ public sealed partial class Gen5MslPixelInputTests
         Assert.Contains("as_type<uint>(sharpemu_in.sharpemu_frag_coord.x + sharpemu_s0_offset.x)", shader.Source, StringComparison.Ordinal);
         Assert.Contains("as_type<uint>(sharpemu_in.sharpemu_frag_coord.y + sharpemu_s0_offset.y)", shader.Source, StringComparison.Ordinal);
         Assert.DoesNotContain("interpolate_at_offset", shader.Source, StringComparison.Ordinal);
+        Assert.DoesNotContain("barycentric_coord", shader.Source, StringComparison.Ordinal);
         AssertCompiles(shader);
     }
 
@@ -138,6 +142,9 @@ public sealed partial class Gen5MslPixelInputTests
         Assert.Contains("v0 = as_type<uint>(sharpemu_s0_bary_persp.y);", shader.Source, StringComparison.Ordinal);
         Assert.Contains("v2 = as_type<uint>(sharpemu_s0_bary_linear.y);", shader.Source, StringComparison.Ordinal);
         Assert.Contains("[[barycentric_coord, center_perspective]]", shader.Source, StringComparison.Ordinal);
+        // Its own barycentrics tell the side of the edges, and it follows the vertex order as before.
+        Assert.DoesNotContain("sharpemu_s0_edge", shader.Source, StringComparison.Ordinal);
+        Assert.True(Gen5MslPixelVertexOrder.ReadsVertexOrder(shader));
         AssertCompiles(shader);
     }
 
