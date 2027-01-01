@@ -27,7 +27,7 @@ public interface IGuardedArguments
 // a dispatch joins the chain without a hazard barrier when it touches nothing an earlier member
 // wrote and writes nothing an earlier member touched. A host that records every barrier at once
 // resets the chain after each dispatch, so every dispatch with storage writes takes its barrier.
-internal sealed class DispatchChain : IGuardedArguments
+internal sealed partial class DispatchChain : IGuardedArguments
 {
     private const int MaxSpans = 1024;
     private const ulong IndirectArgumentBytes = 12;
@@ -174,6 +174,11 @@ internal sealed class DispatchChain : IGuardedArguments
     // nothing bounds (DeviceAddressBands.TryGetTail). One with a proven offset counts with its bands above instead.
     private readonly OverlapSpans _groupPointerTails = new();
     private readonly List<GuestSpan> _recordPointerTails = new();
+    private readonly List<DeviceAddressRange> _recordWide = new();
+
+    // The counters of the global data share among the group's spans: past every guest address.
+    private static readonly GuestSpan AppendCounters = new(1ul << 60, 1);
+    private bool _recordAppends;
     private readonly List<(ulong Start, ulong End)> _addressWindows = new();
     private readonly List<DeviceAddressBands.Entry> _addressBands = new();
 
@@ -227,6 +232,10 @@ internal sealed class DispatchChain : IGuardedArguments
         else
         {
             unknownBy = UnprovenReadsMeet();
+            if (unknownBy != UnknownAccess.None)
+            {
+                NoteFollowVerdict();
+            }
         }
 
         if (unknownBy != UnknownAccess.None)
@@ -462,6 +471,11 @@ internal sealed class DispatchChain : IGuardedArguments
             DispatchChainTally.NoteOverlapArena();
         }
 
+        if (_recordAppends && _groupAtomic.Meets(AppendCounters))
+        {
+            DispatchChainTally.NoteOverlapAppends();
+        }
+
         if (_recordHiddenReads && _groupWritten.Count != 0)
         {
             DispatchChainTally.NoteOverlapHiddenReads();
@@ -653,8 +667,8 @@ internal sealed class DispatchChain : IGuardedArguments
     // before its consumer starts. Repeats of one program take the same time each, so on the console the next one starts
     // while the one before still runs, and a guest that needed their order would have had to ask for it. That holds
     // whether their accesses are known or not, and a game whose buffers come from descriptor tables read in the shader
-    // (one title) has few known ones. Shared data the host keeps in memory, and arguments the group may have
-    // written, are the emulator's to order.
+    // (one title) has few known ones. Shared data the host keeps in memory (but for appends to its counters), and arguments the
+    // group may have written, are the emulator's to order.
     private bool RepeatsTheGroupsProgram() =>
         _recordProgram != 0 && _recordProgram == _groupProgram && _recordUnknown != UnknownAccess.SharedData &&
         (_recordIndirect.Size == 0 || (!_groupUnknown && !_groupWritten.Meets(_recordIndirect)));
@@ -716,6 +730,7 @@ internal sealed class DispatchChain : IGuardedArguments
         _groupUnprovenReaders = default;
         _groupUnknownProgram = 0;
         _groupUnprovenProgram = 0;
+        ResetFollowedGroup();
     }
 
     private void AddToGroup()
@@ -739,6 +754,7 @@ internal sealed class DispatchChain : IGuardedArguments
         _groupAddressed.Add(_recordAddressed, 0);
         _groupAddressedWritten.Add(_recordAddressedWritten, 0);
         _groupPointerTails.Add(_recordPointerTails, _recordProgram, _recordOutputs);
+        AddFollowedToGroup();
         _groupReadImages |= _recordReadsImages;
         _groupWroteImages |= _recordWritesImages;
         _groupIndirect |= _recordIndirect.Size != 0;
@@ -977,6 +993,8 @@ internal sealed class DispatchChain : IGuardedArguments
         _recordAddressed.Clear();
         _recordAddressedWritten.Clear();
         _recordPointerTails.Clear();
+        _recordWide.Clear();
+        _recordAppends = false;
         _recordConservative = false;
         _recordUnknown = UnknownAccess.None;
         _recordReadsImages = false;
@@ -989,6 +1007,8 @@ internal sealed class DispatchChain : IGuardedArguments
         _recordHeapArrays = 0;
         _recordUnprovenReads = false;
         _recordHiddenReads = false;
+        _recordFollowed.Clear();
+        _recordFollowKnown = false;
         _recordOutputs = 0;
         _recordReadsOutputs = false;
         _recordWritesRawBuffer = false;
@@ -1040,10 +1060,22 @@ internal sealed class DispatchChain : IGuardedArguments
         }
 
         // Consecutive dispatches of programs whose LDS is in device memory use the same slots (LocalDataShareSpill).
-        if (program.Bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null ||
-            program.Bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null)
+        var sharesCounters = program.Bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null;
+        if (program.Bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null ||
+            (sharesCounters && (LiveSwitches.OverlapAppends.Value == 0 || !OverlapAtomicsApart || !program.OnlyAppendsToGlobalDataShare)))
         {
             NoteUnknown(UnknownAccess.SharedData, unknownAccesses: true);
+        }
+        else if (sharesCounters)
+        {
+            // An append adds to its counter as a whole, whatever runs beside it, and gives the slots it took to its own wave
+            // alone. Which dispatch gets which is open on the console too when nothing keeps the two apart. So for the group
+            // the counters are a buffer both sides access by atomics; whoever reads or takes from them is unknown, as above.
+            _recordConservative = true;
+            _recordUnknownAccesses = true;
+            _recordUnknownWrites = true;
+            _recordAppends = true;
+            _groupRecordAtomic.Add(AppendCounters);
         }
 
         var buffers = resources.Buffers;
@@ -1179,6 +1211,7 @@ internal sealed class DispatchChain : IGuardedArguments
         var narrowed = DeviceAddressBands.TryNarrow(program, resources, TrackerLayout.SpaceBytes, _addressWindows, _addressBands);
         var ranges = resources.DeviceAddressRanges;
         var rangeCount = narrowed ? _addressBands.Count : ranges.Length;
+        var unplaced = false;
         for (var index = 0; index < rangeCount; index++)
         {
             var (range, band) = narrowed ? _addressBands[index] : new DeviceAddressBands.Entry(ranges[index], Band: false);
@@ -1188,7 +1221,7 @@ internal sealed class DispatchChain : IGuardedArguments
                 if (readsApart && !range.Written)
                 {
                     _recordConservative = true;
-                    _recordUnprovenReads = true;
+                    unplaced = true;
                 }
                 else
                 {
@@ -1200,6 +1233,12 @@ internal sealed class DispatchChain : IGuardedArguments
 
             var span = new GuestSpan(range.Base, range.Size);
             _recordRead.Add(span);
+            if (!band && DeviceAddressBands.IsWide(in range))
+            {
+                _recordWide.Add(range);
+                continue;
+            }
+
             _groupRecordTouched.Add(span);
             _groupRecordRead.Add(span);
             _recordAddressed.Add(span);
@@ -1223,11 +1262,38 @@ internal sealed class DispatchChain : IGuardedArguments
             {
                 _recordConservative = true;
                 _recordUnknownAccesses = true;
-                _recordUnprovenReads = true;
+                unplaced = true;
             }
             else
             {
                 NoteUnknown(UnknownAccess.Addresses, unknownAccesses: true);
+            }
+        }
+
+        // The textures and pointers of a program that reads the heap are not all in its plan's ranges and V#s.
+        var followed = false;
+        if (unplaced && !_recordUnprovenReads)
+        {
+            followed = !readsHeap && !_groupRecordUnknown && TryFollowReads(record, in stage);
+            _recordUnprovenReads = !followed;
+        }
+
+        // A read-only range as wide as the planner's cap stands for a pointer whose offset nothing bounds: it reads anywhere in
+        // its window, unless what it reads was found with the rest.
+        foreach (var range in _recordWide)
+        {
+            if (followed && !program.Plan!.DeviceAddressRanges[(int)range.Handle].Bounded)
+            {
+                continue;
+            }
+
+            var span = new GuestSpan(range.Base, range.Size);
+            _groupRecordTouched.Add(span);
+            _groupRecordRead.Add(span);
+            _recordAddressed.Add(span);
+            if (LiveSwitches.OverlapPointerWindow.Value != 0 && DeviceAddressBands.TryGetTail(program, in range, out var tail))
+            {
+                _recordPointerTails.Add(tail);
             }
         }
 
@@ -1547,6 +1613,11 @@ public static class DispatchChainTally
     /// <summary>A marked dispatch kept beside the group because both work in one and the same arena.</summary>
     internal static void NoteOverlapArena() => Interlocked.Increment(ref _overlapArena);
 
+    private static long _overlapAppends;
+
+    /// <summary>A marked dispatch kept beside the group although both append to counters of the global data share.</summary>
+    internal static void NoteOverlapAppends() => Interlocked.Increment(ref _overlapAppends);
+
     /// <summary>A marked dispatch kept beside buffer writes of another program although it reads through V#s it loads itself,
     /// which no check compares.</summary>
     internal static void NoteOverlapHiddenReads() => Interlocked.Increment(ref _overlapHiddenReads);
@@ -1624,6 +1695,52 @@ public static class DispatchChainTally
         return TakeOverlapCounts();
     }
 
+    private static long _followedReads;
+    private static long _followsRefused;
+    private static long _followedBytes;
+    private static long _followedTicks;
+    private static long _followsApart;
+    private static long _followsMeet;
+    private static long _followsChanged;
+    private static long _followsLooked;
+    private static long _followsDropped;
+    private static int _followChangesTold;
+
+    /// <summary>With verify: followed dispatches whose words were all compared after they had run, and ones that were not.</summary>
+    internal static void NoteFollowAudits(int looked, int dropped)
+    {
+        Interlocked.Add(ref _followsLooked, looked);
+        Interlocked.Add(ref _followsDropped, dropped);
+    }
+
+    /// <summary>The unplaced reads of one dispatch were followed, or could not be (DispatchChain.TryFollowReads).</summary>
+    internal static void NoteFollowedReads(bool known, int bytes, long ticks)
+    {
+        Interlocked.Increment(ref known ? ref _followedReads : ref _followsRefused);
+        Interlocked.Add(ref _followedBytes, bytes);
+        Interlocked.Add(ref _followedTicks, ticks);
+    }
+
+    /// <summary>With verify: an order given for unknown reads that the followed ones would have dropped, or kept.</summary>
+    internal static void NoteFollowVerdict(bool apart) => Interlocked.Increment(ref apart ? ref _followsApart : ref _followsMeet);
+
+    /// <summary>With verify: a word a dispatch's reads were followed through was another one once the dispatch had run.</summary>
+    internal static void NoteFollowChanged(ulong program, ulong address, uint word, uint now)
+    {
+        Interlocked.Increment(ref _followsChanged);
+        if (Interlocked.Increment(ref _followChangesTold) <= 16)
+        {
+            Console.Error.WriteLine(FormattableString.Invariant(
+                $"[GPU][OVERLAP] followed word changed: program=0x{program:X16} address=0x{address:X} recorded=0x{word:X8} now=0x{now:X8}"));
+        }
+    }
+
+    private static string TakeFollowedReads() =>
+        FormattableString.Invariant($" followed_reads=[resolved:{Interlocked.Exchange(ref _followedReads, 0)},refused:{Interlocked.Exchange(ref _followsRefused, 0)},") +
+        FormattableString.Invariant($"bytes:{Interlocked.Exchange(ref _followedBytes, 0)},us:{Interlocked.Exchange(ref _followedTicks, 0) * 1_000_000 / System.Diagnostics.Stopwatch.Frequency},") +
+        FormattableString.Invariant($"apart:{Interlocked.Exchange(ref _followsApart, 0)},meet:{Interlocked.Exchange(ref _followsMeet, 0)},changed:{Interlocked.Exchange(ref _followsChanged, 0)},") +
+        FormattableString.Invariant($"looked:{Interlocked.Exchange(ref _followsLooked, 0)},dropped:{Interlocked.Exchange(ref _followsDropped, 0)}]");
+
     private static string TakeOverlapCounts() =>
         FormattableString.Invariant($"overlap_ordered=[hazard:{Interlocked.Exchange(ref _overlapsOrderedHazard, 0)},unknown:{Interlocked.Exchange(ref _overlapsOrderedUnknown, 0)}] ") +
         FormattableString.Invariant($"overlap_by=[indirect:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.Indirect], 0)},raw:{Interlocked.Exchange(ref _overlapCauses[(int)OverlapCause.BufferReadAfterWrite], 0)},") +
@@ -1638,7 +1755,8 @@ public static class DispatchChainTally
         FormattableString.Invariant($"indirect_step:{Interlocked.Exchange(ref _overlapIndirectStep, 0)},indirect_step_heap:{Interlocked.Exchange(ref _overlapIndirectStepInHeap, 0)}] ") +
         FormattableString.Invariant($"unknown_by=[heap:{TakeUnknown(UnknownAccess.Heap)},calls:{TakeUnknown(UnknownAccess.Calls)},shared_data:{TakeUnknown(UnknownAccess.SharedData)},records:{TakeUnknown(UnknownAccess.Records)},") +
         FormattableString.Invariant($"addresses:{TakeUnknown(UnknownAccess.Addresses)},before:{TakeUnknown(UnknownAccess.Before)},spans:{TakeUnknown(UnknownAccess.Spans)},") +
-        FormattableString.Invariant($"reads:{TakeUnknown(UnknownAccess.Reads)},reads_before:{TakeUnknown(UnknownAccess.ReadsBefore)}]");
+        FormattableString.Invariant($"reads:{TakeUnknown(UnknownAccess.Reads)},reads_before:{TakeUnknown(UnknownAccess.ReadsBefore)}]") +
+        TakeFollowedReads() + FormattableString.Invariant($" appends_apart={Interlocked.Exchange(ref _overlapAppends, 0)}");
 
     public static string TakeReport() =>
         FormattableString.Invariant($"chain_open={Interlocked.Exchange(ref _decisions[(int)ChainDecision.Open], 0)} chain_start={Interlocked.Exchange(ref _decisions[(int)ChainDecision.Start], 0)} ") +

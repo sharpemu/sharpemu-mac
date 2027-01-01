@@ -4,6 +4,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using SharpEmu.HLE.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
 
 namespace SharpEmu.ShaderCompiler.Resources;
 
@@ -233,8 +234,47 @@ public static class DeviceAddressRangePlanner
             return true;
         }
 
+        if (!TryPlanCountedOffset(plan, offset!, out var loop, out reason))
+        {
+            return false;
+        }
+
+        table = new DeviceDescriptorTablePlan(
+            false, address.Operands[0], address.Operands[1], firstImmediate, null, loop.Base, loop.Stride,
+            loop.Initial, loop.Step, loop.Limit, loop.LimitInclusive, words);
+        return true;
+    }
+
+    /// <summary>
+    /// An offset that follows a counted loop: Base + index * Stride for index = Initial, Initial + Step, ... while the loop's
+    /// guard against Limit holds.
+    /// </summary>
+    internal sealed record CountedOffset(uint Base, uint Stride, uint Initial, uint Step, ScalarValue Limit, bool LimitInclusive)
+    {
+        // The rounds of the loop for this draw; false past MaxDescriptorTableEntries, or when the limit does not evaluate.
+        internal bool TryCount(RuntimeValueEvaluator evaluator, out ulong rounds)
+        {
+            rounds = 0;
+            if (!evaluator.Evaluate(Limit, out var limit))
+            {
+                return false;
+            }
+
+            var end = LimitInclusive ? (ulong)limit + 1 : limit;
+            rounds = end > Initial ? (end - Initial + Step - 1) / Step : 0;
+            return rounds <= MaxDescriptorTableEntries;
+        }
+
+        internal uint At(ulong round) => unchecked(Base + ((uint)(Initial + (round * Step)) * Stride));
+    }
+
+    internal static bool TryPlanCountedOffset(ShaderResourcePlan plan, ScalarValue offset, out CountedOffset loop, out string? reason)
+    {
+        loop = null!;
+        reason = null;
+
         // offset = base + (index << shift), or base + index * stride.
-        var term = offset!;
+        var term = offset;
         var baseOffset = 0u;
         if (term is { Kind: ScalarValueKind.Operation, Operation: ScalarOperation.IAdd32 })
         {
@@ -266,7 +306,7 @@ public static class DeviceAddressRangePlanner
         }
         else
         {
-            reason = $"offset is {term.Kind} {term.Operation}, not an index times a stride: {Describe(offset!, 0)}";
+            reason = $"offset is {term.Kind} {term.Operation}, not an index times a stride: {Describe(offset, 0)}";
             return false;
         }
 
@@ -285,9 +325,7 @@ public static class DeviceAddressRangePlanner
             return false;
         }
 
-        table = new DeviceDescriptorTablePlan(
-            false, address.Operands[0], address.Operands[1], firstImmediate, null, baseOffset, stride,
-            initial.ConstantU32, step, limit, inclusive, words);
+        loop = new CountedOffset(baseOffset, stride, initial.ConstantU32, step, limit, inclusive);
         return true;
     }
 
@@ -426,7 +464,7 @@ public static class DeviceAddressRangePlanner
     // A value every lane of every invocation of the draw computes alike: built only from user
     // data, the shader base, resource-table words, constants and memory read at such addresses.
     // A first lane, a select or a loop-carried phi can differ between invocations.
-    private static bool IsDrawUniform(ShaderResourcePlan plan, ScalarValue value, HashSet<ScalarValue> visiting)
+    internal static bool IsDrawUniform(ShaderResourcePlan plan, ScalarValue value, HashSet<ScalarValue> visiting)
     {
         if (value.Kind == ScalarValueKind.Phi)
         {
@@ -468,7 +506,7 @@ public static class DeviceAddressRangePlanner
     private static readonly bool FirstLaneActiveArms =
         Environment.GetEnvironmentVariable("SHARPEMU_FIRST_LANE_ACTIVE_ARMS") != "0";
 
-    private static bool TryEnumerateValues(
+    internal static bool TryEnumerateValues(
         ScalarValue value, HashSet<uint> values, HashSet<ScalarValue> visiting, ScalarValueGraph? graph = null,
         ScalarValue? active = null)
     {
@@ -736,19 +774,25 @@ public static class DeviceAddressRangePlanner
     // skips, as the shader drops the store.
     private static void AddDescriptorRange(ReadOnlySpan<ulong> words, List<DeviceAddressRange> ranges)
     {
-        var bufferBase = (words[0] | ((words[1] & 0xFFFFul) << 32)) & AddressMask;
-        var bufferStride = (uint)(words[1] >> 16) & 0x3FFFu;
-        var records = (ulong)(uint)words[2];
-        if ((words[1] & 0x8000_0000u) != 0 || (words[3] & (1u << 23)) != 0)
+        if (TryDescriptorSpan(words[0], words[1], words[2], words[3], out var span))
+        {
+            ranges.Add(new DeviceAddressRange((uint)ranges.Count, span.Address, span.Size, true, true));
+        }
+    }
+
+    internal static bool TryDescriptorSpan(ulong word0, ulong word1, ulong word2, ulong word3, out GuestSpan span)
+    {
+        var bufferBase = (word0 | ((word1 & 0xFFFFul) << 32)) & AddressMask;
+        var bufferStride = (uint)(word1 >> 16) & 0x3FFFu;
+        var records = (ulong)(uint)word2;
+        if ((word1 & 0x8000_0000u) != 0 || (word3 & (1u << 23)) != 0)
         {
             records = (records + 63) & ~63ul;
         }
 
         var size = records * Math.Max(bufferStride, 1u);
-        if (bufferBase != 0 && size != 0 && size <= AddressMask - bufferBase + 1)
-        {
-            ranges.Add(new DeviceAddressRange((uint)ranges.Count, bufferBase, size, true, true));
-        }
+        span = new GuestSpan(bufferBase, size);
+        return bufferBase != 0 && size != 0 && size <= AddressMask - bufferBase + 1;
     }
 
     private static readonly ThreadCounter BoundedEvaluations = new();
@@ -921,7 +965,7 @@ public static class DeviceAddressRangePlanner
 
     private static readonly (uint Low, uint High) FullRange = (0u, uint.MaxValue);
 
-    private static (long Low, long High)? OffsetInterval(ShaderResourcePlan plan, int memoryIndex)
+    internal static (long Low, long High)? OffsetInterval(ShaderResourcePlan plan, int memoryIndex)
     {
         var memory = plan.Memory[memoryIndex];
         var access = plan.Accesses[memoryIndex];

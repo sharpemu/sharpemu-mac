@@ -194,6 +194,38 @@ public class ShaderProgramInfo
         ConstantStoreValue is not null || ConstantFill is not null || BoundedFill is not null || ImageFill is not null ||
         BoundedCopy is not null || HtileMaskShader is not null || HtileMaskedFill is not null;
 
+    // Whether all the program does with the global data share is append to its counters: each ds_append adds to one as a whole
+    // and gives back what it held. Found once. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
+    internal bool OnlyAppendsToGlobalDataShare
+    {
+        get
+        {
+            var known = Volatile.Read(ref _onlyAppendsToGlobalDataShare);
+            if (known == 0)
+            {
+                known = 1;
+                for (var index = 0; Plan is { } plan && index < plan.Memory.Count; index++)
+                {
+                    if (plan.Memory[index].Kind == MemoryResourceKind.GlobalDataShare)
+                    {
+                        known = 2;
+                        if (plan.Memory[index].Opcode != "DsAppend")
+                        {
+                            known = 1;
+                            break;
+                        }
+                    }
+                }
+
+                Volatile.Write(ref _onlyAppendsToGlobalDataShare, known);
+            }
+
+            return known == 2;
+        }
+    }
+
+    private int _onlyAppendsToGlobalDataShare;
+
     // Whether the program reads buffers through V#s it loads itself (MemoryAccess.DeviceDescriptor), which no snapshot names;
     // found once. Internal, so not a part of the permutation's name (GraphicsPrewarmList).
     internal bool LoadsThroughOwnDescriptors

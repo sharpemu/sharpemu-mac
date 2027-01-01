@@ -545,6 +545,7 @@ public sealed partial class ShaderResourcePlan
         }
 
         plan.CallRecordCallees = CallRecordPlanner.Plan(plan);
+        plan.FollowedReads = FollowedReads.Plan(plan);
         plan.DeviceAddressReadsBounded = readsBounded && plan.CallRecordCallees.Count == 0;
         plan.DeviceAddressReadsWindowed = !plan.DeviceAddressReadsBounded && readsWindowed && plan.CallRecordCallees.Count == 0;
         plan.DeviceAddressWindowBytes = plan.DeviceAddressReadsWindowed ? windowBytes : 0;
@@ -679,6 +680,10 @@ public sealed partial class ShaderResourcePlan
     // Stores through V#s a counted loop selects from a table (DeviceAddressRangePlanner.PlanDescriptorTables),
     // bounded for each draw; and whether some other device-loaded-descriptor store was left unplanned.
     public IReadOnlyList<DeviceDescriptorTablePlan> DeviceDescriptorTables { get; private set; } = [];
+
+    /// <summary>The way to every read no range or bound buffer names; null when there is none or one cannot be followed.</summary>
+    public FollowedReads? FollowedReads { get; private set; }
+
     public bool UnplannedDeviceDescriptorWrites { get; private set; }
 
     public bool DeviceAddressReadsBounded { get; private set; }
