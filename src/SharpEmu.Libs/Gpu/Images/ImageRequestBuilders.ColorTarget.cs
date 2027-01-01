@@ -402,7 +402,11 @@ public static partial class ImageRequestBuilders
             if (levels == 1)
             {
                 mipSpans[0] = new TileLevelSpan { Size = (uint)size };
-                mipPadded[0] = new TilePaddedSize(pitch, height);
+                // The rows a layer's bytes hold, as a texture's layout states them: by the height it was drawn with, a layer of a
+                // sampled array was no part of that array unless the height filled its last blocks (FindMatchingArraySlice).
+                // Ghost of Tsushima draws two of ten 1920x2160 shadow masks a frame and then samples the array: the target and
+                // the array replaced each other every frame, with a writeback and an upload of all ten layers.
+                mipPadded[0] = new TilePaddedSize(pitch, samples == 1 ? (uint)(size / ((ulong)pitch * bytesPerElement)) : height);
             }
         }
         else

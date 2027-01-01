@@ -806,6 +806,63 @@ public sealed class TextureSceneTests(ITestOutputHelper output) : SceneTestBase(
         check.Done();
     }
 
+    // Two layers of a tiled array drawn and the array sampled, frame after frame. The height leaves the last blocks of a
+    // layer partly empty, so its layout holds more rows than the layer is drawn with: the target is a layer of the array all
+    // the same, and once both were seen no frame makes an image or moves a byte.
+    [Theory]
+    [InlineData(100u)]
+    [InlineData(128u)]
+    public void ALayerDrawnEveryFrameIsALayerOfTheSampledArray(uint height)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        const uint width = 128, layers = 10;
+        const ulong layerBytes = 0x10000;
+        var array = rig.Memory.Allocate(layers * layerBytes, 0x10000);
+        rig.Memory.Write(array, Enumerable.Repeat((byte)0x55, (int)(layers * layerBytes)).ToArray());
+        var texture = Descriptors.Texture(array, Rgba8, width, height, type: 13, tileMode: 27, depthOrLastLayer: layers - 1);
+        var check = new Check();
+        var settled = (Images: 0L, Uploads: 0L, Writebacks: 0L);
+        for (var frame = 0; frame < 5; frame++)
+        {
+            var pm4 = new ScenePm4();
+            float Red(uint layer) => ((frame * 20) + (layer * 100) + 20) / 255f;
+            for (var layer = 0u; layer < 2; layer++)
+            {
+                var state = new SceneState(width, height).ColorTarget(0, array, width, height, tileMode: 27);
+                state.Context[Cx.CbColor0View] = layer | (layer << 13);
+                rig.DrawMesh(pm4, state, SceneDraws.Quad(0.5f, Red(layer), 1, 0));
+            }
+
+            var draws = Enumerable.Range(0, 3).Select(layer => (Layer: layer,
+                Draw: Draw(rig, pm4, 16, 16, SampleArray, texture, Descriptors.Sampler(), UvQuad(16, 16, 0, 0, 16, 16, 0, 0, 1, 1, layer)))).ToArray();
+            rig.Submit(pm4);
+            foreach (var (layer, draw) in draws)
+            {
+                var image = Read(rig, draw);
+                var expected = layer < 2 ? new[] { Red((uint)layer), 1f, 0f, 1f } : Unpack(0x55555555);
+                for (var at = 0; at < 256; at++)
+                {
+                    check.Colour($"frame {frame} layer {layer} px({at % 16},{at / 16})", Pixel(image, 16, at % 16, at / 16), expected, 0.003f);
+                }
+            }
+
+            var counters = rig.Host.ImageCache.Counters;
+            // Each frame's three sampling draws have targets of their own, made and read back; nothing else is counted.
+            Output.WriteLine($"height={height} frame={frame} images={counters.Images - settled.Images} uploads={counters.Uploads - settled.Uploads} " +
+                $"writebacks={counters.Writebacks - settled.Writebacks}");
+            if (frame > 1)
+            {
+                Assert.Equal((3L, 3L), (counters.Images - settled.Images, counters.Writebacks - settled.Writebacks));
+                Assert.True(counters.Uploads - settled.Uploads <= 3, $"uploads={counters.Uploads - settled.Uploads}");
+            }
+
+            settled = (counters.Images, counters.Uploads, counters.Writebacks);
+        }
+
+        check.Done();
+    }
+
     [Fact]
     public void VolumeTextureRCoordinateSelectsThePointFilteredSlice()
     {
