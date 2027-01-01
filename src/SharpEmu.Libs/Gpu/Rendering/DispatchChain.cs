@@ -1093,10 +1093,18 @@ internal sealed partial class DispatchChain : IGuardedArguments
                 continue;
             }
 
-            if (descriptor.Footprint() is not { } footprint || footprint == 0)
+            if (descriptor.Footprint() is not { } footprint)
             {
-                // No records (a zero footprint): every access is out of range, so loads return zero and stores drop.
-                NoteUnknown(UnknownAccess.Records, unknownAccesses: descriptor.Footprint() is null);
+                NoteUnknown(UnknownAccess.Records, unknownAccesses: true);
+                continue;
+            }
+
+            if (footprint == 0)
+            {
+                // No records: every access is out of range, so loads return zero and stores drop. For the overlap group that is
+                // an access of no bytes, not one of unknown bytes: a skinning program that binds such a V# for each stream a
+                // mesh does not have was ordered after, and before, every other one.
+                _recordConservative = true;
                 continue;
             }
 
@@ -1530,8 +1538,8 @@ internal enum OverlapCause
 internal enum UnknownAccess
 {
     None,
-    // Its own: a bindless heap view, a run-time callee, shared data in memory, a buffer without records or of unbounded
-    // size, an address range that is not planned.
+    // Its own: a bindless heap view, a run-time callee, shared data in memory, a buffer of unbounded size, an address range
+    // that is not planned.
     Heap,
     Calls,
     SharedData,
