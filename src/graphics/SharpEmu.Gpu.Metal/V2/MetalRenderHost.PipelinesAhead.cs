@@ -45,6 +45,7 @@ internal sealed partial class MetalRenderHost
     private readonly long[] _aheadResults = new long[(int)PipelineAheadResult.Count];
     private long _aheadLookTicks;
     private long _pipelineWaitTicks;
+    private readonly PipelineWaitSplit _pipelineWaitsBy = new();
     private Task? _aheadAwaited;
     private long _aheadDeadline;
     private bool _aheadCutShort;
@@ -123,6 +124,7 @@ internal sealed partial class MetalRenderHost
     public void WaitForComputePipeline(ShaderProgram program, Task completion)
     {
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var asked = Compiler.StartedTicksOf(program.Id);
         if (LooksAhead)
         {
             _ = Compiler.StartNow(program.Id);
@@ -134,7 +136,7 @@ internal sealed partial class MetalRenderHost
             HostWindowPump.Wait(completion);
         }
 
-        _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        NotePipelineWait("compute", program, default, started, asked);
         SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? started : 0);
     }
 
@@ -237,6 +239,16 @@ internal sealed partial class MetalRenderHost
                 building.Set();
             }
         }
+    }
+
+    // One wait of the worker for a pipeline: a dispatch's, or a draw's with the reason it was not left out.
+    private void NotePipelineWait(string cause, in ShaderProgram first, in ShaderProgram second, long started, long asked)
+    {
+        var ticks = System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        _pipelineWaitTicks += ticks;
+        _pipelineWaitsBy.Add(
+            cause, ticks, asked == 0 ? 0 : started - asked,
+            first.IsValid ? LookupModule(first).Hash : 0, second.IsValid ? LookupModule(second).Hash : 0);
     }
 
     private double TakePipelineWaitMilliseconds()

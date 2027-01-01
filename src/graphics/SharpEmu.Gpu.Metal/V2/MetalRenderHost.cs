@@ -3684,6 +3684,8 @@ internal sealed partial class MetalRenderHost :
             // How long the worker waited for pipelines, graphics and compute (library_wait_ms is the same for libraries),
             // and the pipelines of queued draws it started meanwhile (MetalRenderHost.PipelinesAhead).
             $"pipeline_wait_ms={TakePipelineWaitMilliseconds().ToString("F1", culture)} " +
+            // Those waits by what was waited for (PipelineWaitSplit).
+            $"pipeline_wait_by=[{_pipelineWaitsBy.Take()}] " +
             $"pipelines_ahead=[{FormatPipelinesAheadCounters()}] " +
             $"async_compiles_inflight={PipelinesCompiling} " +
             // Garbage collections in the window and what they paused (MetalRenderHost.GcCounters.cs).

@@ -1015,12 +1015,13 @@ internal sealed partial class MetalRenderHost
         // A draw that could be left out may have started this compile; it is waited for
         // rather than built a second time.
         var waited = System.Diagnostics.Stopwatch.GetTimestamp();
+        var asked = _compiler?.StartedTicksOf(GraphicsCompileKey(description)) ?? 0;
         if (_compiler is not { } compiler || !compiler.TryWait(GraphicsCompileKey(description), out var built))
         {
             built = BuildGraphicsPipelineStates(description, onWorker: true);
         }
 
-        _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waited;
+        NotePipelineWait(_lastLeaveOutRefusal, description.VertexProgram, description.PixelInfo is null ? default : description.PixelProgram, waited, asked);
         SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? waited : 0);
         return RegisterGraphicsPipeline(description, built!);
     }
@@ -1088,6 +1089,7 @@ internal sealed partial class MetalRenderHost
         using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var key = GraphicsCompileKey(description);
+        var asked = Compiler.StartedTicksOf(key);
         if (!LooksAhead)
         {
             Compiler.WaitFor(key);
@@ -1097,7 +1099,7 @@ internal sealed partial class MetalRenderHost
             WaitLookingAhead(compiling);
         }
 
-        _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        NotePipelineWait(_lastLeaveOutRefusal, description.VertexProgram, description.PixelInfo is null ? default : description.PixelProgram, started, asked);
         SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? started : 0);
     }
 

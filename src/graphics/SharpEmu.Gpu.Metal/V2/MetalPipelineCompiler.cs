@@ -311,6 +311,9 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
         ((IAsyncResult)pending.Work).AsyncWaitHandle.WaitOne();
     }
 
+    /// <summary>When the compile pending for this key was asked for (a Stopwatch timestamp), or zero when none is.</summary>
+    public long StartedTicksOf(object key) => _pending.TryGetValue(key, out var pending) ? pending.StartedTicks : 0;
+
     // The finished result, if this caller removed it: one dropped as abandoned meanwhile was
     // released and is not handed out.
     private bool TryTakeFinished(object key, Pending pending, out Result? result)
