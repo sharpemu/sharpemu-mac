@@ -48,6 +48,10 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
     private static uint[] DoubleSample() =>
         [.. Sample[..31], Sample[29], Sample[30], .. Patch(Sample, (33, 0xBF89FFF1))[31..]];
 
+    // The sample of a table whose T#s lie 16 bytes into their 32-byte steps, the 16 added to the key: s_addk_i32 s100, 0x10
+    // after the waterfall's shift, the loop's s_cbranch_execnz moved back a word (-14).
+    private static uint[] AddedOffsetSample() => [.. Sample[..25], 0xB7E40010, .. Patch(Sample, (33, 0xBF89FFF2))[25..]];
+
     private static uint[] Patch(uint[] words, params (int Index, uint Word)[] patches)
     {
         var patched = words.ToArray();
@@ -306,14 +310,16 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
     // Record e holds texture (e * 37) % 64, except every seventh, whose element is null; keys past the view read the null
     // element. Every read element is marked, and nothing else; also when the block reads each record twice and marks it
     // once (ARecordReadTwiceInABlockIsMarkedOnce).
+    // So it is when the program adds the descriptor's offset in a record to its key (AddedOffsetSample).
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void EveryLaneReadsTheElementOfItsRecordAndMarksIt(bool twice)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void EveryLaneReadsTheElementOfItsRecordAndMarksIt(bool twice, bool addedOffset)
     {
         if (!DeviceGate()) return;
 
-        var request = Request(twice ? DoubleSample() : Sample, bindlessHeap: true, out var snapshot);
+        var request = Request(twice ? DoubleSample() : addedOffset ? AddedOffsetSample() : Sample, bindlessHeap: true, out var snapshot);
         var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
         Assert.Equal(BindlessHeap.VolumeLayerSlot, slot);
         var textures = Enumerable.Range(0, 64)

@@ -307,11 +307,11 @@ public sealed partial class ShaderResourcePlan
     public IReadOnlyList<HeapRecordAccess> HeapRecords { get; private set; } = [];
     public IReadOnlyList<HeapRecordSource> HeapRecordSources { get; private set; } = [];
 
-    // The heap view a heap record access reads: its heap V#, descriptor kind and immediate offset.
+    // The heap view a heap record access reads: its heap V#, descriptor kind and the descriptor's offset in a record.
     public HeapRecordSource HeapRecordSourceOf(HeapRecordAccess record)
     {
         var heap = DescriptorSources[(int)record.Source].Heap!;
-        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.Immediate, heap.R128, heap.PointeeOffset);
+        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.FieldImmediate, heap.R128, heap.PointeeOffset);
     }
 
     // That view's number among HeapRecordSources.

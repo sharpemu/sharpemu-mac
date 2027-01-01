@@ -152,6 +152,13 @@ public sealed record HeapRecordSelector(uint HeapSource, int KeyMemoryIndex, uin
     // When set, the record's field at Immediate is a 64-bit pointer and the descriptor lies this many bytes from its target
     // (the signed immediate of the scalar load that reads it).
     public int? PointeeOffset { get; init; }
+
+    // What the program added to the key itself, in the scalar register the load takes its offset from. The key the shader
+    // keeps holds it already, so only the view needs to know it.
+    public uint KeyOffset { get; init; }
+
+    // Where the field is from the start of a record, whichever way the program added it up: the offset its view is made for.
+    public uint FieldImmediate => unchecked(Immediate + KeyOffset);
 }
 
 // One image access whose image or sampler is a heap record.
@@ -319,8 +326,15 @@ public readonly record struct HeapView(uint First, uint Stride, uint FieldOffset
     {
         var fieldBytes = heap.FieldBytes;
         return heap.Stride <= fieldBytes
-            ? new HeapView(first, fieldBytes, heap.Immediate % fieldBytes, records)
-            : new HeapView(first, heap.Stride, heap.Immediate % heap.Stride, records);
+            ? new HeapView(first, fieldBytes, OffsetInStep(heap.Immediate, fieldBytes), records)
+            : new HeapView(first, heap.Stride, OffsetInStep(heap.Immediate, heap.Stride), records);
+    }
+
+    // An immediate can be negative, two's complement, where the program subtracts from its key ((i - 1) * stride).
+    private static uint OffsetInStep(uint immediate, uint step)
+    {
+        var rest = (int)immediate % (int)step;
+        return (uint)(rest < 0 ? rest + (int)step : rest);
     }
 
     // The guest address of the descriptor a record of the heap holds for this view.

@@ -1910,8 +1910,8 @@ public sealed partial class ResourceTracker
         }
 
         // The immediate of the descriptor's s_load is signed: a descriptor can lie before the pointer's target.
-        AddHeapRecord(handle, sampler, pc, heapSource, keyMemoryIndex, first.Offset, width, memoryIndices, reads, suppress, r128,
-            unchecked((int?)pointee));
+        AddHeapRecord(handle, sampler, pc, heapSource, keyMemoryIndex, first.Offset, AddedConstants(offset), width, memoryIndices, reads,
+            suppress, r128, unchecked((int?)pointee));
     }
 
     // A T# table read through a 64-bit address (s_load from user data) rather than a V#: the address and the table's
@@ -1967,7 +1967,8 @@ public sealed partial class ResourceTracker
 
         // The initial view holds the records up to the one the immediate names; the shader reports the records it reads past
         // that (BindlessHeap.RequestWords) and the host grows the view for the draws that follow.
-        var bytes = ((ulong)first.Offset / BindlessHeap.ImageRecordBytes + 1) * BindlessHeap.ImageRecordBytes;
+        var keyOffset = AddedConstants(offset);
+        var bytes = ((ulong)Math.Max(unchecked((int)(first.Offset + keyOffset)), 0) / BindlessHeap.ImageRecordBytes + 1) * BindlessHeap.ImageRecordBytes;
         var heapView = new DescriptorSource
         {
             Dwords = [address[0]!, address[1]!, _graph.Constant((uint)Math.Min(bytes, uint.MaxValue)), _graph.Constant(0u)],
@@ -1977,12 +1978,27 @@ public sealed partial class ResourceTracker
             return;
         }
 
-        AddHeapRecord(handle, sampler: false, pc, InternSource(heapView), memoryIndices[0], first.Offset, width, memoryIndices, reads, suppress,
-            r128, pointee: null);
+        AddHeapRecord(handle, sampler: false, pc, InternSource(heapView), memoryIndices[0], first.Offset, keyOffset, width, memoryIndices, reads,
+            suppress, r128, pointee: null);
     }
 
-    private void AddHeapRecord(ScalarValue handle, bool sampler, uint pc, uint heapSource, int keyMemoryIndex, uint immediate, int width,
-        int[] memoryIndices, ScalarValue[] reads, bool suppress, bool r128, int? pointee)
+    // The constants a heap read's dynamic offset adds to its key. A program puts a field's offset in a record there as well
+    // as in the load's immediate: Ghost of Tsushima's terrain reads the T#s at +0x40, +0x80 and +0xA0 of a 340-byte material
+    // through s_add_i32 and s_addk_i32 on the offset register, each load's immediate zero. Left in the key, the view held
+    // each record's first T# only, and the other three read as null textures.
+    private uint AddedConstants(ScalarValue offset)
+    {
+        var added = 0u;
+        for (var (core, constant) = SplitAddedConstant(Invariant(offset)); constant != 0; (core, constant) = SplitAddedConstant(Invariant(core)))
+        {
+            added = unchecked(added + constant);
+        }
+
+        return added;
+    }
+
+    private void AddHeapRecord(ScalarValue handle, bool sampler, uint pc, uint heapSource, int keyMemoryIndex, uint immediate, uint keyOffset,
+        int width, int[] memoryIndices, ScalarValue[] reads, bool suppress, bool r128, int? pointee)
     {
         var instruction = _graph.Program.Instructions.FirstOrDefault(candidate => candidate.Pc == pc);
         var source = InternSource(new DescriptorSource
@@ -1991,6 +2007,7 @@ public sealed partial class ResourceTracker
             Heap = new HeapRecordSelector(heapSource, keyMemoryIndex, immediate, (uint)width * sizeof(uint))
             {
                 PointeeOffset = pointee,
+                KeyOffset = keyOffset,
                 Cube = !sampler && instruction?.Control is Gen5ImageControl { Dimension: 3 },
                 R128 = r128,
             },
