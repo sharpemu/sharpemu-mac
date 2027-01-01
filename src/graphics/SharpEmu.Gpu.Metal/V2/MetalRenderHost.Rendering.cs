@@ -988,7 +988,8 @@ internal sealed partial class MetalRenderHost
         // An attachment still waiting for its upload was not the open pass's target when
         // that pass began, so the pass cannot be continued: it is resolved below instead.
         var keepsPass = !foldedClear && _pendingClears.Count == 0 && !_imageCache.HasDeferredRefreshes &&
-            !SamplesFoldedDepthClear(in state) && !(classicPass && _renderEncoder.IsMetal4);
+            !SamplesFoldedDepthClear(in state) && !(classicPass && _renderEncoder.IsMetal4) &&
+            !((_keptColors.Count != 0 || _mixedStale != 0) && DrawReadsKeptColor());
         var continues = keepsPass && scratchMask == _passScratchMask && CanContinuePass(in state);
         if (continues && _openUnion is not null)
         {
@@ -1096,6 +1097,7 @@ internal sealed partial class MetalRenderHost
         }
 
         ResolveDeferredRefreshes(in opening);
+        LandKeptColorsForPass(in opening);
         var commandBuffer = EnsureCommandBuffer();
         // A depth target with more samples than the pass rasterises with is drawn through a
         // one-sample proxy (MetalRenderHost.MixedSampleDepth), filled before the pass begins.
@@ -1546,6 +1548,7 @@ internal sealed partial class MetalRenderHost
         // the dispatch sees ends an open compute encoder and this opens another.
         if (materializeClears)
         {
+            LandKeptColorsForCompute();
             MaterializePendingClearsForCompute();
         }
 
@@ -3502,9 +3505,14 @@ internal sealed partial class MetalRenderHost
         MaterializePendingClearsOf(new ReadOnlySpan<nint>(_usedResources, 0, _usedResourceCount));
     }
 
-    // Whether a clear still waiting for its pass is of this texture or what it views.
+    // Whether a clear still waiting for its pass, or colour still in a mixed-sample temporary, is of this texture or what it views.
     private bool PendingClearTouches(nint texture)
     {
+        if (OwedKeptColor(texture))
+        {
+            return true;
+        }
+
         if (_pendingClears.Count == 0)
         {
             return false;

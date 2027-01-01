@@ -166,7 +166,7 @@ internal sealed partial class MetalRenderHost
 
     private nint _mixedColorLibrary;
     private readonly Dictionary<(ulong Format, uint Samples, string Function), nint> _mixedColorPipelines = [];
-    private readonly Dictionary<(int Index, ulong Format, uint Width, uint Height, uint Layers, uint Samples), nint> _mixedColorTemporaries = [];
+    private readonly Dictionary<(int Index, int Other, ulong Format, uint Width, uint Height, uint Layers, uint Samples), nint> _mixedColorTemporaries = [];
 
     // The open pass's substitution: per colour attachment, the real texture and where it is attached, and the temporary.
     private int _mixedColorCount;
@@ -216,7 +216,9 @@ internal sealed partial class MetalRenderHost
         _mixedColorCount = 0;
         _mixedColorTargets = false;
         (_mixedTiled, _mixedTileFills, _mixedTileResolves, _mixedTilesUndrawn) = (0, 0, 0, false);
+        (_mixedKept, _mixedContinued, _mixedStale, _mixedWritten) = (0, 0, 0, 0);
         var samples = opening.Samples;
+        _mixedColorCoverage = Math.Clamp(opening.CoverageSamples, 1u, Math.Max(samples, 1));
         if (samples is not (2 or 4 or 8))
         {
             throw Fatal($"A mixed-sample pass rasterises with {samples} samples: its colour cannot be drawn through temporaries.");
@@ -260,9 +262,24 @@ internal sealed partial class MetalRenderHost
                 throw Fatal($"A mixed-sample pass attaches slice {slice} x{layers} of a 2D colour texture: attachment={index}.");
             }
 
-            var temporary = MixedColorTemporary(index, format, opening.Width, opening.Height, layers, samples);
             var clears = attachment.IsClear || (index < MaxColorAttachments && _overrideClear[index]);
-            if (clears)
+            var tiled = TakeMixedColorTiles(index, real, format, level, layers, opening.Width, opening.Height, clears);
+            var keeps = tiled && MayKeepMixedColor(real);
+            var temporary = TakeKeptColor(index, format, samples, opening.Width, opening.Height, keeps, clears);
+            if (temporary != 0)
+            {
+                _mixedTileFills &= ~(1u << index);
+            }
+            else
+            {
+                temporary = MixedColorTemporary(index, format, opening.Width, opening.Height, layers, samples);
+            }
+
+            var writes = !keeps || KeptColorChecks == KeptColorCheck.Verify;
+            _mixedKept |= keeps ? 1u << index : 0;
+            _mixedWritten |= tiled && writes ? 1u << index : 0;
+            _mixedStale |= !writes && (clears || (_mixedContinued & (1u << index)) != 0) ? 1u << index : 0;
+            if (clears && writes)
             {
                 // The clear lands in the real texel first: an uncovered texel ends the pass as the clear value, and
                 // the end compares every sample with it.
@@ -273,7 +290,6 @@ internal sealed partial class MetalRenderHost
                 }
             }
 
-            var tiled = TakeMixedColorTiles(index, real, format, level, layers, opening.Width, opening.Height, clears);
             for (var layer = 0u; layer < layers && !tiled; layer++)
             {
                 EncodeMixedColorBroadcast(commandBuffer, real, type == Mtl.TextureType2DArray, format, level, slice + layer,
@@ -289,7 +305,6 @@ internal sealed partial class MetalRenderHost
 
         _mixedColorCount = (int)opening.ColorAttachmentCount;
         _mixedColorSamples = samples;
-        _mixedColorCoverage = Math.Clamp(opening.CoverageSamples, 1u, samples);
         _mixedColorLayers = layers;
         _mixedColorWidth = opening.Width;
         _mixedColorHeight = opening.Height;
@@ -313,6 +328,7 @@ internal sealed partial class MetalRenderHost
 
         var commandBuffer = EnsureCommandBuffer();
         CopyStoredMixedColor(commandBuffer);
+        NoteKeptColors();
         for (var index = 0; index < _mixedColorCount; index++)
         {
             if (_mixedColorTemporary[index] == 0)
@@ -335,10 +351,16 @@ internal sealed partial class MetalRenderHost
 
     private nint MixedColorTemporary(int index, ulong format, uint width, uint height, uint layers, uint samples)
     {
-        var key = (index, format, width, height, layers, samples);
-        if (_mixedColorTemporaries.TryGetValue(key, out var existing))
+        // Another one where the first holds a target's colour (MetalRenderHost.MixedSampleKeep).
+        var key = (index, 0, format, width, height, layers, samples);
+        while (_mixedColorTemporaries.TryGetValue(key, out var existing))
         {
-            return existing;
+            if (!HoldsMixedColor(existing, opened: index))
+            {
+                return existing;
+            }
+
+            key.Item2++;
         }
 
         var descriptor = MetalNative.Send(

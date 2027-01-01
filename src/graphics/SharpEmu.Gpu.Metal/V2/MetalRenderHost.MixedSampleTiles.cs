@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using SharpEmu.Libs.Gpu.Rendering;
 
@@ -26,7 +27,9 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// A pass that ends without a draw fills, settles, stores and copies nothing: its real textures already hold what it leaves.
 ///
 /// A pass that is cut settles and stores, and the pass that goes on fills from the real texture, as with the copies: what is
-/// carried over is the one-sample target, depth and any target that holds the pass's sample count itself.
+/// carried over is the one-sample target, depth and any target that holds the pass's sample count itself. Where sample 0 is
+/// the value the pass leaves the target in its temporary instead, and the next one goes on from there
+/// (MetalRenderHost.MixedSampleKeep).
 ///
 /// The temporaries keep their memory. Tiles go there when a pass has more geometry than the GPU's parameter buffer holds and
 /// is rendered in parts; the real texture is written at the pass's end only, so settle still reads what fill read.
@@ -109,6 +112,11 @@ internal sealed partial class MetalRenderHost
         {
             MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionDontCare);
         }
+        else if ((_mixedContinued & (1u << index)) != 0)
+        {
+            // Holds the target already (MetalRenderHost.MixedSampleKeep).
+            MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionLoad);
+        }
 
         // Named at the end, when it is known whether anything was drawn.
         MetalV2Native.SendVoidValue(slot, SelSetStoreAction, Mtl.StoreActionUnknown);
@@ -147,7 +155,13 @@ internal sealed partial class MetalRenderHost
             return;
         }
 
-        var settles = _mixedColorCoverage == 1 ? _mixedTileResolves : _mixedTiled;
+        if (_mixedTilesUndrawn)
+        {
+            // Nothing to keep but what the pass loaded or cleared.
+            _mixedKept &= ~_mixedTileFills;
+        }
+
+        var settles = _mixedColorCoverage == 1 ? _mixedTileResolves & _mixedWritten : _mixedWritten;
         if (!_mixedTilesUndrawn && settles != 0)
         {
             DispatchMixedColorTiles(settle: true, settles);
@@ -157,9 +171,10 @@ internal sealed partial class MetalRenderHost
         {
             if (CopiesInTiles(index))
             {
+                var (keeps, resolves) = ((_mixedKept & (1u << index)) != 0, ResolvesTiles(index) && (_mixedWritten & (1u << index)) != 0);
                 _renderEncoder.SetColorStoreAction(
-                    _mixedTilesUndrawn ? Mtl.StoreActionDontCare :
-                    ResolvesTiles(index) ? Mtl.StoreActionMultisampleResolve : Mtl.StoreActionStore, (nuint)index);
+                    _mixedTilesUndrawn ? (keeps ? Mtl.StoreActionStore : Mtl.StoreActionDontCare) :
+                    !resolves ? Mtl.StoreActionStore : keeps ? StoreActionStoreAndMultisampleResolve : Mtl.StoreActionMultisampleResolve, (nuint)index);
             }
         }
     }
@@ -286,41 +301,49 @@ internal sealed partial class MetalRenderHost
     /// <summary>After the pass: sample 0 of every settled target Metal does not resolve, in one encoder.</summary>
     private void CopyStoredMixedColor(MetalCommandBuffer commandBuffer)
     {
-        var stored = _mixedTiled & ~_mixedTileResolves;
+        var stored = _mixedWritten & ~_mixedTileResolves;
         if (stored == 0 || _mixedTilesUndrawn)
         {
             return;
         }
 
+        var copies = new List<KeptColor>(MaxColorAttachments);
+        for (var index = 0; index < _mixedColorCount; index++)
+        {
+            if ((stored & (1u << index)) != 0)
+            {
+                copies.Add(new KeptColor(_mixedColorReal[index], _mixedColorLevel[index], _mixedColorSlice[index], 0, 0, 0,
+                    _mixedColorTemporary[index], _mixedColorFormat[index], _mixedColorSamples, _mixedColorWidth, _mixedColorHeight, false));
+            }
+        }
+
+        EncodeStoredMixedColor(commandBuffer, CollectionsMarshal.AsSpan(copies), "mixed-sample colour stored");
+    }
+
+    // Sample 0 of each temporary into its real texture: all of one size, at most as many as a pass has attachments.
+    private void EncodeStoredMixedColor(MetalCommandBuffer commandBuffer, ReadOnlySpan<KeptColor> copies, string label)
+    {
         UInt128 formats = 0;
         var descriptor = NewMixedColorPass(out _);
         try
         {
             var colors = MetalNative.Send(descriptor, SelColorAttachments);
-            for (var index = 0; index < _mixedColorCount; index++)
+            for (var index = 0; index < copies.Length; index++)
             {
-                if ((stored & (1u << index)) == 0)
-                {
-                    continue;
-                }
-
-                formats |= (UInt128)_mixedColorFormat[index] << (16 * index);
+                formats |= (UInt128)copies[index].Format << (16 * index);
                 var slot = MetalNative.SendAtIndex(colors, SelObjectAtIndex, (nuint)index);
-                MetalNative.SendVoid(slot, SelSetTexture, _mixedColorReal[index]);
-                MetalV2Native.SendVoidValue(slot, SelSetLevel, _mixedColorLevel[index]);
-                MetalV2Native.SendVoidValue(slot, SelSetSlice, _mixedColorSlice[index]);
+                MetalNative.SendVoid(slot, SelSetTexture, copies[index].View);
+                MetalV2Native.SendVoidValue(slot, SelSetLevel, copies[index].Level);
+                MetalV2Native.SendVoidValue(slot, SelSetSlice, copies[index].Slice);
                 MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionDontCare);
                 MetalV2Native.SendVoidValue(slot, SelSetStoreAction, Mtl.StoreActionStore);
             }
 
-            var encoder = OpenMixedColorEncoder(commandBuffer, descriptor, "mixed-sample colour stored");
+            var encoder = OpenMixedColorEncoder(commandBuffer, descriptor, label);
             encoder.SetRenderPipelineState(MixedStoredPipeline(formats));
-            for (var index = 0; index < _mixedColorCount; index++)
+            for (var index = 0; index < copies.Length; index++)
             {
-                if ((stored & (1u << index)) != 0)
-                {
-                    encoder.SetTexture(MetalStage.Fragment, _mixedColorTemporary[index], (nuint)index);
-                }
+                encoder.SetTexture(MetalStage.Fragment, copies[index].Temporary, (nuint)index);
             }
 
             encoder.Draw(Mtl.PrimitiveTriangle, 0, 3);
