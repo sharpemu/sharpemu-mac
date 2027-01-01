@@ -277,6 +277,10 @@ internal static class Program
         {
             return Derivation.Static(dir, Arg);
         }
+        else if (mode == "guessmatch")
+        {
+            return GuessMatch.Run(dir, Arg);
+        }
         else if (mode == "computematch")
         {
             return ComputeMatch.Run(dir, Arg);

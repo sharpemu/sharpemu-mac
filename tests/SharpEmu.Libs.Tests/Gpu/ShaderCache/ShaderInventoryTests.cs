@@ -187,6 +187,91 @@ public sealed class ShaderInventoryTests : IDisposable
             planner.Plan(static _ => false).Select(static job => (job.Program, job.Drawn)).Order());
     }
 
+    private const uint PerspectiveSample = 1u;
+    private const uint PerspectiveCenter = 2u;
+
+    // How a pixel program reads its "@ sample" inputs is the draw's: a guess takes it from the draw whose state it takes, and
+    // which of its own inputs that moves from its own registers.
+    [Theory]
+    // The drawn program reads sample 0 itself.
+    [InlineData(PerspectiveSample, false, PixelSampleZero.BarycentricsFlag | PixelSampleZero.PerDrawFlag, true)]
+    [InlineData(PerspectiveSample, true, PixelSampleZero.BarycentricsFlag | PixelSampleZero.PerDrawFlag, true)]
+    // It reads no input there, into fewer color than depth samples.
+    [InlineData(PerspectiveCenter, true, 0ul, true)]
+    // It would show it, and does not: shaded per sample.
+    [InlineData(PerspectiveSample, true, 0ul, false)]
+    [InlineData(PerspectiveCenter, false, 0ul, false)]
+    public void AGuessReadsItsSampleInputsWhereTheDrawItLearnedFromDoes(uint drawnInputs, bool mixed, ulong drawnState, bool atSampleZero)
+    {
+        var planner = Guess(PerspectiveSample, drawnInputs, mixed, drawnState, perDraw: true, out var options);
+        using (planner)
+        {
+            Assert.Equal(atSampleZero ? PixelSampleZero.BarycentricsFlag | PixelSampleZero.PerDrawFlag : 0, options.PixelSampleZeroState);
+            Assert.Equal((mixed, true), (options.PixelPerPixelSampleInputs, options.PixelProvokingVertexLast));
+        }
+
+        // A program without such an input has none that moves.
+        Guess(PerspectiveCenter, drawnInputs, mixed, drawnState, perDraw: true, out options).Dispose();
+        Assert.Equal(0ul, options.PixelSampleZeroState);
+    }
+
+    // On a host that writes the location into the program the guess takes the one of the draw it learned from.
+    [Theory]
+    [InlineData(PerspectiveSample, PixelSampleZero.BarycentricsFlag | 0x04040C0Cu, PixelSampleZero.BarycentricsFlag | 0x04040C0Cu)]
+    [InlineData(PerspectiveCenter, 0ul, 0ul)]
+    public void ABakedInSampleLocationIsTheOneOfTheDraw(uint drawnInputs, ulong drawnState, ulong expected)
+    {
+        Guess(PerspectiveSample, drawnInputs, mixed: true, drawnState, perDraw: false, out var options).Dispose();
+        Assert.Equal(expected, options.PixelSampleZeroState);
+    }
+
+    // The planner of an inventory with a drawn and an undrawn pixel program of one signature, and what it guesses for the second.
+    private StaticShaderPlanner Guess(uint inputs, uint drawnInputs, bool mixed, ulong drawnState, bool perDraw, out StageCompileOptions options)
+    {
+        ulong Add(ShaderInventoryFile file, uint word, uint reads, out ShaderCodeCapture code)
+        {
+            var bytes = AgcHeaderBuilder.Code([0x7E000200 | word, 0xBF810000]);
+            // SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR.
+            Assert.True(AgcShaderHeader.TryParse(AgcHeaderBuilder.Build(PixelType, bytes.Length, contextRegisters: [(0x1B3, reads), (0x1B4, reads)]), 0, out var header));
+            Assert.True(ShaderInventory.TryHash(bytes, (uint)bytes.Length, ShaderInventoryFile.CodeAddress, out var hash));
+            var identity = file.RecordProgram(header, hash, (uint)bytes.Length, bytes, InventorySource.Created);
+            Assert.True(file.TryRead(identity, out _, out code));
+            return identity;
+        }
+
+        ulong undrawn;
+        ShaderCodeCapture drawn;
+        if (Directory.Exists(_directory)) Directory.Delete(_directory, recursive: true);
+        using (var file = Open())
+        {
+            _ = Add(file, 1, drawnInputs, out drawn);
+            undrawn = Add(file, 2, inputs, out _);
+        }
+
+        var record = new ShaderCorpusRecord
+        {
+            Stage = ShaderStage.Pixel,
+            Hash = drawn.Hash,
+            Registered = new RegisteredShader(0, 0, 0, 0, 0, 0, 0),
+            UserData = [],
+            Options = new StageCompileOptions
+            {
+                PixelInfo = new PixelInputInfo(),
+                PixelInputEnable = drawnInputs,
+                PixelInputAddress = drawnInputs,
+                PixelPerPixelSampleInputs = mixed,
+                PixelSampleZeroState = drawnState,
+                PixelProvokingVertexLast = true,
+            },
+            Code = drawn,
+        };
+        var planner = StaticShaderPlanner.Open(_directory, [record], null, sampleLocationsPerDraw: perDraw)!;
+        var job = Assert.Single(planner.Plan(static _ => false), job => job.Program == undrawn);
+        Assert.True(planner.TryBuild(job, out var build, out var reason), reason);
+        options = build.Pixel!.Options!;
+        return planner;
+    }
+
     [Fact]
     public void APlannerOfATitleThatCreatedNothingYetHoldsNothingAgainstIt()
     {

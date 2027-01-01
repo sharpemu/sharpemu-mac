@@ -68,12 +68,15 @@ public sealed class StaticShaderPlanner : IDisposable
     // record does not keep whether the host has the bindless heap (GraphicsPrewarmList.Record), and a compute program with an
     // image table planned without it is another program.
     private readonly ShaderCorpusHostFlags _computeHost;
+    // IRenderHost.TakesSampleLocationsPerDraw: which form a program that reads sample 0 has.
+    private readonly bool _sampleLocationsPerDraw;
     private readonly object _seedGate = new();
 
-    private StaticShaderPlanner(ShaderInventoryFile inventory, ShaderCorpusHostFlags host)
+    private StaticShaderPlanner(ShaderInventoryFile inventory, ShaderCorpusHostFlags host, bool sampleLocationsPerDraw)
     {
         _inventory = inventory;
         _computeHost = host;
+        _sampleLocationsPerDraw = sampleLocationsPerDraw;
     }
 
     public int Programs => _inventory.ProgramCount;
@@ -121,7 +124,7 @@ public sealed class StaticShaderPlanner : IDisposable
     /// <paramref name="computeHost"/> is what the live host answers a compute program's plan; without it the first recorded
     /// state's host stands in.
     public static StaticShaderPlanner? Open(string directory, IEnumerable<ShaderCorpusRecord> recorded, string? seedPath,
-        StableImageDescriptorLimits? imageLimits = null, ShaderCorpusHostFlags? computeHost = null)
+        StableImageDescriptorLimits? imageLimits = null, ShaderCorpusHostFlags? computeHost = null, bool sampleLocationsPerDraw = false)
     {
         if (ShaderInventoryFile.Open(directory) is not { } inventory)
         {
@@ -139,7 +142,7 @@ public sealed class StaticShaderPlanner : IDisposable
         var host = computeHost ?? records.FirstOrDefault()?.Host ??
             (imageLimits is { } budget ? new ShaderCorpusHostFlags { ComputeImageLimits = budget, GraphicsImageLimits = budget }
                 : new ShaderCorpusHostFlags());
-        var planner = new StaticShaderPlanner(inventory, host);
+        var planner = new StaticShaderPlanner(inventory, host, sampleLocationsPerDraw);
         var seed = seedPath is null ? null : ShaderSeedFile.Load(seedPath);
         planner.Learn(records, seed);
         return planner;
@@ -238,7 +241,7 @@ public sealed class StaticShaderPlanner : IDisposable
 
         var state = palette[job.State].State;
         if (!StaticStageInputs.TryPixel(header, code, vertexHeader, SecondInterpolantVariant, state,
-                state.Options!.PerVertexInputsFromPrimitive, out var pixel, out reason))
+                state.Options!.PerVertexInputsFromPrimitive, out var pixel, out reason, _sampleLocationsPerDraw))
         {
             return false;
         }
@@ -480,7 +483,8 @@ public sealed class StaticShaderPlanner : IDisposable
     }
 
     // What a pixel program takes from a draw: its color targets' output modes and export
-    // routing, the depth and stencil exports, the per-vertex input path and the host.
+    // routing, the depth and stencil exports, the per-vertex input path, where it reads its sample inputs, the leading
+    // vertex and the host.
     private static ulong PixelStateKey(ShaderCorpusRecord record)
     {
         var options = record.Options!;
@@ -490,6 +494,7 @@ public sealed class StaticShaderPlanner : IDisposable
             .Append(Convert.ToHexString(info.TargetOutputModes)).Append('|')
             .AppendJoin(',', info.TargetExportMappings.Select(static mapping => mapping.Packed)).Append('|')
             .Append(info.DepthExportEnable).Append(info.StencilExportEnable).Append(options.PerVertexInputsFromPrimitive)
+            .Append(options.PixelPerPixelSampleInputs).Append(StaticStageInputs.ReadsSampleZero(options)).Append(options.PixelProvokingVertexLast)
             .Append('|').Append(HostKey(record.Host));
         return XxHash3.HashToUInt64(MemoryMarshal.AsBytes(text.ToString().AsSpan()));
     }

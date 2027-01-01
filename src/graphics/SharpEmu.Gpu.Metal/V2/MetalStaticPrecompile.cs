@@ -365,7 +365,8 @@ internal static class MetalStaticPrecompile
         // Predicted under this host's stable image budget, whatever budget the recorded sessions answered, so a predicted
         // specialization is the one Translate's plan (and the session) takes.
         var imageLimits = MetalStableImageLimits.Of(device);
-        var planner = StaticShaderPlanner.Open(titleDirectory, records, _seedPath, imageLimits, MetalShaderPrewarm.ComputeHost(imageLimits));
+        var planner = StaticShaderPlanner.Open(titleDirectory, records, _seedPath, imageLimits, MetalShaderPrewarm.ComputeHost(imageLimits),
+            MetalRenderHost.SampleLocationsPerDrawDefault);
         if (planner is null)
         {
             StaticShaderPlanner.DisableCapture();
