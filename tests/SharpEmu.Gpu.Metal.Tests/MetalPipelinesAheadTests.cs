@@ -517,4 +517,52 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         Assert.Equal(1, looks[(int)PipelineAheadResult.Started]);
         Assert.Equal((1L, 0L, 0L), (taken, unused, failed));
     }
+
+    // One-sample colour over two-sample depth, alone or beside a two-sample id target (a checkerboard G-buffer), drawn through
+    // temporaries or against the depth stand-in: the sample counts the draw is recorded with follow from the registers too.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void APassWhoseTargetsDifferInSamplesIsPredictedFromTheRegisters(bool idTarget, bool temporaries)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.AsynchronousGraphics = true;
+        rig.Host.PipelinesAhead = true;
+        rig.Host.MixedColorTemporaries = temporaries;
+        var target = rig.ColorTarget(Size, Size);
+        var ids = rig.Memory.Allocate(0x40000, 0x10000);
+        var depth = rig.Memory.Allocate(0x100000, 0x10000);
+        SceneState Pass(CompareFunc compare)
+        {
+            var state = State(target).DepthTarget(depth, Size, Size, zFormat: 3).DepthControl(true, true, compare);
+            state.Context[Cx.DbZInfo] |= 1u << 2;
+            state.Context[Cx.PaScAaConfig] = 1u | (1u << 4);
+            if (idTarget)
+            {
+                state.ColorTarget(7, ids, Size, Size, format: 4, numberType: 4, tileMode: 27, samplesLog2: 1);
+                state.Context[Cx.CbTargetMask] = 0xF000_000F;
+                state.Context[Cx.VgtDrawPayloadCntl] = 1;
+                state.Context[Cx.PaClObjPrimIdCntl] = 0;
+            }
+
+            return state;
+        }
+
+        rig.Submit(rig.DrawMesh(new ScenePm4(), State(target), SceneDraws.Quad(0.5f, 0, 0, 1)));
+        _ = rig.Host.TakePipelinesAheadCounters();
+        _ = rig.Host.TakeMixedColorPasses();
+        _ = rig.Host.TakeMixedDepthPasses();
+
+        DrawBehindAHeldLibrary(rig, target, Pass(CompareFunc.Always));
+
+        var (looks, taken, unused, failed) = rig.Host.TakePipelinesAheadCounters();
+        Assert.Equal((1L, 0L), (looks[(int)PipelineAheadResult.Started], looks[(int)PipelineAheadResult.Targets]));
+        Assert.Equal((1L, 0L, 0L), (taken, unused, failed));
+        // The draw was recorded the way the case names.
+        Assert.Equal(temporaries || idTarget, rig.Host.TakeMixedColorPasses() != 0);
+        Assert.Equal(!temporaries && !idTarget, rig.Host.TakeMixedDepthPasses() != 0);
+    }
 }

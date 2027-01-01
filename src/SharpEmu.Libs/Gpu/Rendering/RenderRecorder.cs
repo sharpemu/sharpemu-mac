@@ -2421,7 +2421,6 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             NoteMixedColorSamples(context, ref state);
-            rendering.SubstitutedColorSamples = fewestSamples;
         }
 
         // What the draw rasterizes at, for a draw through temporaries: an attachment that holds as many needs none.
@@ -2515,48 +2514,19 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 throw _host.Fatal($"The depth attachment does not match its target: imageSamples={acquired.Samples} targetSamples={target.Samples} view=0x{acquired.View.Handle:X}.");
             }
 
-            if (attachmentSamples == 0)
+            // SHARPEMU_MIXED_SAMPLES=drop-depth (experimental): a pass that tests color against depth of another
+            // sample count (Ghost of Tsushima's checkerboard) is drawn without its depth attachment, depth and
+            // stencil tests off, instead of stopping the GPU.
+            if (RenderExecutor.DropMixedSampleDepth && attachmentSamples != 0 && attachmentSamples != target.Samples)
             {
-                attachmentSamples = target.Samples;
-            }
-            else if (attachmentSamples != target.Samples &&
-                (RenderExecutor.DropMixedSampleDepth || attachmentSamples > target.Samples ||
-                 !_host.SupportsMixedDepthSamples(target.Samples) || mixedColors))
-            {
-                // SHARPEMU_MIXED_SAMPLES=drop-depth (experimental): a pass that tests color against depth of another
-                // sample count (Ghost of Tsushima's checkerboard) is drawn without its depth attachment, depth and
-                // stencil tests off, instead of stopping the GPU.
-                if (RenderExecutor.DropMixedSampleDepth)
+                if (Interlocked.Exchange(ref _mixedSampleDepthWarned, 1) == 0)
                 {
-                    if (Interlocked.Exchange(ref _mixedSampleDepthWarned, 1) == 0)
-                    {
-                        Console.Error.WriteLine(
-                            $"[GPU][WARN] A pass mixing color and depth sample counts is drawn without its depth: color={attachmentSamples} depth={target.Samples}.");
-                    }
-
-                    state.Depth = default;
-                    goto DepthDone;
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] A pass mixing color and depth sample counts is drawn without its depth: color={attachmentSamples} depth={target.Samples}.");
                 }
 
-                if (attachmentSamples > target.Samples)
-                {
-                    throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={target.Samples}.");
-                }
-
-                // Color with fewer samples than its depth on a host without SupportsMixedDepthSamples (which draws at
-                // the color's count and stands in for the depth target with one of that many samples, Metal):
-                // rasterization runs at the depth sample count. The color attachments keep theirs with the mixed-samples
-                // extensions; without them the host draws through temporaries of the depth sample count and resolves back.
-                if (_host.SupportsMixedAttachmentSamples && !mixedColors)
-                {
-                    rendering.ColorSamples = attachmentSamples;
-                }
-                else
-                {
-                    rendering.SubstitutedColorSamples = fewestSamples;
-                }
-
-                attachmentSamples = target.Samples;
+                state.Depth = default;
+                goto DepthDone;
             }
 
             var loadState = depth.LoadState;
@@ -2581,6 +2551,16 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
     DepthDone:
+        var depthSamples = state.Depth.HasTarget ? state.Depth.Target.Target.Samples : 0;
+        if (MixedSampleRules.ScopeSamples(fewestSamples, attachmentSamples, depthSamples, _host.SupportsMixedAttachmentSamples,
+                depthSamples != 0 && _host.SupportsMixedDepthSamples(depthSamples)) is not { } counts)
+        {
+            throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={depthSamples}.");
+        }
+
+        rendering.Samples = counts.Samples;
+        rendering.ColorSamples = counts.ColorSamples;
+        rendering.SubstitutedColorSamples = counts.SubstitutedColorSamples;
         if (state.ColorCount == 0 && !state.Depth.HasTarget)
         {
             rendering.Width = _host.Limits.MaxFramebufferWidth;
@@ -2599,9 +2579,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 rendering.RasterizesWithoutAttachments = true;
             }
         }
-        else if (!IsSupportedSampleCount(attachmentSamples))
+        else if (!IsSupportedSampleCount(rendering.Samples))
         {
-            throw _host.Fatal($"The render state has no valid attachments: samples={attachmentSamples} colors={state.ColorCount} depth={state.Depth.HasTarget}.");
+            throw _host.Fatal($"The render state has no valid attachments: samples={rendering.Samples} colors={state.ColorCount} depth={state.Depth.HasTarget}.");
         }
 
         if (rendering.Layers == uint.MaxValue)
@@ -2614,7 +2594,6 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             throw _host.Fatal($"The rendering area is invalid: width={rendering.Width} height={rendering.Height} layers={rendering.Layers}.");
         }
 
-        rendering.Samples = attachmentSamples == 0 ? 1 : attachmentSamples;
     }
 
     // The draw's pipeline, kept from the previous draw when nothing it is made from changed. False

@@ -36,6 +36,36 @@ internal static class MixedSampleRules
         return (fewest, most);
     }
 
+    // The sample counts a draw's scope is recorded with (RenderingState's fields of the same names), or null for color
+    // targets with more samples than the depth target, which no host draws. The one rule for the draw itself
+    // (RenderRecorder.AcquireAttachments) and for the pipeline started ahead of it (RenderExecutor.TryPredictRendering).
+    //   fewest, most        the color targets' (ColorSampleRange)
+    //   depth               the depth target's; zero when the draw binds none, or is drawn without it
+    //   mixesAttachments    IRenderHost.SupportsMixedAttachmentSamples
+    //   standsInForDepth    IRenderHost.SupportsMixedDepthSamples for that depth target
+    internal static ScopeSampleCounts? ScopeSamples(uint fewest, uint most, uint depth, bool mixesAttachments, bool standsInForDepth)
+    {
+        var mixedColors = fewest != most;
+        var substituted = mixedColors ? fewest : 0;
+        if (most == 0 || depth == 0 || most == depth || (most < depth && standsInForDepth && !mixedColors))
+        {
+            return new ScopeSampleCounts(most != 0 ? most : Math.Max(depth, 1), 0, substituted);
+        }
+
+        if (most > depth)
+        {
+            return null;
+        }
+
+        // Rasterized at the depth target's count. The color targets keep theirs where the device mixes them; elsewhere the
+        // host draws through temporaries of the depth target's count and resolves them back.
+        return mixesAttachments && !mixedColors
+            ? new ScopeSampleCounts(depth, ColorSamples: most, SubstitutedColorSamples: 0)
+            : new ScopeSampleCounts(depth, ColorSamples: 0, SubstitutedColorSamples: fewest);
+    }
+
+    internal readonly record struct ScopeSampleCounts(uint Samples, uint ColorSamples, uint SubstitutedColorSamples);
+
     // Whether a scope can resolve back: the scope may span only these sample counts and color texel sizes.
     internal static bool IsSupportedSampleCount(uint depthSamples) => depthSamples >= 2 && depthSamples <= MaxSamples &&
         (depthSamples & (depthSamples - 1)) == 0;

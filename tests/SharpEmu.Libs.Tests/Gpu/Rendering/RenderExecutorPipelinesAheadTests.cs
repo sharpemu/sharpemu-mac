@@ -35,7 +35,40 @@ public sealed class RenderExecutorPipelinesAheadTests : IDisposable
     }
 
     public static TheoryData<string> Shapes => ["colour", "two targets", "depth", "depth and stencil", "stencil only", "depth only", "no pixel", "samples",
-        "half float", "strip", "rectangles", "strip restart", "fan", "blend off"];
+        "half float", "strip", "rectangles", "strip restart", "fan", "blend off", "one-sample colour through temporaries",
+        "one-sample colour mixed by the device", "one-sample colour over a stand-in", "two-sample id beside one-sample colour"];
+
+    private static RegisterBanks OneSampleColour() =>
+        With(Banks(), (context, _) => context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 1));
+
+    // A checkerboard G-buffer: slot 7 takes the object id with the depth target's two samples, slot 0 one-sample color.
+    private static RegisterBanks IdTarget() => With(OneSampleColour(), (context, _) =>
+    {
+        context.ColorTargets[7] = RegisterWords.Color(RecordingRenderHost.MemoryBase + 0x40_0000, 64, 64, GuestTileMode.RenderTarget,
+            samplesLog2: 1, fragmentsLog2: 1, layout: ChannelLayout.Bits32, type: ChannelType.UInt);
+        context.RenderTargetMask = 0xF000_000F;
+        context.ShaderInterface.TargetOutputModes[0] = 4;
+        context.ShaderInterface.DrawPayloadControl = 1;
+    });
+
+    // What the draw itself refuses starts nothing: the draw reports it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TargetsTheDrawRefusesStartNothing(bool moreColourSamplesThanDepth)
+    {
+        var banks = IdTarget();
+        _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = 0xF }));
+        _host.SupportsMixedColorSamples = moreColourSamplesThanDepth;
+        if (moreColourSamplesThanDepth)
+        {
+            banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64);
+        }
+
+        Assert.Equal(PipelineAheadResult.Targets, _executor.StartPipelineAhead(banks, _pipelines.Graphics, indexed: true, indexTypeAndSize: 0, distance: 7));
+        Assert.Empty(_pipelines.AheadPipelines);
+        Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, banks, Indexed(6)));
+    }
 
     private RegisterBanks Shape(string shape)
     {
@@ -68,6 +101,17 @@ public sealed class RenderExecutorPipelinesAheadTests : IDisposable
                     context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, tile: GuestTileMode.RenderTarget, samplesLog2: 2, fragmentsLog2: 2);
                     context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 2);
                 });
+            case "one-sample colour through temporaries": return OneSampleColour();
+            case "one-sample colour mixed by the device":
+                _host.SupportsMixedAttachmentSamples = true;
+                return OneSampleColour();
+            case "one-sample colour over a stand-in":
+                _host.SupportsMixedDepthSamples = true;
+                return OneSampleColour();
+            case "two-sample id beside one-sample colour":
+                _host.SupportsMixedColorSamples = true;
+                _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = 0xF }));
+                return IdTarget();
             case "half float":
                 return With(Banks(), (context, _) =>
                     context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, layout: ChannelLayout.Bits16_16_16_16, type: ChannelType.Float));

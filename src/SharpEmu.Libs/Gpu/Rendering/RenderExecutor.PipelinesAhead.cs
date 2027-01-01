@@ -215,27 +215,24 @@ public sealed partial class RenderExecutor
         ref var rendering = ref state.Rendering;
         rendering = default;
         rendering.ColorAttachmentCount = state.ColorCount;
-        var samples = 0u;
         for (var index = 0; index < state.ColorCount; index++)
         {
             ref readonly var resolution = ref state.Colors[index].Resolution;
-            if (samples != 0 && samples != resolution.Samples)
-            {
-                return false;
-            }
-
-            samples = resolution.Samples;
             rendering.ColorAttachments[index] = PredictedAttachment(resolution.AttachmentFormat, hasDepth: false, hasStencil: false);
         }
 
+        var (fewest, most) = MixedSampleRules.ColorSampleRange(DrawState.BoundColors(ref state));
+        if (fewest != most && !_host.SupportsMixedColorSamples)
+        {
+            return false;
+        }
+
+        var depthSamples = 0u;
         if (state.Depth.HasTarget)
         {
             var target = state.Depth.Target.Target;
-            if (samples == 0)
-            {
-                samples = target.Samples;
-            }
-            else if (samples != target.Samples && (DropMixedSampleDepth || samples > target.Samples || !_host.SupportsMixedDepthSamples(target.Samples)))
+            depthSamples = target.Samples;
+            if (DropMixedSampleDepth && most != 0 && most != depthSamples)
             {
                 return false;
             }
@@ -245,7 +242,15 @@ public sealed partial class RenderExecutor
                 (aspects & GpuImageAspect.DepthBit) != 0, (aspects & GpuImageAspect.StencilBit) != 0);
         }
 
-        rendering.Samples = samples == 0 ? 1 : samples;
+        if (MixedSampleRules.ScopeSamples(fewest, most, depthSamples, _host.SupportsMixedAttachmentSamples,
+                depthSamples != 0 && _host.SupportsMixedDepthSamples(depthSamples)) is not { } counts)
+        {
+            return false;
+        }
+
+        rendering.Samples = counts.Samples;
+        rendering.ColorSamples = counts.ColorSamples;
+        rendering.SubstitutedColorSamples = counts.SubstitutedColorSamples;
         return true;
     }
 

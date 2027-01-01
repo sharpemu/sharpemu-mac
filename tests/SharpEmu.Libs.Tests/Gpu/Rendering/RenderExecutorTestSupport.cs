@@ -1181,7 +1181,8 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
 
         ref readonly var plane = ref rendering.DepthStencilAttachment;
         return $"colors=[{targets}] attachments=[{string.Join(",", attachments)}] depth={depth.HasTarget} " +
-            $"depth_format={(depth.HasTarget ? plane.Format : default)} planes={plane.HasDepth}/{plane.HasStencil} samples={rendering.Samples} " +
+            $"depth_format={(depth.HasTarget ? plane.Format : default)} planes={plane.HasDepth}/{plane.HasStencil} " +
+            $"samples={rendering.Samples}/{rendering.ColorSamples}/{rendering.SubstitutedColorSamples} " +
             $"topology={topology} restart={restart} blend_off={disableBlending} vs={vertex.Id:X} ps={(pixelInput is null ? 0 : pixel.Id):X}";
     }
 
