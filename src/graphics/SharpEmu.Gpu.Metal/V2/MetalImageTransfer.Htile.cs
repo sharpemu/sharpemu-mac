@@ -10,11 +10,14 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// The HTile words of one rendered depth slice (MetalImageCache.Htile.cs): the depth (and stencil) plane is copied linear into
 /// staging, then one thread per 8x8 tile writes the dword the DB would have left, into guest memory. A port of upstream's
 /// TilerShaders.CreateHtileGeneration: the same min/max Z, ZMask and stencil state, the same in-block swizzle
-/// (HtileAddressing), the same float rounding (precise division, floor for the minimum and ceil for the maximum).
+/// (HtileAddressing), the same float rounding (precise division, floor for the minimum and ceil for the maximum). A
+/// multisampled texture has no copy to a buffer: its tiles are read from the texture itself, every sample of them.
 /// </summary>
 internal sealed partial class MetalImageTransfer
 {
     private const string HtileKernel = "sharpemu_htile_generate";
+    private const string HtileSamplesKernel = "sharpemu_htile_generate_samples";
+    private const string HtileSamplesStencilKernel = "sharpemu_htile_generate_samples_stencil";
 
     // The 16-bit guest depth a float texture holds (MetalHtileDepthEncoding.Float32AsUnorm16) is what the narrowing
     // writeback stores (MetalTilerShaders.CreateConversionLibrary narrow: sharpemu_norm_encode(raw, 16, false)).
@@ -34,6 +37,50 @@ internal sealed partial class MetalImageTransfer
             uint clear_quantized;
             uint encoding;
             uint stencil;
+            uint samples;
+        };
+
+        // The words a pixel's depth and stencil are stored as, from the planes copied linear.
+        struct sharpemu_htile_planes
+        {
+            device const uint* source;
+            uint width;
+            uint stencil_offset;
+            uint encoding;
+
+            uint depth_word(uint2 pixel, uint) const
+            {
+                const uint texel = pixel.y * width + pixel.x;
+                if (encoding != 0u)
+                {
+                    return source[texel];
+                }
+
+                const uint address = texel * 2u;
+                return (source[address >> 2] >> ((address & 2u) * 8u)) & 0xFFFFu;
+            }
+
+            uint stencil_value(uint2 pixel, uint) const
+            {
+                const uint address = stencil_offset + pixel.y * width + pixel.x;
+                return (source[address >> 2] >> ((address & 3u) * 8u)) & 0xFFu;
+            }
+        };
+
+        // The same from a multisampled texture.
+        struct sharpemu_htile_samples
+        {
+            depth2d_ms<float> depth;
+            texture2d_ms<uint> stencil;
+            uint encoding;
+
+            uint depth_word(uint2 pixel, uint sample) const
+            {
+                const float value = depth.read(pixel, sample);
+                return encoding == 0u ? uint(rint(value * 65535.0f)) : as_type<uint>(value);
+            }
+
+            uint stencil_value(uint2 pixel, uint sample) const { return stencil.read(pixel, sample).r; }
         };
 
         static inline float sharpemu_htile_normalize(uint key, uint encoding)
@@ -41,11 +88,8 @@ internal sealed partial class MetalImageTransfer
             return encoding == 2u ? as_type<float>(key) : precise::divide(float(key), 65535.0f);
         }
 
-        kernel void sharpemu_htile_generate(
-            device const uint* source [[buffer(0)]],
-            device uint* htile [[buffer(1)]],
-            constant sharpemu_htile_args& args [[buffer(2)]],
-            uint2 tile [[thread_position_in_grid]])
+        template <typename Source>
+        static inline void sharpemu_htile_tile(Source source, device uint* htile, constant sharpemu_htile_args& args, uint2 tile)
         {
             const uint left = tile.x << 3;
             const uint top = tile.y << 3;
@@ -63,40 +107,22 @@ internal sealed partial class MetalImageTransfer
             // A pixel past the extent reads the last one inside it.
             for (uint index = 0u; index < 64u; index++)
             {
-                const uint pixelX = min(left + (index & 7u), lastX);
-                const uint pixelY = min(top + (index >> 3), lastY);
-                const uint texel = pixelY * args.width + pixelX;
-                uint key;
-                uint stored;
-                if (args.encoding == 0u)
+                const uint2 pixel = uint2(min(left + (index & 7u), lastX), min(top + (index >> 3), lastY));
+                for (uint sample = 0u; sample < args.samples; sample++)
                 {
-                    const uint address = texel * 2u;
-                    const uint word = source[address >> 2];
-                    key = (word >> ((address & 2u) * 8u)) & 0xFFFFu;
-                    stored = key;
-                }
-                else if (args.encoding == 3u)
-                {
+                    const uint word = source.depth_word(pixel, sample);
                     // A float texture holding a 16-bit guest depth: the key is the code the guest's memory holds.
-                    key = sharpemu_norm_encode(source[texel], 16u, false);
-                    stored = key;
-                }
-                else
-                {
                     // Non-negative floats order as their bits; the range clamps to [0, 1].
-                    const uint word = source[texel];
-                    key = word > 0x7FFFFFFFu ? 0u : min(word, 0x3F800000u);
-                    stored = word;
-                }
-
-                minimum = min(minimum, key);
-                maximum = max(maximum, key);
-                depthDifference |= stored ^ args.clear_depth;
-                if (args.stencil != 0u)
-                {
-                    const uint address = args.stencil_offset + texel;
-                    const uint word = source[address >> 2];
-                    stencilDifference |= ((word >> ((address & 3u) * 8u)) & 0xFFu) ^ args.clear_stencil;
+                    const uint key = args.encoding == 0u ? word
+                        : args.encoding == 3u ? sharpemu_norm_encode(word, 16u, false)
+                        : word > 0x7FFFFFFFu ? 0u : min(word, 0x3F800000u);
+                    minimum = min(minimum, key);
+                    maximum = max(maximum, key);
+                    depthDifference |= (args.encoding == 3u ? key : word) ^ args.clear_depth;
+                    if (args.stencil != 0u)
+                    {
+                        stencilDifference |= source.stencil_value(pixel, sample) ^ args.clear_stencil;
+                    }
                 }
             }
 
@@ -134,6 +160,34 @@ internal sealed partial class MetalImageTransfer
             const uint block = (y >> 6) * pitchBlocks + (x >> 7);
             htile[(block * 32768u + inBlock) >> 2] = word;
         }
+
+        kernel void sharpemu_htile_generate(
+            device const uint* source [[buffer(0)]],
+            device uint* htile [[buffer(1)]],
+            constant sharpemu_htile_args& args [[buffer(2)]],
+            uint2 tile [[thread_position_in_grid]])
+        {
+            sharpemu_htile_tile(sharpemu_htile_planes{ source, args.width, args.stencil_offset, args.encoding }, htile, args, tile);
+        }
+
+        kernel void sharpemu_htile_generate_samples(
+            depth2d_ms<float> depth [[texture(0)]],
+            device uint* htile [[buffer(1)]],
+            constant sharpemu_htile_args& args [[buffer(2)]],
+            uint2 tile [[thread_position_in_grid]])
+        {
+            sharpemu_htile_tile(sharpemu_htile_samples{ depth, texture2d_ms<uint>(), args.encoding }, htile, args, tile);
+        }
+
+        kernel void sharpemu_htile_generate_samples_stencil(
+            depth2d_ms<float> depth [[texture(0)]],
+            texture2d_ms<uint> stencil [[texture(1)]],
+            device uint* htile [[buffer(1)]],
+            constant sharpemu_htile_args& args [[buffer(2)]],
+            uint2 tile [[thread_position_in_grid]])
+        {
+            sharpemu_htile_tile(sharpemu_htile_samples{ depth, stencil, args.encoding }, htile, args, tile);
+        }
         """;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -148,15 +202,16 @@ internal sealed partial class MetalImageTransfer
         public uint ClearQuantized;
         public uint Encoding;
         public uint Stencil;
+        public uint Samples;
     }
 
-    private nint _htilePipeline;
+    private readonly Dictionary<string, nint> _htilePipelines = [];
 
-    private nint HtilePipeline(nint device)
+    private nint HtilePipeline(nint device, string kernel)
     {
-        if (_htilePipeline != 0)
+        if (_htilePipelines.TryGetValue(kernel, out var known))
         {
-            return _htilePipeline;
+            return known;
         }
 
         var options = MetalNative.Send(
@@ -173,7 +228,7 @@ internal sealed partial class MetalImageTransfer
             throw GpuFatal.Fatal($"The HTile generation kernel did not compile: {MetalNative.DescribeError(error)}.");
         }
 
-        var function = MetalNative.Send(library, MetalNative.Selector("newFunctionWithName:"), MetalNative.NsString(HtileKernel));
+        var function = MetalNative.Send(library, MetalNative.Selector("newFunctionWithName:"), MetalNative.NsString(kernel));
         error = 0;
         var pipeline = function == 0 ? 0 : MetalCompilerService.Send(
             device, MetalNative.Selector("newComputePipelineStateWithFunction:error:"), function, ref error);
@@ -188,17 +243,22 @@ internal sealed partial class MetalImageTransfer
             throw GpuFatal.Fatal($"The HTile generation pipeline did not build: {MetalNative.DescribeError(error)}.");
         }
 
-        _htilePipeline = pipeline;
+        _htilePipelines[kernel] = pipeline;
         return pipeline;
     }
 
-    public unsafe bool EncodeHtileGeneration(
+    public bool EncodeHtileGeneration(
         IMetalSubmissionContext context, nint depthTexture, in MetalHtileGeneration generation, MetalGuestRange destination)
     {
         if (depthTexture == 0 || !destination.IsValid || generation.Width == 0 || generation.Height == 0 ||
             (destination.Offset & 3) != 0)
         {
             return false;
+        }
+
+        if (generation.Samples > 1)
+        {
+            return EncodeSampledHtileGeneration(context, depthTexture, in generation, destination);
         }
 
         var texels = (ulong)generation.Width * generation.Height;
@@ -232,27 +292,85 @@ internal sealed partial class MetalImageTransfer
         }
 
         MetalTiler.EndEncoding(context, blit);
+        var encoder = _tiler.BeginCompute(context);
+        encoder.SetComputePipelineState(HtilePipeline(context.Device, HtileKernel));
+        encoder.SetBuffer(MetalStage.Compute, staging.Buffer, (nuint)staging.Offset, 0);
+        DispatchHtileTiles(context, encoder, in generation, (uint)stencilOffset, destination);
+        return true;
+    }
+
+    // Reads the samples through one-layer views of the texture; the command buffer keeps them for its work.
+    private bool EncodeSampledHtileGeneration(
+        IMetalSubmissionContext context, nint depthTexture, in MetalHtileGeneration generation, MetalGuestRange destination)
+    {
+        var info = MetalTileViews.Read(depthTexture);
+        var hasStencilPlane = MetalGuestFormats.HasStencilPlane((MtlPixelFormat)generation.PixelFormat);
+        if ((info.Usage & MtlTextureUsage.ShaderRead) == 0 ||
+            (generation.Stencil && (!hasStencilPlane || (info.Usage & MtlTextureUsage.PixelFormatView) == 0)))
+        {
+            return false;
+        }
+
+        var slice = (nuint)generation.Slice;
+        nint View(MtlPixelFormat format) => MetalV2Native.SendNewTextureView(
+            depthTexture, SelNewTextureView, (nuint)format, (nuint)MtlTextureType.Type2DMultisample,
+            new NsRange { Location = 0, Length = 1 }, new NsRange { Location = slice, Length = 1 });
+
+        var depth = View(info.Format);
+        var stencil = generation.Stencil ? View(MtlPixelFormat.X32Stencil8) : 0;
+        try
+        {
+            if (depth == 0 || (generation.Stencil && stencil == 0))
+            {
+                return false;
+            }
+
+            var encoder = _tiler.BeginCompute(context);
+            encoder.SetComputePipelineState(
+                HtilePipeline(context.Device, generation.Stencil ? HtileSamplesStencilKernel : HtileSamplesKernel));
+            encoder.SetTexture(MetalStage.Compute, depth, 0);
+            if (stencil != 0)
+            {
+                encoder.SetTexture(MetalStage.Compute, stencil, 1);
+            }
+
+            DispatchHtileTiles(context, encoder, in generation, stencilOffset: 0, destination);
+            return true;
+        }
+        finally
+        {
+            foreach (var view in (ReadOnlySpan<nint>)[depth, stencil])
+            {
+                if (view != 0)
+                {
+                    MetalNative.SendVoid(view, SelReleaseView);
+                }
+            }
+        }
+    }
+
+    // One thread a tile; ends the encoder.
+    private static unsafe void DispatchHtileTiles(
+        IMetalSubmissionContext context, MetalEncoder encoder, in MetalHtileGeneration generation, uint stencilOffset, MetalGuestRange destination)
+    {
         var arguments = new HtileArguments
         {
             Width = generation.Width,
             Height = generation.Height,
             Slice = generation.Slice,
-            StencilOffset = (uint)stencilOffset,
+            StencilOffset = stencilOffset,
             ClearDepth = generation.ClearDepthStored,
             ClearStencil = generation.ClearStencil,
             ClearQuantized = generation.ClearQuantized,
             Encoding = (uint)generation.Encoding,
             Stencil = generation.Stencil ? 1u : 0u,
+            Samples = generation.Samples,
         };
-        var encoder = _tiler.BeginCompute(context);
-        encoder.SetComputePipelineState(HtilePipeline(context.Device));
-        encoder.SetBuffer(MetalStage.Compute, staging.Buffer, (nuint)staging.Offset, 0);
         encoder.SetBuffer(MetalStage.Compute, destination.Buffer, (nuint)destination.Offset, 1);
         encoder.SetBytes(MetalStage.Compute, (nint)(&arguments), (nuint)sizeof(HtileArguments), 2);
         encoder.DispatchThreadgroups(
             new MtlSize { Width = (generation.Width + 63) / 64, Height = (generation.Height + 63) / 64, Depth = 1 },
             new MtlSize { Width = 8, Height = 8, Depth = 1 });
         MetalTiler.EndEncoding(context, encoder);
-        return true;
     }
 }

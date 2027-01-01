@@ -180,6 +180,83 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
     [Fact]
     public void RenderedDepthWithCompressedStencilPublishesTheStencilState() => Run(zFormat: 3, stencil: true);
 
+    // The words of a multisampled depth target: the range of a tile is that of every sample in it, and a tile is clear only
+    // when all of them are. Ghost of Tsushima draws its main depth with two samples, clears the HTile to zero each frame and
+    // hands the words on to the pass that lists the tiles each shadow cascade reaches: kept at the clear, they put every tile
+    // at depth zero, no tile was listed, and the moon cast no shadow. The words lie as for one sample (the title copies them
+    // as they are to the HTile of a one-sample target of the size). A quad's edge cuts two pixel columns so that some of
+    // their samples hold the near depth and some the far one, which only a read of each sample sees.
+    [Theory]
+    [InlineData(1u, 3u, false)]
+    [InlineData(2u, 3u, false)]
+    [InlineData(2u, 1u, false)]
+    [InlineData(1u, 3u, true)]
+    public void RenderedMultisampledDepthPublishesTheRangeOfItsSamples(uint samplesLog2, uint zFormat, bool stencil)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var h = new HtileRig(rig, zFormat, stencil);
+        var color = rig.Memory.Allocate(0x100000, 0x10000);
+        SceneState State(byte stencilValue)
+        {
+            var state = h.State();
+            // 27 = 64KB_R_X: a multisampled colour target is tiled.
+            state.ColorTarget(0, color, Size, Size, tileMode: 27, samplesLog2: samplesLog2);
+            state.Context[Cx.DbZInfo] |= samplesLog2 << 2;
+            state.Context[Cx.PaScAaConfig] = samplesLog2 | (samplesLog2 << 4);
+            state.DepthControl(true, true, CompareFunc.Always, stencil: stencil);
+            if (stencil)
+            {
+                DepthSceneTests.SetStencil(state, new StencilFace(0, 4, 0, OpValue: stencilValue));
+            }
+
+            return state;
+        }
+
+        SceneVertex[] Columns(float z, float left, float right) =>
+            SceneDraws.Quad(z, 1, 0, 0, 1f, -1f + (2f * left / Size), -1f, -1f + (2f * right / Size), 1f);
+
+        h.Depth.Draw(State(StencilClear), h.Depth.Full(Clear, 0, 0, 0));
+        // Column 23 is the last of its tiles, and its left samples alone are covered; column 40 the first, by its right ones.
+        h.Depth.Draw(State(0x11), Columns(0.75f, 16f, 23.5f));
+        h.Depth.Draw(State(0x11), Columns(0.5f, 40.5f, 48f));
+        rig.Submit(h.Depth.Pm4);
+        var words = h.Words(rig);
+        Assert.Empty(rig.Fatals);
+
+        uint Word(float low, float high)
+        {
+            float Stored(float value) => zFormat == 1 ? MathF.Round(value * 65535f) / 65535f : value;
+            if (stencil)
+            {
+                // The stencil layout has no range of its own once a sample left the clear.
+                return 0xFu | 0xF0u | (3u << 8) | (0xFFFFFu << 12);
+            }
+
+            return ((uint)MathF.Ceiling(Stored(high) * 16383f) << 18) | ((uint)MathF.Floor(Stored(low) * 16383f) << 4) | 0xFu;
+        }
+
+        var quantized = (uint)Math.Round(Clear * 16383.0);
+        var clear = stencil ? 0xF0u | (quantized << 18) : (quantized << 18) | (quantized << 4);
+        var errors = new List<string>();
+        for (uint tileY = 0; tileY < Size / 8; tileY++)
+        {
+            for (uint tileX = 0; tileX < Size / 8; tileX++)
+            {
+                var expected = tileX switch { 2 => Word(Clear, 0.75f), 5 => Word(Clear, 0.5f), _ => clear };
+                var got = words[HtileAddressing.TileOffset(tileX, tileY, 0, Size, Size) / 4];
+                if (got != expected && errors.Count < 16)
+                {
+                    errors.Add($"tile ({tileX},{tileY}): got 0x{got:X8} want 0x{expected:X8}");
+                }
+            }
+        }
+
+        Assert.True(errors.Count == 0, string.Join('\n', errors));
+        var (generated, refused) = rig.Host.ImageCache.TakeHtileGenerationCounters();
+        Assert.True(generated >= 1 && refused == 0, $"generated={generated} refused={refused}");
+    }
+
     // Metal backs a Z16 target with stencil as Depth32FloatStencil8; the guest's memory holds the 16-bit codes the
     // writeback narrows the floats to. The HTile range must be the one of those codes (upstream keys the HTile by what
     // the image holds). The depth sits 0.525 codes above 12000, so it narrows to 12001 = 3000.11/16383, while the float
