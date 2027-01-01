@@ -8,6 +8,7 @@ using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Logging;
+using SharpEmu.ShaderCompiler;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
@@ -206,7 +207,8 @@ public sealed partial class RenderExecutor
             PointPixels(context.PointSize & 0xFFFFu),
             PointPixels(context.PointMinMax & 0xFFFFu),
             PointPixels(context.PointMinMax >> 16),
-            banks.UserConfig.GeometryEngineControl.BreakWaveAtEndOfInstance);
+            banks.UserConfig.GeometryEngineControl.BreakWaveAtEndOfInstance,
+            _host.TakesSampleLocationsPerDraw ? PixelSampleZero.PackLocations(context.SampleLocations.Locations) : 0);
         if (ScissorTrace.Instance is { Active: true } trace)
             trace.Draw(banks, submitId, packetAddress, framebufferWidth, framebufferHeight,
                 state.ColorCount > 0 ? state.Colors[0].Resolution.BaseAddress : 0,

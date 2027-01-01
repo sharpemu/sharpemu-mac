@@ -29,6 +29,26 @@ public sealed class PixelSampleZeroTests
         Assert.Equal(0u, PixelSampleZero.PackLocations([]));
     }
 
+    // The locations leave the state, what they move stays, and the state is another one than any with locations baked in.
+    [Theory]
+    [InlineData(PixelSampleZero.BarycentricsFlag)]
+    [InlineData(PixelSampleZero.PositionFlag)]
+    [InlineData(PixelSampleZero.BarycentricsFlag | PixelSampleZero.PositionFlag)]
+    public void WithLocationsPerDraw_KeepsWhatMovesAndDropsWhereTo(ulong flags)
+    {
+        var state = PixelSampleZero.WithLocationsPerDraw(flags | 0x877854EAu);
+        Assert.Equal(state, PixelSampleZero.WithLocationsPerDraw(flags | 0x04040C0Cu));
+        Assert.Equal(state, PixelSampleZero.WithLocationsPerDraw(state));
+        Assert.NotEqual(flags, state);
+        Assert.True(PixelSampleZero.TakesLocationsPerDraw(state));
+        Assert.False(PixelSampleZero.TakesLocationsPerDraw(flags | PixelSampleZero.LocationMask));
+        Assert.Equal((PixelSampleZero.InterpolatesBarycentrics(flags), PixelSampleZero.MovesPosition(flags)),
+            (PixelSampleZero.InterpolatesBarycentrics(state), PixelSampleZero.MovesPosition(state)));
+    }
+
+    [Fact]
+    public void WithLocationsPerDraw_LeavesAProgramThatMovesNothing() => Assert.Equal(0ul, PixelSampleZero.WithLocationsPerDraw(0));
+
     [Fact]
     public void Offset_SelectsByQuadPositionAndDecodesTheSignedNibbles()
     {

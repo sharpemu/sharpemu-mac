@@ -374,4 +374,94 @@ public sealed partial class Gen5MslPixelInputTests
             sampleCount: 4);
         AssertGradient(texels, state, perspective: false);
     }
+
+    // ---- the locations as draw state ----
+
+    // A checkerboard's two frames: every location mirrored.
+    private static uint[] Mirrored(uint[] locations) =>
+        locations.Select(static word => (word & ~0xFFu) | (((0x10u - (word & 0xFu)) & 0xFu) | ((0x100u - (word & 0xF0u)) & 0xF0u))).ToArray();
+
+    // float2[4], as MetalRenderHost.BindSampleOffsets fills it.
+    private static float[] OffsetsOf(uint[] locations)
+    {
+        var packed = PixelSampleZero.PackLocations(locations);
+        return [.. Enumerable.Range(0, 4).SelectMany(quad =>
+        {
+            var (x, y) = PixelSampleZero.Offset(packed, quad & 1, quad >> 1);
+            return new[] { x, y };
+        })];
+    }
+
+    // What reads the location in a pixel program: the varyings of both interpolations, the position, and both at once.
+    public static TheoryData<string> SampleZeroReaders => ["perspective", "linear", "position", "varying and position"];
+
+    private static (uint[] Words, uint Inputs, uint BarycentricControl) SampleZeroReader(string reader) => reader switch
+    {
+        "perspective" => (InterpolateAttributeZero, PerspSample, 0),
+        "linear" => (InterpolateAttributeZero, LinearSample, 0),
+        "position" => ([.. ExportAndEnd(2, 3, 2, 3)], PerspCenter | PosX | PosY, PositionAtSample),
+        // v0/v1 PERSP_SAMPLE, v2 POS_X_FLOAT, v3 POS_Y_FLOAT.
+        _ => ([Interp(4, 0, 0, 0, 0), Interp(4, 1, 0, 0, 1), .. ExportAndEnd(4, 2, 3, 4)], PerspSample | PosX | PosY, PositionAtSample),
+    };
+
+    [Theory]
+    [MemberData(nameof(SampleZeroReaders))]
+    public void SampleZero_AsDrawState_IsOneProgramForBothFramesOfACheckerboard(string reader)
+    {
+        var (words, inputs, control) = SampleZeroReader(reader);
+        Gen5MslShader Of(uint[] locations, bool perDraw)
+        {
+            var state = SampleZeroState(locations, inputs, control);
+            return Compile(words, inputs, cntl: [0], supportsPerVertex: false,
+                sampleZeroState: perDraw ? PixelSampleZero.WithLocationsPerDraw(state) : state);
+        }
+
+        Assert.NotEqual(Of(MixedLocations, false).Source, Of(Mirrored(MixedLocations), false).Source);
+        var shader = Of(MixedLocations, true);
+        Assert.Equal(shader.Source, Of(Mirrored(MixedLocations), true).Source);
+        Assert.True(shader.ReadsSampleOffsets);
+        Assert.False(Of(MixedLocations, false).ReadsSampleOffsets);
+        AssertCompiles(shader);
+    }
+
+    // Bit for bit: the numbers are the same, and only their way into the shader differs.
+    [Theory]
+    [MemberData(nameof(SampleZeroReaders))]
+    public void SampleZero_AsDrawState_DrawsTheSameBitsAsTheConstants(string reader)
+    {
+        if (SkipWithoutMetalDevice($"the per-draw sample-zero render test ({reader})")) return;
+
+        var (words, inputs, control) = SampleZeroReader(reader);
+        foreach (var locations in new[] { MixedLocations, Mirrored(MixedLocations), StandardLocations, Mirrored(StandardLocations), Locations(4, 4, 12, 12), Locations(12, 12, 4, 4) })
+        {
+            var state = SampleZeroState(locations, inputs, control);
+            uint[] Draw(ulong of, float[]? offsets) => Render(SampleZeroVertexSource, "sample_zero_vs", 3, words, inputs,
+                Gen5PixelOutputKind.Float, languageVersion: null, cntl: [0], sampleZeroState: of, supportsPerVertex: false, sampleOffsets: offsets);
+            var constants = Draw(state, null);
+            Assert.Equal(constants, Draw(PixelSampleZero.WithLocationsPerDraw(state), OffsetsOf(locations)));
+            Assert.Contains(constants, static word => word != 0);
+        }
+    }
+
+    [Fact]
+    public void SampleZero_AsDrawState_PerVertexBarycentricsDrawTheSameBits()
+    {
+        if (SkipWithoutMetalDevice("the per-draw sample-zero per-vertex render test")) return;
+        if (!MetalNative.SupportsPerVertexPixelInputs)
+        {
+            output.WriteLine("Per-vertex pixel inputs need MSL 4.0 on an Apple10 GPU; the render test skipped.");
+            return;
+        }
+
+        var inputs = PerspSample | LinearSample;
+        uint[] words = [Interp(5, 2, 0, 0, 0), Interp(6, 0, 0, 0, 0), Interp(6, 1, 0, 0, 1), Interp(7, 0, 0, 0, 2),
+            Interp(7, 1, 0, 0, 3), .. ExportAndEnd(5, 6, 7, 7)];
+        foreach (var locations in new[] { MixedLocations, Mirrored(MixedLocations) })
+        {
+            var state = SampleZeroState(locations, inputs);
+            uint[] Draw(ulong of, float[]? offsets) => Render(SampleZeroVertexSource, "sample_zero_vs", 3, words, inputs, Gen5PixelOutputKind.Float,
+                Gen5MslShader.PerVertexInputsLanguageVersion, cntl: [0], sampleZeroState: of, sampleOffsets: offsets);
+            Assert.Equal(Draw(state, null), Draw(PixelSampleZero.WithLocationsPerDraw(state), OffsetsOf(locations)));
+        }
+    }
 }

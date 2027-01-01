@@ -1101,6 +1101,7 @@ public static partial class Gen5MslTranslator
                     UsesPerVertexInputs = UsesVertexValueInputs,
                     InputLocationMask = _stage == Gen5MslStage.Pixel ? _pixelInputLocationMask : null,
                     UsesMipStatisticsConstant = UsesMipStatisticsConstant,
+                    ReadsSampleOffsets = ReadsSampleOffsets,
                     BufferWordConstants = BufferWordConstants(),
                     ConstantPositions = _stage == Gen5MslStage.Vertex && !DebugVertexPosition && _request.Tessellation is null
                         ? EvaluateConstantPositions(_request.Program.Instructions, _request.ClipSpace)
@@ -1413,6 +1414,7 @@ public static partial class Gen5MslTranslator
             {
                 EmitResourceParameters(source);
                 EmitPixelOrderParameter(source);
+                EmitSampleOffsetsParameter(source);
             }
 
             if (_stage == Gen5MslStage.Mesh)

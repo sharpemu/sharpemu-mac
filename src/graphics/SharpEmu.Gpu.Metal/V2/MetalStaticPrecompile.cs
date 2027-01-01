@@ -497,7 +497,13 @@ internal static class MetalStaticPrecompile
         {
             try
             {
-                records.Add(GraphicsPrewarmList.Decode(item));
+                var record = GraphicsPrewarmList.Decode(item);
+                if (MetalRenderHost.SampleLocationsPerDrawDefault)
+                {
+                    ShaderPrewarmCompiler.TakeSampleLocationsPerDraw(record);
+                }
+
+                records.Add(record);
             }
             catch (Exception exception) when (exception is InvalidDataException or System.Text.Json.JsonException or NotSupportedException)
             {

@@ -357,6 +357,8 @@ internal sealed partial class MetalRenderHost
     private float _boundBlendGreen = float.NaN;
     private float _boundBlendBlue = float.NaN;
     private float _boundBlendAlpha = float.NaN;
+    // The sample-0 locations whose offsets the encoder has (BindSampleOffsets); none until a pipeline reads them.
+    private uint? _boundSampleLocations;
     private float _boundBiasConstant = float.NaN;
     private float _boundBiasSlope = float.NaN;
     private float _boundBiasClamp = float.NaN;
@@ -392,6 +394,7 @@ internal sealed partial class MetalRenderHost
         _boundBlendGreen = float.NaN;
         _boundBlendBlue = float.NaN;
         _boundBlendAlpha = float.NaN;
+        _boundSampleLocations = null;
         _boundBiasConstant = float.NaN;
         _boundBiasSlope = float.NaN;
         _boundBiasClamp = float.NaN;
@@ -1771,6 +1774,11 @@ internal sealed partial class MetalRenderHost
         if (entry.PointForm)
         {
             BindPointState(in _dynamicState);
+        }
+
+        if (entry.ReadsSampleOffsets && _boundSampleLocations != _dynamicState.SampleZeroLocations)
+        {
+            BindSampleOffsets(_dynamicState.SampleZeroLocations);
         }
 
         // Encoder state survives between draws, so only what changed is sent. A draw

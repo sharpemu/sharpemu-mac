@@ -22,7 +22,7 @@ public static class Gen5MslShaderPayload
 {
     /// <summary>The layout version; part of the translation cache's stamp.</summary>
     /// <remarks>Version 2: argument layouts may hold the linked-call field kinds (call records, call marks, call faults).</remarks>
-    public const int FormatVersion = 6;
+    public const int FormatVersion = 7;
 
     // "MSLC", little-endian.
     private const uint Magic = 0x434C534D;
@@ -56,6 +56,7 @@ public static class Gen5MslShaderPayload
             writer.Write(shader.WritesViewportIndex);
             writer.Write(shader.UsesPerVertexInputs);
             writer.Write(shader.UsesMipStatisticsConstant);
+            writer.Write(shader.ReadsSampleOffsets);
             writer.Write(shader.BufferWordConstants.Count);
             foreach (var constant in shader.BufferWordConstants)
             {
@@ -129,6 +130,7 @@ public static class Gen5MslShaderPayload
             var writesViewportIndex = reader.ReadBoolean();
             var usesPerVertexInputs = reader.ReadBoolean();
             var usesMipStatisticsConstant = reader.ReadBoolean();
+            var readsSampleOffsets = reader.ReadBoolean();
             var bufferWordConstants = new Gen5MslShader.BufferWordConstant[Count(reader)];
             for (var index = 0; index < bufferWordConstants.Length; index++)
             {
@@ -166,6 +168,7 @@ public static class Gen5MslShaderPayload
             {
                 UsesPerVertexInputs = usesPerVertexInputs,
                 UsesMipStatisticsConstant = usesMipStatisticsConstant,
+                ReadsSampleOffsets = readsSampleOffsets,
                 BufferWordConstants = bufferWordConstants,
                 ConstantPositions = constantPositions,
                 FetchedPosition = fetchedPosition,

@@ -85,7 +85,8 @@ internal static partial class MetalNative
         out uint[] texels,
         out string error,
         (nuint Source, nuint Destination)? blendFactors = null,
-        uint sampleCount = 1)
+        uint sampleCount = 1,
+        (float[] Values, nuint Index)? fragmentConstants = null)
     {
         using var scope = new ObjCScope();
         texels = [];
@@ -179,6 +180,14 @@ internal static partial class MetalNative
         }
 
         SendVoid(encoder, Selector("setRenderPipelineState:"), pipeline);
+        if (fragmentConstants is { } constants)
+        {
+            var length = (nuint)(constants.Values.Length * sizeof(float));
+            var buffer = scope.Own(SendNewBuffer(Device.Value, Selector("newBufferWithLength:options:"), length, 0));
+            System.Runtime.InteropServices.Marshal.Copy(constants.Values, 0, Send(buffer, Selector("contents")), constants.Values.Length);
+            SendSetBuffer(encoder, Selector("setFragmentBuffer:offset:atIndex:"), buffer, 0, constants.Index);
+        }
+
         SendDrawPrimitives(encoder, Selector("drawPrimitives:vertexStart:vertexCount:"), 3, 0, vertexCount); // Triangle
         SendVoid(encoder, Selector("endEncoding"));
         SendVoid(commandBuffer, Selector("commit"));

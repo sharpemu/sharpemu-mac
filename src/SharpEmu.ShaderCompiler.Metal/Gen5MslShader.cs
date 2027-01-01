@@ -192,6 +192,10 @@ public sealed partial record Gen5MslShader(
     /// function must be made with a value for it (<c>newFunctionWithName:constantValues:error:</c>).</summary>
     public bool UsesMipStatisticsConstant { get; init; }
 
+    /// <summary>The fragment function reads where sample 0 lies in the pixel as draw state: each draw binds the block at
+    /// <see cref="Gen5MslTranslator.SampleOffsetsBufferIndex"/> (PixelSampleZero.PerDrawFlag).</summary>
+    public bool ReadsSampleOffsets { get; init; }
+
     /// <summary>One buffer-word function constant a source declares (PortableBufferWord.ConstantsEnabled):
     /// its <c>[[function_constant(n)]]</c> index and the shader-data dword it stands in for.</summary>
     public readonly record struct BufferWordConstant(uint Index, uint Dword);

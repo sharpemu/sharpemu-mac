@@ -553,7 +553,8 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
         ulong sampleZeroState = 0,
         bool supportsPerVertex = true,
         uint sampleCount = 1,
-        Gen5MslCodegenOptions? options = null)
+        Gen5MslCodegenOptions? options = null,
+        float[]? sampleOffsets = null)
     {
         var shader = Compile(pixelWords, inputs, cntl: cntl ?? [0, 1], outputKind: outputKind,
             frontFaceAllBits: frontFaceAllBits, customMask: customMask,
@@ -580,8 +581,10 @@ public sealed partial class Gen5MslPixelInputTests(ITestOutputHelper output)
                     : MetalNative.Rgba32FloatPixelFormat,
                 out var texels,
                 out error,
-                sampleCount: sampleCount),
+                sampleCount: sampleCount,
+                fragmentConstants: sampleOffsets is null ? null : (sampleOffsets, Gen5MslTranslator.SampleOffsetsBufferIndex)),
             $"{error}\n{shader.Source}");
+        Assert.Equal(sampleOffsets is not null, shader.ReadsSampleOffsets);
         return texels;
     }
 

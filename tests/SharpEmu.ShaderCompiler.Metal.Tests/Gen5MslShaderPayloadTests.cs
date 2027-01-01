@@ -24,7 +24,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
         [
             "AttributeCount", "ArgumentLayout", "BufferWordConstants", "CannotDiscard", "ColorOutputMask", "ConstantPositions",
             "EntryPoint", "FetchedPosition", "FlattenedTableMinimumWords", "GroupsWaitForEachOther", "MasksHoldLaneBits", "MeshInfo",
-            "PersistentThreads", "RunsSingleLanes", "Source", "Stage", "Tessellation",
+            "PersistentThreads", "ReadsSampleOffsets", "RunsSingleLanes", "Source", "Stage", "Tessellation",
             "ThreadgroupSizeX", "ThreadgroupSizeY", "ThreadgroupSizeZ", "UsesMipStatisticsConstant", "UsesPerVertexInputs",
             "WaveLanesReason", "WritesLayer", "WritesViewportIndex",
         ]),
@@ -109,6 +109,7 @@ public sealed class Gen5MslShaderPayloadTests(ITestOutputHelper output)
         {
             UsesPerVertexInputs = true,
             UsesMipStatisticsConstant = true,
+            ReadsSampleOffsets = true,
             BufferWordConstants = [new(12, 13), new(14, 15)],
             ConstantPositions = [1f, -1f, float.NaN, 0.5f],
             FetchedPosition = new Gen5MslVertexPosition(

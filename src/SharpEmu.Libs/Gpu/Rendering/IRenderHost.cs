@@ -126,7 +126,10 @@ public readonly record struct DynamicDrawState(
     float PointSizeMin = 0f,
     float PointSizeMax = 8191.875f,
     // GE_CNTL's break at the end of an instance: a mesh workgroup holds vertices of one instance only.
-    bool BreakMeshAtInstance = false);
+    bool BreakMeshAtInstance = false,
+    // Where sample 0 lies in the four pixels of a quad (PixelSampleZero.PackLocations), for a pixel program that reads it as draw
+    // state; zero unless the host takes it (IRenderHost.TakesSampleLocationsPerDraw).
+    uint SampleZeroLocations = 0);
 
 // The host-side descriptors of one shader stage, prepared before the draw or dispatch records.
 public interface IPreparedBindings
@@ -622,6 +625,13 @@ public interface IRenderHost
     /// (<see cref="RenderingState.SubstitutedColorSamples"/> is the lowest count) and into the others directly.
     /// </summary>
     bool SupportsMixedColorSamples => false;
+
+    /// <summary>
+    /// Whether a pixel program reads the programmed location of sample 0 as state of its draw
+    /// (<see cref="DynamicDrawState.SampleZeroLocations"/>, PixelSampleZero.PerDrawFlag). The locations are part of the program
+    /// otherwise, which is then another one whenever the guest moves them.
+    /// </summary>
+    bool TakesSampleLocationsPerDraw => false;
 
     // The next draw stores to buffers or storage images; called before its BeginRendering.
     void PrepareMemoryWritingDraw() { }

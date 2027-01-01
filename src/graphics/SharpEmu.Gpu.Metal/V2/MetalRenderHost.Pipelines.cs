@@ -42,6 +42,9 @@ internal sealed partial class MetalRenderHost
         public byte Rewrite;
         // The vertex function is the point form (Gen5MslPointSize): each draw binds the point-size block.
         public bool PointForm;
+
+        /// <summary>See <see cref="Gen5MslShader.ReadsSampleOffsets"/>.</summary>
+        public bool ReadsSampleOffsets;
         public GpuPrimitiveTopology Topology;
         public MtlSize ThreadsPerThreadgroup;
         public bool CullsEverything;
@@ -1221,6 +1224,7 @@ internal sealed partial class MetalRenderHost
             Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || rectangleList,
                 PipelineStaticParameters.ProvokingVertexLastOf(parameters) && PixelReadsVertexOrder(pixelModule)),
             PointForm = UsesPointForm(description, vertexModule, mesh, rectangleList),
+            ReadsSampleOffsets = pixelModule is { Shader.ReadsSampleOffsets: true },
             Topology = parameters.Topology,
             StaticParameters = parameters,
             HasDepth = depthFormatOf(description) != MtlFormat.Invalid,

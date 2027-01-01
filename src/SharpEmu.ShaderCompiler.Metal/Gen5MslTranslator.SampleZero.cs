@@ -13,8 +13,9 @@ public static partial class Gen5MslTranslator
     //
     // ShaderCompileRequest.PixelSampleZeroState (PixelSampleZero): the guest shades once per pixel while PA_SC_AA_CONFIG declares
     // more samples than the host pass rasterizes, so PERSP_SAMPLE and LINEAR_SAMPLE interpolate at the programmed location of
-    // sample 0 (and POS_X/Y_FLOAT with PositionFlag) instead of at the pixel centre. The four quad positions' offsets are
-    // constants of the program and the fragment's window coordinates pick one, as upstream's do.
+    // sample 0 (and POS_X/Y_FLOAT with PositionFlag) instead of at the pixel centre. The fragment's window coordinates pick one
+    // of the four quad positions' offsets. They are constants of the program, as upstream's are, or with
+    // PixelSampleZero.PerDrawFlag a small block the draw binds (SampleOffsetsBufferIndex), the same numbers either way.
     //  - A host-interpolated input at one of those locations is declared interpolant<float4, P> and read once at entry with
     //    interpolate_at_offset. Metal measures that offset from the pixel's upper-left corner, in pixels, y down, on 1x and
     //    4x targets alike (MetalInterpolateAtOffsetProbeTests), so the guest's offset from the centre gets +0.5.
@@ -26,9 +27,20 @@ public static partial class Gen5MslTranslator
     // ShaderCompileRequest.PixelPerPixelSampleInputs (DrawSampleShading.Mixed): the draw shades once per pixel, so a
     // sample-rate input reads the pixel centre (sample_* qualifiers would make Metal shade per sample) and no sample id is read;
     // the translator reads none in any case.
+
+    /// <summary>
+    /// Fragment-stage slot of the block a shader with <see cref="Gen5MslShader.ReadsSampleOffsets"/> takes: float2[4], sample 0's
+    /// offset from the pixel centre in pixels (y down) for the quad positions (0,0), (1,0), (0,1) and (1,1).
+    /// </summary>
+    public const int SampleOffsetsBufferIndex = 29;
+
+    /// <summary>Byte size of the block at <see cref="SampleOffsetsBufferIndex"/>.</summary>
+    public const uint SampleOffsetsByteSize = 32;
+
     private sealed partial class CompilationContext
     {
         private const string SampleZeroOffset = "sharpemu_s0_offset";
+        private const string SampleZeroOffsets = "sharpemu_s0_offsets";
         private const string SampleZeroLocalPrefix = "sharpemu_s0_";
         private const string SampleZeroPerspectiveField = "sharpemu_s0_bary_persp";
         private const string SampleZeroLinearField = "sharpemu_s0_bary_linear";
@@ -114,21 +126,41 @@ public static partial class Gen5MslTranslator
             return TravelsAsHalves(interpolant) ? $"(float){value}" : value;
         }
 
+        // The host inputs and the interpolants read at sample 0; false when nothing of the entry is.
+        private bool TryFindSampleZeroInputs(out uint[] owners, out Gen5Interpolant[] interpolants)
+        {
+            if (SampleZeroState == 0)
+            {
+                owners = [];
+                interpolants = [];
+                return false;
+            }
+
+            owners = _pixelAttributes
+                .Where(attribute => !_sharedPixelInputs.ContainsKey(attribute) && ReadsAttributeAtSampleZero(attribute))
+                .ToArray();
+            interpolants = (_manualInterpolation?.Interpolants ?? []).Where(ReadsInterpolantAtSampleZero).ToArray();
+            return owners.Length != 0 || interpolants.Length != 0 || SampleZeroPerspectiveBarycentrics ||
+                SampleZeroLinearBarycentrics || SampleZeroMovesPosition;
+        }
+
+        // The entry takes the offsets as draw state (SampleOffsetsBufferIndex).
+        private bool ReadsSampleOffsets =>
+            PixelSampleZero.TakesLocationsPerDraw(SampleZeroState) && TryFindSampleZeroInputs(out _, out _);
+
+        private void EmitSampleOffsetsParameter(StringBuilder source)
+        {
+            if (ReadsSampleOffsets)
+            {
+                source.AppendLine($"    constant float2* {SampleZeroOffsets} [[buffer({SampleOffsetsBufferIndex})]],");
+            }
+        }
+
         // The entry's sample-0 offset and the inputs read at it, before the input VGPRs are seeded. Emits nothing for a
         // draw without the state, so those programs keep their source.
         private void EmitSampleZeroState(StringBuilder source)
         {
-            if (SampleZeroState == 0)
-            {
-                return;
-            }
-
-            var owners = _pixelAttributes
-                .Where(attribute => !_sharedPixelInputs.ContainsKey(attribute) && ReadsAttributeAtSampleZero(attribute))
-                .ToArray();
-            var interpolants = (_manualInterpolation?.Interpolants ?? []).Where(ReadsInterpolantAtSampleZero).ToArray();
-            if (owners.Length == 0 && interpolants.Length == 0 && !SampleZeroPerspectiveBarycentrics &&
-                !SampleZeroLinearBarycentrics && !SampleZeroMovesPosition)
+            if (!TryFindSampleZeroInputs(out var owners, out var interpolants))
             {
                 return;
             }
@@ -142,8 +174,10 @@ public static partial class Gen5MslTranslator
 
             source.AppendLine("    const uint sharpemu_s0_quad = (uint(sharpemu_in.sharpemu_frag_coord.x) & 1u) | " +
                 "((uint(sharpemu_in.sharpemu_frag_coord.y) & 1u) << 1);");
-            source.AppendLine($"    const float2 {SampleZeroOffset} = sharpemu_s0_quad == 3u ? {Offset(1, 1)} : " +
-                $"sharpemu_s0_quad == 2u ? {Offset(0, 1)} : sharpemu_s0_quad == 1u ? {Offset(1, 0)} : {Offset(0, 0)};");
+            source.AppendLine(PixelSampleZero.TakesLocationsPerDraw(SampleZeroState)
+                ? $"    const float2 {SampleZeroOffset} = {SampleZeroOffsets}[sharpemu_s0_quad];"
+                : $"    const float2 {SampleZeroOffset} = sharpemu_s0_quad == 3u ? {Offset(1, 1)} : " +
+                    $"sharpemu_s0_quad == 2u ? {Offset(0, 1)} : sharpemu_s0_quad == 1u ? {Offset(1, 0)} : {Offset(0, 0)};");
 
             // interpolate_at_offset measures from the pixel's upper-left corner (MetalInterpolateAtOffsetProbeTests).
             foreach (var owner in owners)
