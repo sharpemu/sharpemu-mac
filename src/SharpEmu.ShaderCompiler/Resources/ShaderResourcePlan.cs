@@ -44,6 +44,22 @@ public sealed partial class ShaderResourcePlan
     // powers of two and never shrunk (ResourceMaterializer.PadIndirectTable). Allocated on first use.
     internal int[]? IndirectTableCandidates;
 
+    /// <summary>The slots of the largest indirect image table its materializations have had, empty ones among them.</summary>
+    public int LargestIndirectTable
+    {
+        get
+        {
+            // The tables a loop selects from share one size.
+            var largest = Volatile.Read(ref SharedImageCandidates);
+            foreach (var slots in Volatile.Read(ref IndirectTableCandidates) ?? [])
+            {
+                largest = Math.Max(largest, slots);
+            }
+
+            return largest;
+        }
+    }
+
     // Whether materializations pad its indirect image tables to a grow-only size (ResourceMaterializer.PadIndirectTable):
     // the host's policy, which the program cache sets on the plans it materializes (ResourceMaterializer.PadIndirectTablesDefault).
     // Off for a plan extracted for anything else, which keeps the tables the candidates named.

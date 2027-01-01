@@ -552,6 +552,7 @@ earlier behaviour, for comparisons.
 | `SHARPEMU_INDIRECT_MAPPING_MIN=<n>` | 128 | Smallest key capacity of an indirect image table. `1` uses the number of keys. |
 | `SHARPEMU_INDIRECT_UNIFORM_COMPARE` | off | `1` emulates the depth compare for every image of a table when one of them needs it. Experimental: tiled dark bands were seen with it. |
 | `SHARPEMU_PREFER_HEAP_TABLES` | off | `1` reads the images of indirect tables through the bindless heap in every program, instead of specializing the program on them. Experimental. |
+| `SHARPEMU_HEAP_TABLES_AT_ONCE` | on | A compute program with an indirect image table of more than 64 slots reads it through the bindless heap from its first dispatch on. `0` binds the table's images until 64 of them are named, and compiles the program again then. |
 | `SHARPEMU_RESOURCE_CACHE_AMM` | off | `1` also caches resource tables that lie in the AMM area, in a title that uses AMM. They can be handed back with old contents. |
 | `SHARPEMU_SMOOTH_FLAT_PARAMS` | on | Two pixel inputs that read one vertex export, one interpolated and one flat, both get its value. `0` lets the flat one read 0, as before. |
 | `SHARPEMU_MSL_LDS_ATOMIC_ORDER` | on | An LDS add or subtract that returns the old value gives each lane what lane order gives it on the console. `0` leaves the order to Metal, which makes sorts that rank by it unstable. |
