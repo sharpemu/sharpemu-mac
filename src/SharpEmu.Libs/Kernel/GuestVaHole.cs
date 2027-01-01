@@ -14,7 +14,7 @@ namespace SharpEmu.Libs.Kernel;
 // Translation (Translates; the default). The title keeps the address it asked for, and its pages are mapped
 // at a host-only twin that only the CPU's accesses use (GuestAddressWindow). Nothing here moves.
 //
-// Relocation (Relocates), for a title whose one arena base the load-time patch moved out of the window
+// Relocation (Relocates), for a title whose arena bases the load-time patch moved out of the window
 // (GuestVaHolePatcher), and with SHARPEMU_VA_WINDOW_TRANSLATION=0. Such a title runs at full speed above the
 // window, and whatever window address it still uses has to name the same moved memory.
 // The two workarounds of this scheme share one shift. The load-time code patch (GuestVaHolePatcher) moves the
@@ -22,10 +22,9 @@ namespace SharpEmu.Libs.Kernel;
 // address inside the window by the same Shift at each memory call. A title whose base was patched
 // asks for the moved address directly and never touches the window, a title that maps fixed at X
 // and uses the address it gets back works at X + Shift, and a title that keeps computing addresses
-// from a base it never changed (Ghost of Tsushima streaming into an arena the patcher moved) lands
-// exactly where the moved arena is. Kernel-chosen placements avoid the shadow [Start + Shift,
-// End + Shift) while there is room elsewhere, so a later relocated request does not replace a live
-// mapping. A range that only partly lies in the window has no single translation and is still
+// from a base it never changed lands exactly where the moved arena is. Kernel-chosen placements avoid the
+// shadow [Start + Shift, End + Shift) while there is room elsewhere, so a later relocated request does not
+// replace a live mapping. A range that only partly lies in the window has no single translation and is still
 // refused, with ENOMEM, the error of an occupied fixed range, before it touches any state.
 internal static class GuestVaHole
 {
@@ -94,7 +93,7 @@ internal static class GuestVaHole
         return unchecked(relocatedBase - UserAreaStart);
     }
 
-    // Set once by the loader, before the title runs: its arena base now lies above the window.
+    // Set once by the loader, before the title runs: its arenas now lie above the window.
     private static bool _arenaBaseMoved;
 
     internal static void NoteArenaBaseMoved() => Volatile.Write(ref _arenaBaseMoved, true);
