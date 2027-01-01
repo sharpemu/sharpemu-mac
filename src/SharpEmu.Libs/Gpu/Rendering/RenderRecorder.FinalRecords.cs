@@ -37,4 +37,15 @@ internal sealed partial class RenderRecorder
             FirstInstance = words[4],
         };
     }
+
+    // Whether the draw came with an indirect record that says nothing and would open a render pass for it. Nothing is drawn
+    // from such a record, but the pass is an encoder of its own between the ones around it, with every attachment to load
+    // and store: Ghost of Tsushima draws its ground cover from counts that are zero most of the time, one such pass after
+    // each count. Asked once everything of the draw is prepared, where a draw whose pipeline still compiles is left out
+    // too: the pipeline is made now and not at the first count above zero. A pass whose load actions clear is opened all the
+    // same, since the acquisition took that clear for it, and one that is open on these attachments goes on.
+    private bool OpensPassForNothing(ResolvedDraw record, in DrawState state, in DrawCall draw, in DrawEmission emission, bool reusedAttachments) =>
+        record.Emission.IndirectArgumentsAddress != 0 && emission.IndirectArgumentsAddress == 0 &&
+        (draw.Count == 0 || draw.InstanceCount == 0) &&
+        !(reusedAttachments && _host.DrawScope.Scope == _inPlace.Token.Scope) && !CarriesClear(in state.Rendering);
 }

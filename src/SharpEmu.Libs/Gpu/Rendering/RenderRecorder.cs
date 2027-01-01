@@ -68,10 +68,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     // (target_version), or the same registers with another shape (pixel stage, counts) or programs.
     private enum InPlaceMiss { Dropped, Inactive, Scope, Binding, ImageSet, TargetVersion, Shape, Programs, Trace, Count }
 
-    private enum InPlaceDrop { None, Kind, Refound, Compiling, Stores, FragmentStores, Tessellation, Clear, NoPass, Count }
+    private enum InPlaceDrop { None, Kind, Refound, Compiling, Stores, FragmentStores, Tessellation, Clear, NoPass, Empty, Count }
 
     private static readonly string[] InPlaceMissNames = ["dropped", "inactive", "scope", "binding", "image_set", "target_version", "shape", "programs", "trace"];
-    private static readonly string[] InPlaceDropNames = ["none", "kind", "refound", "compiling", "stores", "fragment_stores", "tessellation", "clear", "no_pass"];
+    private static readonly string[] InPlaceDropNames = ["none", "kind", "refound", "compiling", "stores", "fragment_stores", "tessellation", "clear", "no_pass", "empty"];
     private static readonly ThreadCounter[] _inPlaceMisses = Enumerable.Range(0, (int)InPlaceMiss.Count).Select(static _ => new ThreadCounter()).ToArray();
     private static readonly ThreadCounter[] _inPlaceDrops = Enumerable.Range(0, (int)InPlaceDrop.Count).Select(static _ => new ThreadCounter()).ToArray();
 
@@ -1456,6 +1456,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             DropInPlace(InPlaceDrop.Compiling);
             IndexedDrawTrace.Write(record.IndexedTrace, "pipeline-compiling", submitId, record.PacketAddress);
+            return;
+        }
+
+        if (OpensPassForNothing(record, in state, in draw, in emission, reusedAttachments))
+        {
+            DropInPlace(InPlaceDrop.Empty);
+            IndexedDrawTrace.Write(record.IndexedTrace, "empty-record", submitId, record.PacketAddress);
             return;
         }
 
