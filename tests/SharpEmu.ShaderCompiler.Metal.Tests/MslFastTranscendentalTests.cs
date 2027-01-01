@@ -153,6 +153,80 @@ kernel void fast_transcendental_test(device uint* b [[buffer(0)]], uint t [[thre
         Assert.Empty(changed);
     }
 
+    private const int DecodeInputs = Threads * 64;
+
+    // FORCE_DEGAMMA samplers decode the filtered colour with the fast power (Gen5MslTranslator.SrgbToLinear). Over every
+    // 16-bit fraction of [0, 1] it stays within 2^-20 of the exact curve, and above it, where a float texture can go, within
+    // twice the error of the precise form; a texel of an 8-bit texture decodes to the half nearest to the exact curve, and
+    // any other value to the precise form's half or the next one.
+    [Fact]
+    public void TheSrgbDecodeOfAForceDegammaSamplerKeepsThePreciseResult()
+    {
+        if (!MetalNative.IsAvailable)
+        {
+            Assert.False(
+                OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1",
+                "The required gate cannot run the sRGB decode test without a Metal device.");
+            return;
+        }
+
+        float[] above = [1.5f, 2f, 16f, 64f, 1000f, 65504f, 1e10f, float.PositiveInfinity];
+        var prelude = Gen5NggFixtures.CompileOrThrow(Gen5NggFixtures.CullingTriangle()).Source;
+        var kernel = "\nkernel void srgb_decode_test(device float* b [[buffer(0)]], uint t [[thread_position_in_threadgroup]])\n{\n" +
+            $"    for (uint i = t; i < {DecodeInputs}u; i += {Threads}u)\n    {{\n        float3 e = float3(b[i]);\n" +
+            $"        b[{DecodeInputs}u + i] = ({Gen5MslTranslator.SrgbToLinear("e")}).y;\n" +
+            $"        b[{2 * DecodeInputs}u + i] = e.x <= 0.04045f ? e.x / 12.92f : powr((e.x + 0.055f) / 1.055f, 2.4f);\n    }}\n}}\n";
+        Assert.True(MetalNative.TryCompileLibrary(prelude + kernel, out var library, out var compileError), compileError);
+        var values = new float[DecodeInputs * 3];
+        for (var i = 0; i < DecodeInputs; i++)
+        {
+            values[i] = i / (float)(DecodeInputs - 1);
+        }
+
+        // In place of a few values close to one.
+        above.CopyTo(values, DecodeInputs - 1 - above.Length);
+        var contents = new byte[values.Length * sizeof(float)];
+        Buffer.BlockCopy(values, 0, contents, 0, contents.Length);
+        Assert.True(MetalNative.TryExecuteOnBuffer(library, "srgb_decode_test", contents, Threads, out var result, out var error), error);
+        Buffer.BlockCopy(result, 0, values, 0, result.Length);
+
+        // [0]: over [0, 1], [1]: above.
+        double[] worst = [0, 0], worstPrecise = [0, 0];
+        var nextHalf = 0;
+        for (var i = 0; i < DecodeInputs; i++)
+        {
+            var (input, fast, precise) = (values[i], values[DecodeInputs + i], values[(2 * DecodeInputs) + i]);
+            if (float.IsInfinity(input))
+            {
+                Assert.Equal(precise, fast);
+                continue;
+            }
+
+            var exact = input <= 0.04045f ? input / 12.92 : Math.Pow((input + 0.055) / 1.055, 2.4);
+            if (exact != 0)
+            {
+                var range = input > 1f ? 1 : 0;
+                worst[range] = Math.Max(worst[range], Math.Abs(fast - exact) / exact);
+                worstPrecise[range] = Math.Max(worstPrecise[range], Math.Abs(precise - exact) / exact);
+            }
+
+            var halves = Math.Abs(BitConverter.HalfToUInt16Bits((Half)fast) - BitConverter.HalfToUInt16Bits((Half)precise));
+            Assert.True(halves <= 1, $"{input:R}: precise={precise:R} fast={fast:R}");
+            nextHalf += halves;
+            // The 256 values of an 8-bit texel.
+            if (i % 257 == 0 && input <= 1f)
+            {
+                Assert.Equal((Half)exact, (Half)fast);
+            }
+        }
+
+        _output.WriteLine($"worst relative error {worst[0]:E2} (precise {worstPrecise[0]:E2}), above one {worst[1]:E2} " +
+            $"(precise {worstPrecise[1]:E2}), another half for {nextHalf} of {DecodeInputs}");
+        Assert.True(worst[0] < 1.0 / (1 << 20), $"{worst[0]:E2}");
+        Assert.True(worst[1] <= 2 * worstPrecise[1], $"{worst[1]:E2} against {worstPrecise[1]:E2}");
+        Assert.True(nextHalf < DecodeInputs / 1000, $"{nextHalf}");
+    }
+
     // The ulp distance between two results of the same class, or -1 when their class
     // differs: NaN against a number, an infinity against anything else, a zero against a
     // non-zero (a flushed denormal result), or a sign flip.

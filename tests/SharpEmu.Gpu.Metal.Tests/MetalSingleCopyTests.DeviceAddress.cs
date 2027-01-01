@@ -54,10 +54,10 @@ public sealed unsafe partial class MetalSingleCopyTests
     private static string TempDirectory() => Path.Combine(Path.GetTempPath(), $"sharpemu-sc-da-{Guid.NewGuid():N}");
 
     // Reads one dword per address through the device-address table, as a translated program does.
-    private static uint[] Probe(Rig rig, MetalDeviceAddressTable table, MetalDeviceAddressReach reach, ulong[] probes, bool flat)
+    private static uint[] Probe(Rig rig, MetalDeviceAddressTable table, MetalDeviceAddressReach reach, ulong[] probes, bool flat, bool byteReports = false)
     {
         var pipeline = MetalGuestWindowResidencyTests.ComputePipeline(
-            "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude(flat) + ProbeKernel, "probe");
+            "#include <metal_stdlib>\nusing namespace metal;\n" + Gen5MslTranslator.DeviceAddressPrelude(flat, byteReports) + ProbeKernel, "probe");
         try
         {
             var harness = rig.Harness;
@@ -258,9 +258,10 @@ public sealed unsafe partial class MetalSingleCopyTests
     // the host gives the chunk back, pins it and sets the title's kill switch. The next table
     // flags nothing and the program reads the guest's bytes.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AReleasedChunkReadThroughTheTableIsTrappedGivenBackAndPinned(bool flat)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AReleasedChunkReadThroughTheTableIsTrappedGivenBackAndPinned(bool flat, bool byteReports)
     {
         if (!RequireDevice()) return;
         using var pins = new PinsOn();
@@ -278,7 +279,7 @@ public sealed unsafe partial class MetalSingleCopyTests
         var reach = new MetalDeviceAddressReach(rig.Memory, null);
         var inside = rig.ImageAddress + Chunk + 0x40;
         var outside = rig.ImageAddress + size + 0x80;
-        var results = Probe(rig, table, reach, [inside, outside], flat);
+        var results = Probe(rig, table, reach, [inside, outside], flat, byteReports);
         Assert.Equal(0u, results[0]);
         Assert.Equal(BitConverter.ToUInt32(beside, 0x80), results[1]);
 
@@ -316,7 +317,7 @@ public sealed unsafe partial class MetalSingleCopyTests
         rig.Submit();
         table.Recut(rig.Memory);
         Assert.Equal(0, table.TrapEntryCount);
-        results = Probe(rig, table, reach, [inside, outside], flat);
+        results = Probe(rig, table, reach, [inside, outside], flat, byteReports);
         Assert.Equal(BitConverter.ToUInt32(bytes, (int)(Chunk + 0x40)), results[0]);
         Assert.Equal(BitConverter.ToUInt32(beside, 0x80), results[1]);
         pages.Clear();

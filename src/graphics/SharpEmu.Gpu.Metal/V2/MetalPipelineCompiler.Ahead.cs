@@ -135,7 +135,7 @@ internal sealed partial class MetalPipelineCompiler
     {
         try
         {
-            _queue.Add(pending);
+            Enqueue(pending);
         }
         catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException)
         {

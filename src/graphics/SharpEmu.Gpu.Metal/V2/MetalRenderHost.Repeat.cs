@@ -316,6 +316,7 @@ internal sealed partial class MetalRenderHost
             ("scissor", _boundScissor),
             ("stencil", (_boundStencilFront, _boundStencilBack)),
             ("blend", (_boundBlendRed, _boundBlendGreen, _boundBlendBlue, _boundBlendAlpha)),
+            ("sample_locations", _boundSampleLocations),
             ("index_type", _indexType),
             ("buffer_word_stages", (_bufferWordVertexStage?.Program.Hash, _bufferWordPixelStage?.Program.Hash)),
             ("vertex_buffers", _vertexBufferCount),

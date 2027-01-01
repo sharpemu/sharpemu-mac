@@ -26,9 +26,9 @@ public sealed class BindlessHeapViewTable(uint capacity)
         public required HeapView View { get; set; }
         // The elements the run holds, its view's records and the ones it keeps for a longer view of its shape.
         public required uint Length { get; set; }
-        // The set-1 arrays (BindlessHeap slots, one bit each) the shaders have read the run's records through. A new run
-        // starts with those of the latest run of its shape: the caller resolves a small view's records in these arrays
-        // before its first read instead of waiting for the shader's marks.
+        // The set-1 arrays (BindlessHeap slots, one bit each) the shaders have read the run's records through, or their
+        // programs name for the view. A new run starts with those of the latest run of its shape: the caller resolves a small
+        // view's records in these arrays before its first read instead of waiting for the shader's marks.
         public uint Slots;
         // The records and arrays the caller has resolved every record of (a small view): it adds the missing entries again
         // only when either grows.

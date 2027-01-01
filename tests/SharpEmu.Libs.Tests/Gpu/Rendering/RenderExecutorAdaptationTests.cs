@@ -298,6 +298,45 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
         Assert.Equal(18u, rendering.Height);
     }
 
+    // The DB counts the samples of a draw without a target, and a query around it reads them (DB_COUNT_CONTROL.ZPASS_ENABLE
+    // set, ZPASS_INCREMENT_DISABLE clear): the draw rasterizes over its scissor, at the samples of PA_SC_AA_CONFIG.
+    [Theory]
+    [InlineData(true, 0x100u, true)]
+    [InlineData(true, 0x101u, false)]
+    [InlineData(true, 0u, false)]
+    [InlineData(false, 0x100u, false)]
+    public void DrawWithoutATarget_RasterizesOnlyForTheQueryThatCountsIt(bool inQuery, uint countControl, bool drawn)
+    {
+        var banks = PixelStoreBanks();
+        banks.Shader.Pixel.Address = 0;
+        banks.Context.DepthCountControl = countControl;
+        banks.Context.AntialiasingConfig.SampleCountLog2 = 2;
+        _executor.DrawAuto(1, banks, Auto(3) with { InOcclusionQuery = inQuery });
+
+        Assert.Equal(drawn, _host.Calls.Any(call => call.StartsWith("draw 3", StringComparison.Ordinal)));
+        if (!drawn)
+        {
+            return;
+        }
+
+        var rendering = Assert.Single(_host.BegunRenderings);
+        Assert.True(rendering.RasterizesWithoutAttachments);
+        Assert.Equal((36u, 18u, 4u), (rendering.Width, rendering.Height, rendering.Samples));
+    }
+
+    [Fact]
+    public void TargetlessDrawInsideAQuery_IsNeverRetained()
+    {
+        _host.RetainTargetlessDraws = true;
+        _pipelines.Graphics = Programs(pixelStage: Stage(Program(ShaderStageKind.Pixel, images: [new ImageResourceInfo(ImageResourceClass.Sampled, false)])));
+        var banks = TargetlessBanks();
+        banks.Context.DepthCountControl = 1u << 8;
+        _executor.DrawAuto(1, banks, Auto(3) with { InOcclusionQuery = true });
+
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void PixelProgramWritingABuffer_DrawsAndIsNeverRetained()
     {

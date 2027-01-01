@@ -49,6 +49,15 @@ public static class ShaderPrewarmCompiler
         out IGuestCompiledShader? compiled, out string error) =>
         TryCompileGraphicsPrewarm(item, compiler, null, out compiled, out error, out _);
 
+    /// <summary>Makes a decoded record's program one that reads sample 0's location as draw state.</summary>
+    public static void TakeSampleLocationsPerDraw(ShaderCorpusRecord record)
+    {
+        if (record.Options is { } options)
+        {
+            options.PixelSampleZeroState = PixelSampleZero.WithLocationsPerDraw(options.PixelSampleZeroState);
+        }
+    }
+
     // How a storage image table may be indexed is not part of the budget a graphics record is planned under: it only
     // picks the translator's form, so a record made before the host answered it is current and is translated with it. How
     // compute samplers bind does not touch a graphics program.
@@ -62,10 +71,12 @@ public static class ShaderPrewarmCompiler
     /// refuses for its image binding policy under the same budget is stale too (an admission rule that changed).
     /// <paramref name="bindlessHeap"/> is what the live host answers (IShaderPipelineHost.SupportsBindlessHeap): the list
     /// does not keep it, and a program planned without the heap is another one than the draw asks for.
+    /// <paramref name="sampleLocationsPerDraw"/> is IRenderHost.TakesSampleLocationsPerDraw: a record of a session that baked
+    /// the locations in gives the one program the draws ask for now.
     /// </summary>
     public static bool TryCompileGraphicsPrewarm(in GraphicsPrewarmList.Item item, IGuestGpuBackend compiler,
         StableImageDescriptorLimits? imageLimits, out IGuestCompiledShader? compiled, out string error, out bool stale,
-        bool bindlessHeap = false)
+        bool bindlessHeap = false, bool sampleLocationsPerDraw = false)
     {
         compiled = null;
         stale = false;
@@ -85,6 +96,11 @@ public static class ShaderPrewarmCompiler
             }
 
             record = record with { Host = record.Host with { BindlessHeap = bindlessHeap } };
+            if (sampleLocationsPerDraw)
+            {
+                TakeSampleLocationsPerDraw(record);
+            }
+
             if (!ShaderCorpus.TryBuildRequest(record, out var request, out error))
             {
                 // Same budget, but the plan's admission (StableImageDescriptorLimits.Fits) decides the other policy now:

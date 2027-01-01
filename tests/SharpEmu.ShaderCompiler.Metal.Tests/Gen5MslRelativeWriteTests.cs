@@ -107,6 +107,58 @@ public sealed class Gen5MslRelativeWriteTests(ITestOutputHelper output)
         Assert.Equal(expected, Execute(shader, buffer));
     }
 
+    // Every relative access writes out an arm per register the program names, so a program that is mostly relative moves
+    // over most of the file (a transform) keeps the file as an array: 128 registers and 40 or 80 writes and reads.
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(40, true)]
+    public void AProgramOfRelativeMovesOverMostOfTheFileKeepsTheArray(int moves, bool array)
+    {
+        List<uint> words = [];
+        for (var register = 20u; register < 148; register++)
+        {
+            words.AddRange([0x7E0002FFu | (register << 17), 1000 + register]); // v_mov_b32 v[register], 1000 + register
+        }
+
+        words.AddRange(
+        [
+            0x340A0082,                             // v_lshlrev_b32 v5, 2, v0
+            0xE0300000, 0x80020100,                 // buffer_load_dword v1, off, s[8:11], 0
+            0xBF8C3F70,                             // s_waitcnt vmcnt(0)
+            0x7E080501, 0xBEFC0304,                 // v_readfirstlane_b32 s4, v1; s_mov_b32 m0, s4
+        ]);
+        for (var move = 0; move < moves; move++)
+        {
+            words.AddRange(
+            [
+                0x7E068714,                         // v_movrels_b32 v3, v20
+                0x4A040681,                         // v_add_nc_u32 v2, 1, v3
+                0x7E2A8502,                         // v_movreld_b32 v21, v2
+            ]);
+        }
+
+        words.AddRange([0xE0701000u | ResultOffset, 0x80020305, 0xBF810000]); // buffer_store_dword v3, v5, s[8:11], 0 offen; s_endpgm
+        var shader = Gen5ComputeFixtures.CompileRequestOrThrow(
+            new Gen5ComputeFixture("relative-moves", [.. words], StoreScalarResourceBase: 8, StoreBackingBytes: BufferBytes));
+
+        Assert.Equal(array, shader.Source.Contains("uint v[256] = {};", StringComparison.Ordinal));
+        Assert.Equal(!array, shader.Source.Contains("uint sharpemu_far_registers[256];", StringComparison.Ordinal));
+        output.WriteLine($"{moves} moves: {shader.Source.Length} characters");
+        if (MetalNative.IsAvailable)
+        {
+            // Each step reads v[20 + 3] and writes one more than it to v[21 + 3], so every read gives the first value.
+            var buffer = new byte[BufferBytes];
+            BinaryPrimitives.WriteInt32LittleEndian(buffer, 3);
+            var expected = buffer.ToArray();
+            for (var lane = 0; lane < Lanes; lane++)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(expected.AsSpan(ResultOffset + lane * 4), 1023);
+            }
+
+            Assert.Equal(expected, Execute(shader, buffer));
+        }
+    }
+
     private static byte[] Execute(Gen5MslShader shader, byte[] buffer)
     {
         Assert.True(MetalNative.TryCompileLibrary(shader.Source, out var library, out var compileError), compileError);

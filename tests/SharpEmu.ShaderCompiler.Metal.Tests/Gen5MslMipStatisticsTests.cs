@@ -83,6 +83,25 @@ public sealed class Gen5MslMipStatisticsTests(ITestOutputHelper output)
         return shader!;
     }
 
+    // Tested for depth after the shader, a program takes its lanes behind an access to device memory (RunsQuadsNoThreadExecutes),
+    // and that access makes Metal shade every sample of a pixel: without the counters it is not in the pipeline either.
+    [Fact]
+    public void TheAccessAheadOfTheEntryExecComesAndGoesWithTheCounters()
+    {
+        const string access = "{ (void)atomic_load_explicit(sharpemu_resources.step_report";
+        // A program that keeps each lane's own bit takes no lanes, and makes no access.
+        Assert.DoesNotContain(access, PixelSample("ImageSample", recordStatistics: true).Source);
+        var options = new Gen5MslCodegenOptions { SinglePixelLanes = false, PixelLaneBits = false };
+        var counted = PixelSample("ImageSample", recordStatistics: true, options: options).Source;
+        Assert.DoesNotContain("[[early_fragment_tests]]", counted);
+        var at = counted.IndexOf(access, StringComparison.Ordinal);
+        Assert.True(at >= 0, counted);
+        Assert.Contains($"if ({Gen5MslShader.MipStatisticsFunctionConstantName}) {{ if (", counted[counted.LastIndexOf('\n', at)..at]);
+
+        Assert.DoesNotContain(access, PixelSample("ImageSample", recordStatistics: false, options: options).Source);
+        CompileWhenRequired(counted);
+    }
+
     [Theory]
     [InlineData("ImageSample", "calculate_unclamped_lod(")]
     [InlineData("ImageSampleB", "calculate_unclamped_lod(")]
@@ -167,8 +186,8 @@ public sealed class Gen5MslMipStatisticsTests(ITestOutputHelper output)
         var name = Gen5MslShader.MipStatisticsFunctionConstantName;
         Assert.Contains(
             $"constant bool {name} [[function_constant({Gen5MslShader.MipStatisticsFunctionConstantIndex})]];", shader.Source);
-        var constantGuard = shader.Source.IndexOf($"if ({name})", StringComparison.Ordinal);
         var fieldGuard = shader.Source.IndexOf(" & 0x8000u) == 0u)", StringComparison.Ordinal);
+        var constantGuard = shader.Source.LastIndexOf($"if ({name})", fieldGuard, StringComparison.Ordinal);
         var call = shader.Source.IndexOf("sharpemu_mip_stats(sharpemu_resources.", StringComparison.Ordinal);
         Assert.True(constantGuard >= 0 && constantGuard < fieldGuard && fieldGuard < call, shader.Source);
         // The shader-data load is behind the constant too, so a pipeline without the counters

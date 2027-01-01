@@ -104,6 +104,16 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool SupportsMixedAttachmentSamples { get; set; }
 
+    public bool SupportsMixedDepthSamples { get; set; }
+
+    bool IRenderHost.SupportsMixedDepthSamples(uint depthSamples, bool sameAtOneSample) => SupportsMixedDepthSamples || (StandsInWhereSame && sameAtOneSample);
+
+    public bool StandsInWhereSame { get; set; }
+
+    public bool SupportsMixedColorSamples { get; set; }
+
+    public bool TakesSampleLocationsPerDraw { get; set; }
+
     public int MixedSampleFallbackPreparations { get; private set; }
 
     void IRenderHost.PrepareMixedSampleFallback() => MixedSampleFallbackPreparations++;
@@ -260,6 +270,20 @@ internal sealed class RecordingRenderHost : IRenderHost
     public bool LeavesOutDepthWritesWhileCompiling { get; set; }
 
     public bool LeavesOutMipStatisticsWhileCompiling { get; set; }
+
+    // As a host that says nothing of its own about them, unless a test does.
+    public bool? LeavesOutDepthOnly { get; set; }
+
+    public bool LeavesOutDepthOnlyWhileCompiling => LeavesOutDepthOnly ?? LeavesOutDepthWritesWhileCompiling;
+
+    // What the draw asked about does to its targets.
+    public (DynamicDrawState Draw, bool Blends)? AskedAboutDraw { get; private set; }
+
+    public bool MayLeaveOutWhileCompiling(in RenderingState rendering, in DynamicDrawState draw, bool blends)
+    {
+        AskedAboutDraw = (draw, blends);
+        return MayLeaveOutWhileCompiling(in rendering);
+    }
 
     // The host's say on the targets: true stands in for targets rebuilt every frame.
     public bool TargetsRebuiltEveryFrame { get; set; } = true;
@@ -1175,7 +1199,8 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
 
         ref readonly var plane = ref rendering.DepthStencilAttachment;
         return $"colors=[{targets}] attachments=[{string.Join(",", attachments)}] depth={depth.HasTarget} " +
-            $"depth_format={(depth.HasTarget ? plane.Format : default)} planes={plane.HasDepth}/{plane.HasStencil} samples={rendering.Samples} " +
+            $"depth_format={(depth.HasTarget ? plane.Format : default)} planes={plane.HasDepth}/{plane.HasStencil} " +
+            $"samples={rendering.Samples}/{rendering.ColorSamples}/{rendering.SubstitutedColorSamples} " +
             $"topology={topology} restart={restart} blend_off={disableBlending} vs={vertex.Id:X} ps={(pixelInput is null ? 0 : pixel.Id):X}";
     }
 

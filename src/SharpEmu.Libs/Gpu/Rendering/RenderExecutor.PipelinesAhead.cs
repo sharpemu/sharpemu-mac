@@ -122,7 +122,7 @@ public sealed partial class RenderExecutor
         }
 
         DropUnwrittenColorTargets(context, ref state, state.PixelActive ? programs.PixelInput.StageRef.Program : null);
-        if (!TryPredictRendering(ref state))
+        if (!TryPredictRendering(context, ref state))
         {
             return PipelineAheadResult.Targets;
         }
@@ -210,32 +210,29 @@ public sealed partial class RenderExecutor
 
     // What of the rendering state RenderRecorder.AcquireAttachments will make reaches the pipeline key: the attachment
     // formats and the sample count. False for targets it refuses or draws another way.
-    private bool TryPredictRendering(ref DrawState state)
+    private bool TryPredictRendering(ContextRegisters context, ref DrawState state)
     {
         ref var rendering = ref state.Rendering;
         rendering = default;
         rendering.ColorAttachmentCount = state.ColorCount;
-        var samples = 0u;
         for (var index = 0; index < state.ColorCount; index++)
         {
             ref readonly var resolution = ref state.Colors[index].Resolution;
-            if (samples != 0 && samples != resolution.Samples)
-            {
-                return false;
-            }
-
-            samples = resolution.Samples;
             rendering.ColorAttachments[index] = PredictedAttachment(resolution.AttachmentFormat, hasDepth: false, hasStencil: false);
         }
 
+        var (fewest, most) = MixedSampleRules.ColorSampleRange(DrawState.BoundColors(ref state));
+        if (fewest != most && !_host.SupportsMixedColorSamples)
+        {
+            return false;
+        }
+
+        var depthSamples = 0u;
         if (state.Depth.HasTarget)
         {
             var target = state.Depth.Target.Target;
-            if (samples == 0)
-            {
-                samples = target.Samples;
-            }
-            else if (samples != target.Samples && (DropMixedSampleDepth || samples > target.Samples || !_host.SupportsMixedDepthSamples))
+            depthSamples = target.Samples;
+            if (DropMixedSampleDepth && most != 0 && most != depthSamples)
             {
                 return false;
             }
@@ -245,7 +242,16 @@ public sealed partial class RenderExecutor
                 (aspects & GpuImageAspect.DepthBit) != 0, (aspects & GpuImageAspect.StencilBit) != 0);
         }
 
-        rendering.Samples = samples == 0 ? 1 : samples;
+        if (MixedSampleRules.ScopeSamples(fewest, most, depthSamples, _host.SupportsMixedAttachmentSamples,
+                depthSamples != 0 && _host.SupportsMixedDepthSamples(depthSamples, MixedSampleRules.SameAtOneSample(context, in state))) is not { } counts)
+        {
+            return false;
+        }
+
+        rendering.Samples = counts.Samples;
+        rendering.ColorSamples = counts.ColorSamples;
+        rendering.SubstitutedColorSamples = counts.SubstitutedColorSamples;
+        rendering.CoverageSamples = counts.SubstitutedColorSamples != 0 ? MixedSampleRules.CoverageSamples(context, counts.Samples) : 0;
         return true;
     }
 

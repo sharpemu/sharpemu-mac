@@ -48,6 +48,10 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
     private static uint[] DoubleSample() =>
         [.. Sample[..31], Sample[29], Sample[30], .. Patch(Sample, (33, 0xBF89FFF1))[31..]];
 
+    // The sample of a table whose T#s lie 16 bytes into their 32-byte steps, the 16 added to the key: s_addk_i32 s100, 0x10
+    // after the waterfall's shift, the loop's s_cbranch_execnz moved back a word (-14).
+    private static uint[] AddedOffsetSample() => [.. Sample[..25], 0xB7E40010, .. Patch(Sample, (33, 0xBF89FFF2))[25..]];
+
     private static uint[] Patch(uint[] words, params (int Index, uint Word)[] patches)
     {
         var patched = words.ToArray();
@@ -89,7 +93,7 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
     }
 
     private static ShaderCompileRequest Request(uint[] words, bool bindlessHeap, out ResourceSnapshot snapshot, uint tableBytes = Entries * 32,
-        uint imageType = Type2DArray, ShaderStage stage = ShaderStage.Compute)
+        uint imageType = Type2DArray, ShaderStage stage = ShaderStage.Compute, bool perPixel = false)
     {
         var guest = Guest(tableBytes, imageType);
         bool Read(ulong address, out uint word)
@@ -116,7 +120,30 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
             WaveSize = 32,
             LocalSizeX = stage == ShaderStage.Compute ? (uint)Lanes : 1u,
             PixelGuestWave32 = stage == ShaderStage.Pixel,
+            PixelPerPixelSampleInputs = perPixel,
+            PixelOutputs = stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)] : [],
         };
+    }
+
+    // The waterfall in a pixel shader, the texel exported to mrt0 (PixelProgram of BindlessHeapSceneTests).
+    private static readonly uint[] PixelSample =
+    [
+        0xF4080200, 0xFA000010, 0xF4080600, 0xFA000020, 0xF4080700, 0xFA000030, 0xBF8CC07F, 0x7E0202FF,
+        0x00014000, 0xE0301000, 0x80060201, 0xBF8C3F70, 0x2C160484, 0x7E0802F0, 0x7E0A02F0, 0x7E0C02F2,
+        0x7E0E0280, 0xBE86047E, 0x7E260281, 0x7EC8050B, 0xBE94047E, 0x7DA41664, 0x8F648564, 0x7E260280,
+        0xF42C0304, 0xC8000000, 0xBF8CC07F, 0xF0900F28, 0x00E31404, 0xBEFE0414, 0x7DAA2680, 0xBF89FFF3,
+        0xBEFE0406, 0xBF8C3F70, 0xF800180F, 0x17161514, 0xBF810000,
+    ];
+
+    internal static ShaderCompileRequest PixelRequest(bool perPixel) => Request(PixelSample, bindlessHeap: true, out _, stage: ShaderStage.Pixel, perPixel: perPixel);
+
+    // A compute program keeps the atomics: it has no samples to shade.
+    [Fact]
+    public void AComputeProgramMarksTheHeapWithAtomics()
+    {
+        Assert.True(Gen5MslTranslator.TryCompileProgram(Request(Sample, bindlessHeap: true, out _), out var shader, out var error), error);
+
+        Assert.Contains("atomic_fetch_or_explicit(&sharpemu_resources.heap_feedback", shader!.Source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -306,14 +333,16 @@ public sealed class MetalBindlessHeapTests(ITestOutputHelper output)
     // Record e holds texture (e * 37) % 64, except every seventh, whose element is null; keys past the view read the null
     // element. Every read element is marked, and nothing else; also when the block reads each record twice and marks it
     // once (ARecordReadTwiceInABlockIsMarkedOnce).
+    // So it is when the program adds the descriptor's offset in a record to its key (AddedOffsetSample).
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void EveryLaneReadsTheElementOfItsRecordAndMarksIt(bool twice)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void EveryLaneReadsTheElementOfItsRecordAndMarksIt(bool twice, bool addedOffset)
     {
         if (!DeviceGate()) return;
 
-        var request = Request(twice ? DoubleSample() : Sample, bindlessHeap: true, out var snapshot);
+        var request = Request(twice ? DoubleSample() : addedOffset ? AddedOffsetSample() : Sample, bindlessHeap: true, out var snapshot);
         var slot = BindlessHeap.ImageSlot(ImageDescriptorBinding.ForImage(request.Resources.Info.Images[0])!.Value);
         Assert.Equal(BindlessHeap.VolumeLayerSlot, slot);
         var textures = Enumerable.Range(0, 64)

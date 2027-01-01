@@ -1320,7 +1320,11 @@ public sealed partial class ShaderPrewarmList : IDisposable
                 {
                     // By the record's identity, not its bytes: records that differ only in a buffer's stride word load
                     // as one.
-                    var record = DeserializeCompute(payload);
+                    if (DeserializeCompute(payload) is not { } record)
+                    {
+                        return true;
+                    }
+
                     NoteHeapRecords(record.PreferHeapRecords, record.Hash, record.CodeSize, record.ContinuationAddressOffset);
                     NoteBufferFlags(record);
                     _computePrograms.TryAdd((record.Hash, record.CodeSize), 0);
@@ -1749,16 +1753,23 @@ public sealed partial class ShaderPrewarmList : IDisposable
         WriteSpecialization(writer, record.Specialization);
         writer.Write(record.Linked is not null);
         record.Linked?.Write(writer);
-        // Optional extension, a bit set (1: device record counts, 2: heap records): old records retain their ordinary
+        // Optional extension, a bit set (1: device record counts, 4: heap records): old records retain their ordinary
         // resource plan and byte identity.
-        var extension = (record.DeviceRecordCounts ? 1 : 0) | (record.PreferHeapRecords ? 2 : 0);
+        var extension = (record.DeviceRecordCounts ? 1 : 0) | (record.PreferHeapRecords ? HeapRecordsBit : 0);
         if (extension != 0) writer.Write((byte)extension);
 
         writer.Flush();
         return stream.ToArray();
     }
 
-    private static ComputePrewarmRecord DeserializeCompute(byte[] payload)
+    // Bit 2 was the heap records' before the sessions counted only the images a prepared program's tables name: they set it
+    // for programs whose tables merely reserve many slots, and it kept those on the heap at every later launch. Nothing in
+    // such a record tells the two apart, so it is left out, and the session that uses the program decides again.
+    private const int UncountedHeapRecordsBit = 2;
+    private const int HeapRecordsBit = 4;
+
+    // Null for a record whose choice of heap records is not to be kept (UncountedHeapRecordsBit).
+    private static ComputePrewarmRecord? DeserializeCompute(byte[] payload)
     {
         using var reader = new BinaryReader(new MemoryStream(payload));
         var hash = reader.ReadUInt64();
@@ -1805,9 +1816,10 @@ public sealed partial class ShaderPrewarmList : IDisposable
         if (reader.BaseStream.Position + 1 == reader.BaseStream.Length)
         {
             var extension = reader.ReadByte();
-            if (extension is 0 or > 3) throw new ArgumentException("Unknown prewarm compute extension.");
+            if (extension is 0 or > 5) throw new ArgumentException("Unknown prewarm compute extension.");
+            if ((extension & UncountedHeapRecordsBit) != 0) return null;
             deviceRecordCounts = (extension & 1) != 0;
-            preferHeapRecords = (extension & 2) != 0;
+            preferHeapRecords = (extension & HeapRecordsBit) != 0;
         }
         if (reader.BaseStream.Position != reader.BaseStream.Length)
             throw new ArgumentException("Trailing prewarm compute data.");

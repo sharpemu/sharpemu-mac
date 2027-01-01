@@ -126,7 +126,10 @@ public readonly record struct DynamicDrawState(
     float PointSizeMin = 0f,
     float PointSizeMax = 8191.875f,
     // GE_CNTL's break at the end of an instance: a mesh workgroup holds vertices of one instance only.
-    bool BreakMeshAtInstance = false);
+    bool BreakMeshAtInstance = false,
+    // Where sample 0 lies in the four pixels of a quad (PixelSampleZero.PackLocations), for a pixel program that reads it as draw
+    // state; zero unless the host takes it (IRenderHost.TakesSampleLocationsPerDraw).
+    uint SampleZeroLocations = 0);
 
 // The host-side descriptors of one shader stage, prepared before the draw or dispatch records.
 public interface IPreparedBindings
@@ -576,6 +579,9 @@ public interface IRenderHost
     // for the depth target as for the colour targets.
     bool LeavesOutDepthWritesWhileCompiling => false;
 
+    // True when one that writes depth or stencil may do so without a colour target too: a shadow map or a depth prepass.
+    bool LeavesOutDepthOnlyWhileCompiling => LeavesOutDepthWritesWhileCompiling;
+
     // True when such a draw may write mip statistics (texture-streaming feedback) too.
     bool LeavesOutMipStatisticsWhileCompiling => false;
 
@@ -588,6 +594,11 @@ public interface IRenderHost
     // only for targets it knows are rebuilt from nothing every frame, so that the frame being
     // recorded is the only one that misses the draw.
     bool MayLeaveOutWhileCompiling(in RenderingState rendering) => false;
+
+    // The same with what the draw does to its targets, for a host that knows more kinds of them. blends: it blends into every
+    // colour target, over what other draws put there.
+    bool MayLeaveOutWhileCompiling(in RenderingState rendering, in DynamicDrawState draw, bool blends) =>
+        MayLeaveOutWhileCompiling(in rendering);
 
     void BindResources(IPreparedBindings prepared);
 
@@ -610,10 +621,25 @@ public interface IRenderHost
     bool SamplesDepthAttachment(in DepthAttachmentState depth) => true;
 
     /// <summary>
-    /// Whether a pass may attach a depth target with more samples than its colour targets: the
+    /// Whether a pass may attach a depth target of this many samples, more than its colour targets have: the
     /// host then draws the pass at the colour's sample count against a stand-in for the depth.
+    /// <paramref name="sameAtOneSample"/>: the draw leaves the same picture that way (MixedSampleRules.SameAtOneSample).
     /// </summary>
-    bool SupportsMixedDepthSamples => false;
+    bool SupportsMixedDepthSamples(uint depthSamples, bool sameAtOneSample) => false;
+
+    /// <summary>
+    /// Whether the color attachments of one draw may differ in sample count (CB_COLORn_ATTRIB.NUM_FRAGMENTS is each
+    /// target's own). The host draws at the highest count, through temporaries for the attachments below it
+    /// (<see cref="RenderingState.SubstitutedColorSamples"/> is the lowest count) and into the others directly.
+    /// </summary>
+    bool SupportsMixedColorSamples => false;
+
+    /// <summary>
+    /// Whether a pixel program reads the programmed location of sample 0 as state of its draw
+    /// (<see cref="DynamicDrawState.SampleZeroLocations"/>, PixelSampleZero.PerDrawFlag). The locations are part of the program
+    /// otherwise, which is then another one whenever the guest moves them.
+    /// </summary>
+    bool TakesSampleLocationsPerDraw => false;
 
     // The next draw stores to buffers or storage images; called before its BeginRendering.
     void PrepareMemoryWritingDraw() { }

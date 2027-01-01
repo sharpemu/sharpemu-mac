@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Abstractions;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using BindingLayout = SharpEmu.ShaderCompiler.Resources.BindingLayout;
@@ -146,6 +148,45 @@ public sealed class RenderExecutorCompilingDrawTests : IDisposable
         Assert.Contains("may_leave_out", _host.Calls);
         Assert.Equal(rebuilt, AskedWithoutWaiting);
         Assert.Equal(!rebuilt, Drawn);
+    }
+
+    // A depth write without a colour target (a shadow map, a prepass) is a question of its own, answered before the draw
+    // acquires anything, so its programs are awaited up front like any other draw's that waits.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ADepthWriteWithoutAColourTargetIsAskedAboutApart(bool allowed)
+    {
+        _host.LeavesOutDepthWritesWhileCompiling = true;
+        _host.LeavesOutDepthOnly = allowed;
+        var banks = Banks(withDepth: true);
+        banks.Context.RenderTargetMask = 0;
+        banks.Context.ColorTargets[0] = default;
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthControl = (1u << 1) | (1u << 4) | (1u << 2) };
+        _executor.DrawAuto(1, banks, Auto(3));
+
+        Assert.Equal(allowed, AskedWithoutWaiting);
+        Assert.Equal(!allowed, Drawn);
+        Assert.Equal(!allowed, AwaitedPrograms >= 0);
+    }
+
+    // The host is told whether the draw tests and writes depth, through which viewport, and whether it only blends.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheHostIsToldWhatTheDrawDoesToItsTargets(bool blends)
+    {
+        _host.LeavesOutDepthWritesWhileCompiling = true;
+        var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthControl = (1u << 1) | (1u << 4) | (blends ? 0 : 1u << 2) };
+        banks.Context.BlendControls[0] = BlendRegisters.Decode(blends ? (1u << 30) | 1u : 1u);
+        _executor.DrawAuto(1, banks, Auto(3));
+
+        Assert.NotNull(_host.AskedAboutDraw);
+        var (draw, blended) = _host.AskedAboutDraw.Value;
+        Assert.Equal(blends, blended);
+        Assert.Equal((true, !blends, GpuCompareOp.Less), (draw.DepthTestEnabled, draw.DepthWriteEnabled, draw.DepthCompare));
+        Assert.Equal((64f, 64f), (draw.ViewportWidth, Math.Abs(draw.ViewportHeight)));
     }
 
     [Fact]

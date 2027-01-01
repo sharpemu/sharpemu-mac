@@ -68,12 +68,14 @@ internal static class Cx
     public const uint PaSuScModeCntl = 0x205;
     public const uint PaClVteCntl = 0x206;
     public const uint PaClVsOutCntl = 0x207;
+    public const uint PaClObjPrimIdCntl = 0x20D;
     public const uint PaSuLineCntl = 0x282;
     public const uint PaScModeCntl0 = 0x292;
     public const uint GeMaxOutputPerSubgroup = 0x1FF;
     public const uint VgtGsOnchipCntl = 0x291;
     public const uint VgtGsOutPrimType = 0x29B;
     public const uint GeNggSubgroupCntl = 0x2D3;
+    public const uint VgtDrawPayloadCntl = 0x2A6;
     public const uint VgtShaderStagesEn = 0x2D5;
     public const uint DbAlphaToMask = 0x2DC;
     public const uint PaSuPolyOffsetDbFmtCntl = 0x2DE;
@@ -131,6 +133,7 @@ internal static class Uc
 {
     public const uint VgtPrimitiveType = 0x242;
     public const uint VgtIndexType = 0x243;
+    public const uint VgtObjectId = 0x248;
 }
 
 /// <summary>VGT_PRIMITIVE_TYPE values.</summary>

@@ -184,6 +184,21 @@ public sealed class GraphicsPrewarmReplayTests : IDisposable
         Assert.Single(again.Loaded());
     }
 
+    // Who listens hears of what the session adds, once, as the next start will load it.
+    [Fact]
+    public void AListenerIsHandedWhatTheNextStartLoads()
+    {
+        var added = new List<GraphicsPrewarmList.Item>();
+        RecordDraw(mipStatistics: true, beforeDraw: list => list.Added = added.Add);
+        RecordDraw(mipStatistics: true, beforeDraw: list => list.Added = added.Add);
+        var item = Assert.Single(added);
+        using var next = GraphicsPrewarmList.Open(_directory);
+        Assert.NotNull(next);
+        var loaded = Assert.Single(next.Loaded());
+        Assert.Equal((loaded.Identity, loaded.Code.Key), (item.Identity, item.Code.Key));
+        Assert.Equal(loaded.Body, item.Body);
+    }
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     private static WeakReference BodyOfTheOnlyProgram(GraphicsPrewarmList list) => new(Assert.Single(list.Loaded()).Body);
 

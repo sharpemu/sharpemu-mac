@@ -80,9 +80,9 @@ internal sealed class IdleThreadMonitor(
                 Inspect(thread, period);
             }
 
-            if (_logs && period % PeriodsPerSleepReport == PeriodsPerSleepReport - 1 && IdleWaitHooks.IsInUse)
+            if (_logs && period % PeriodsPerSleepReport == PeriodsPerSleepReport - 1 && (IdleWaitHooks.IsInUse || IdleClockWaits.CountSleeps() != 0))
             {
-                Console.Error.WriteLine($"[LOADER][TRACE] Idle guest loops: {IdleWaitHooks.CountSleeps()} sleeps so far.");
+                Console.Error.WriteLine($"[LOADER][TRACE] Idle guest loops: {IdleWaitHooks.CountSleeps() + IdleClockWaits.CountSleeps()} sleeps so far.");
             }
 
             if (_suspects.Count > threads.Count * 2)
@@ -120,9 +120,11 @@ internal sealed class IdleThreadMonitor(
             return;
         }
 
-        if (TryHandle(thread, handle))
+        // A thread can wait in more than one place, a main loop for its jobs and for the GPU: what is left of a core after one
+        // of its loops sleeps is looked at again soon, and so is a loop that was proven once.
+        if (Look(thread, handle) != Finding.Nothing)
         {
-            suspect.Backoff = LongestBackoffPeriods;
+            suspect.Backoff = 1;
         }
 
         suspect.NextProof = period + suspect.Backoff;
@@ -148,14 +150,45 @@ internal sealed class IdleThreadMonitor(
         }
 
         var stack = thread.StackAround(state.StackPointer);
-        return IdleLoopProver.Prove(CreateMachine(thread, state), stack.Start, stack.End, out reason);
+        reason = string.Empty;
+        foreach (var pause in IdleLoopProver.PauseMicroseconds)
+        {
+            var copy = new GuestMachineState();
+            copy.CopyFrom(state);
+            var machine = CreateMachine(thread, copy, pause);
+            if (IdleLoopProver.Prove(machine, stack.Start, stack.End, out reason, DirectExecutionBackend.TranslatesGuestCode) is { } loop)
+            {
+                return loop;
+            }
+
+            if (!machine.WatchedClock)
+            {
+                break;
+            }
+        }
+
+        return null;
     }
 
-    private bool TryHandle(in GuestThread thread, DirectExecutionBackend.HostThreadHandle handle)
+    private enum Finding
+    {
+        /// <summary>It works, or waits in a loop that sleeps already.</summary>
+        Nothing,
+
+        /// <summary>A loop proven for the first time, or put to sleep now.</summary>
+        NewLoop,
+    }
+
+    private Finding Look(in GuestThread thread, DirectExecutionBackend.HostThreadHandle handle)
     {
         if (FindLoop(thread, handle, out var reason) is not { } loop)
         {
             return Refuse(thread, reason);
+        }
+
+        if (IdleClockWaits.IsInstalled(loop))
+        {
+            return Finding.Nothing;
         }
 
         if (IdleWaitHooks.IsInstalled(loop))
@@ -168,39 +201,51 @@ internal sealed class IdleThreadMonitor(
                     $"thread='{thread.Name}' round={loop.Instructions} instructions.");
             }
 
-            return true;
+            return Finding.Nothing;
         }
 
         if (_provenOnce.Add(loop.WaitCalls[0]))
         {
-            return false;
+            return Finding.NewLoop;
         }
 
-        var installed = IdleWaitHooks.TryInstall(loop, IdleWaitHooks.SingleWaiter);
+        var installed = loop.WaitsAtClock || IdleWaitHooks.TryInstall(loop, IdleWaitHooks.SingleWaiter);
+        if (loop.WaitsAtClock)
+        {
+            IdleClockWaits.Install(loop, IdleWaitHooks.SingleWaiter);
+        }
+
         Console.Error.WriteLine(
             $"[LOADER][INFO] Idle guest loop at 0x{loop.WaitCalls[0]:X} {(installed ? "waits without spinning" : "keeps spinning")}: " +
-            $"thread='{thread.Name}' round={loop.Instructions} instructions work_calls={loop.WorkCalls.Length}");
-        return installed;
+            $"thread='{thread.Name}' round={loop.Instructions} instructions work_calls={loop.WorkCalls.Length}" +
+            (loop.WaitsAtClock ? " at its clock read" : string.Empty) +
+            (loop.PausedTicks != 0 ? $" pause_us={loop.PausedTicks * 1_000_000.0 / IdleWaitHooks.CounterFrequency:F0}" : string.Empty));
+        return installed ? Finding.NewLoop : Finding.Nothing;
     }
 
-    private bool Refuse(in GuestThread thread, string reason)
+    private Finding Refuse(in GuestThread thread, string reason)
     {
         if (_logs && _reportedRefusals.Add(thread.Name + reason))
         {
             Console.Error.WriteLine($"[LOADER][TRACE] Busy guest thread '{thread.Name}' is not waiting: {reason}.");
         }
 
-        return false;
+        return Finding.Nothing;
     }
 
-    private GuestCodeInterpreter CreateMachine(GuestThread thread, GuestMachineState state) => new(
+    // For a loop that is known to wait, whatever it pauses.
+    private GuestCodeInterpreter CreateMachine(GuestThread thread, GuestMachineState state) =>
+        CreateMachine(thread, state, IdleLoopProver.PauseMicroseconds[^1]);
+
+    private GuestCodeInterpreter CreateMachine(GuestThread thread, GuestMachineState state, double pauseMicroseconds) => new(
         state,
         DirectExecutionBackend.TryReadGuestBytes,
         IsGuestCode,
         IdleWaitHooks.ResolveTarget,
         thread.ThreadPointer,
         threadPointerSlot,
-        ReadGuestCounter());
+        ReadGuestCounter(),
+        (ulong)(pauseMicroseconds * IdleWaitHooks.CounterFrequency / 1_000_000));
 
     // What rdtsc gives in guest code.
     private static ulong ReadGuestCounter()

@@ -92,7 +92,9 @@ public sealed unsafe partial class MetalDccMaterializationTests
         rig.Cache.AcquireTextureView(alias, in storageRequest);
         Assert.Equal(0, rig.Cache.TakeDeviceAliasPublishes());
         Assert.Equal(1, rig.Cache.TakeDeviceAliasReuses());
-        Assert.False(rig.Cache.GetImage(depth).IsGpuModified);
+        // The stencil its bind wrote is not among those bytes: the depth image owes that, and nothing else.
+        Assert.Equal(stencil, rig.Cache.GetImage(depth).IsGpuModified);
+        Assert.Equal(stencil, rig.Cache.GetImage(depth).OwesStencilAlone);
         Assert.True(rig.Cache.GetImage(depth).IsCpuDirty);
         Assert.True(rig.Cache.GetImage(alias).IsGpuModified);
 

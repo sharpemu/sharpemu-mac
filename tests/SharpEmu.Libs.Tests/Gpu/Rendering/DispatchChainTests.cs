@@ -769,6 +769,25 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(before.Unknown + 1, DispatchChainTally.OverlapsOrdered.Unknown);
     }
 
+    // A V# without records reaches no bytes: every access through it is out of range. The dispatch that binds one is placed by
+    // its other buffers, and the ones behind it are too.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABufferWithoutRecordsOrdersNothing(bool written)
+    {
+        var before = DispatchChainTally.OverlapsOrdered;
+        var none = BufferDescriptor(BufferA, 4, 0);
+        DispatchMarked(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        DispatchMarked(2, [written ? Written : Read, Written], [none, BufferDescriptor(BufferB, 4, 16)]);
+        DispatchMarked(3, [Written], [BufferDescriptor(BufferB + 0x100, 4, 16)]);
+        // Its other buffer reads what the first dispatch wrote.
+        DispatchMarked(4, [Read, Read], [none, BufferDescriptor(BufferA, 4, 16)]);
+
+        Assert.Equal([true, true, true, false], _host.DispatchOverlaps);
+        Assert.Equal(before.Unknown, DispatchChainTally.OverlapsOrdered.Unknown);
+    }
+
     // A marked dispatch sampling an image beside one that wrote an image meets it only where their data does (the span
     // the request builders resolve); SHARPEMU_DISPATCH_OVERLAP_IMAGE_SPANS=0 makes any written image meet every other.
     [Theory]

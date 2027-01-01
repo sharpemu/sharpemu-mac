@@ -534,6 +534,37 @@ public sealed class DeferredCommandThreadTests
         }
     }
 
+    // A look past a job's closed gate may read nothing that a store named ahead of the job still changes, whatever kind of item
+    // carries it; what is queued behind the job is not its business.
+    [Fact]
+    public void EveryNamedStoreAheadOfAJobHoldsItsRangeForALookPastTheGate()
+    {
+        var host = new RecordingCommandStreamHost();
+        var producer = new DeferredCommandThread(new CommandStreamQueue(host), host.Memory, _ => { }, null, () => { }, false);
+        Assert.False(producer.NamedStoreHolds(0, 0x1000, 0x1000));
+        producer.PostRange(() => { }, 0x1000, 0x100);
+        producer.PostRange(() => { }, 0x2000, 0x100, ungated: true);
+        producer.PostLabel(() => { }, 0x3000, 8);
+        const ulong stored = RecordingCommandStreamHost.MemoryBase + 0x4000;
+        producer.PostWrite(stored, new byte[16]);
+        foreach (var (address, size) in new[] { (0x1000UL, 0x100UL), (0x2000UL, 0x100UL), (0x3000UL, 8UL), (stored, 16UL) })
+        {
+            Assert.True(producer.NamedStoreHolds(0, address + size - 4, 4), $"0x{address:X}");
+            Assert.True(producer.NamedStoreHolds(0, address - 4, 8), $"0x{address:X}");
+            Assert.False(producer.NamedStoreHolds(0, address + size, 4), $"0x{address:X}");
+            Assert.False(producer.NamedStoreHolds(0, address - 4, 4), $"0x{address:X}");
+            Assert.False(producer.NamedStoreHolds(-1, address, 4), $"0x{address:X}");
+        }
+
+        while (producer.HasWork)
+        {
+            Assert.True(producer.RunBatch(long.MaxValue, 64, () => { }) > 0);
+        }
+
+        Assert.False(producer.NamedStoreHolds(0, 0x1000, 0x4000));
+        Assert.False(producer.NamedStoreHolds(0, stored, 16));
+    }
+
     [Fact]
     public void AnUngatedWriteHoldsOnlyItsRangeForTheResolutionsAfterIt()
     {

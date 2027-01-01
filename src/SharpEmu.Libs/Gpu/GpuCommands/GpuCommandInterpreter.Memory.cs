@@ -723,7 +723,8 @@ public sealed partial class GpuCommandInterpreter
         }
 
         // The title reads LOD statistics: a host that left the counters out of its pipelines
-        // until now compiles them in from the next pipeline on.
+        // until now has them in every draw from here on. Every queue and every indirect buffer
+        // comes through here; a title that links the library's function was noted by the loader.
         MipStatistics.NoteTitleUsesCounters();
         var bufferSize = payload[0];
         var destination = (payload[1] & 0xFFFF_FFC0u) | ((ulong)payload[2] << 32);

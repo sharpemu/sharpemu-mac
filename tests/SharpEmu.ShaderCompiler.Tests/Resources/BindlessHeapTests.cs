@@ -89,7 +89,8 @@ public sealed class BindlessHeapTests
     // A T# table read through a 64-bit address at a lane-chosen offset (s_load from user data, no bound on the key) is a
     // heap record too: the address and the records up to the load's immediate make a raw V# over it, whose packed records
     // the shader picks by the load's dynamic offset. The shader reports the records it reads past that view, so the host
-    // can grow it.
+    // can grow it. This program adds 344 to its key (s_addk_i32) instead of naming it in the load: its T#s lie 24 bytes into
+    // the 32-byte steps from the address, where the view has to look for them.
     [Fact]
     public void AnImageReadFromAnAddressTableAtALaneChosenOffsetIsAHeapRecord()
     {
@@ -100,7 +101,7 @@ public sealed class BindlessHeapTests
         var record = Assert.Single(plan.HeapRecords);
         Assert.False(record.Sampler);
         var heap = plan.DescriptorSources[(int)record.Source].Heap!;
-        Assert.Equal((0u, BindlessHeap.ImageRecordBytes), (heap.Immediate, heap.RecordBytes));
+        Assert.Equal((0u, 344u, BindlessHeap.ImageRecordBytes), (heap.Immediate, heap.FieldImmediate, heap.RecordBytes));
         Assert.Equal(24u, plan.Memory[heap.KeyMemoryIndex].Pc);
 
         var userData = new uint[64];
@@ -109,9 +110,10 @@ public sealed class BindlessHeapTests
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
         var view = Assert.Single(snapshot.Heaps);
-        var records = heap.Immediate / BindlessHeap.ImageRecordBytes + 1;
-        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, records * BindlessHeap.ImageRecordBytes, 0), view with { Demand = 0 });
+        var records = heap.FieldImmediate / BindlessHeap.ImageRecordBytes + 1;
+        Assert.Equal(new BindlessHeapDescriptor(false, 0x0001_0000, records * BindlessHeap.ImageRecordBytes, 0, 344), view with { Demand = 0 });
         Assert.Equal(records, view.ViewRecords);
+        Assert.Equal(24u, HeapView.Of(view, first: 0, records).FieldOffset);
 
         var request = Request(program, bindlessHeap: true);
         Assert.Contains(heap.KeyMemoryIndex, request.IndirectOffsetKeyMemoryIndices);
@@ -142,7 +144,7 @@ public sealed class BindlessHeapTests
         var record = Assert.Single(plan.HeapRecords);
         var heap = plan.DescriptorSources[(int)record.Source].Heap!;
         var view = plan.DescriptorSources[(int)heap.HeapSource];
-        Assert.Equal((heap.Immediate / BindlessHeap.ImageRecordBytes + 1) * BindlessHeap.ImageRecordBytes, view.Dwords[2].ConstantU32);
+        Assert.Equal((heap.FieldImmediate / BindlessHeap.ImageRecordBytes + 1) * BindlessHeap.ImageRecordBytes, view.Dwords[2].ConstantU32);
         Assert.Contains(SpirvOp.AtomicUMax, Compile(Request(program, ShaderStage.Pixel, bindlessHeap: true)).Opcodes);
     }
 
@@ -477,6 +479,60 @@ public sealed class BindlessHeapTests
         // Each view of the program is its own: the records its shader reads past it are kept apart from the other's.
         Assert.NotEqual(0ul, snapshot.Heaps[0].Demand);
         Assert.NotEqual(snapshot.Heaps[0].Demand, snapshot.Heaps[1].Demand);
+    }
+
+    // A program can add a descriptor's offset in its record to the scalar key itself and leave the load's immediate zero, or
+    // split it between the two: Ghost of Tsushima's terrain reads the T#s at +0x40, +0x80 and +0xA0 of a 340-byte material so.
+    // Its view is at that offset all the same, and the shader adds only the load's immediate to the key it kept. The views
+    // used to be at the immediate alone: every texture but a record's first one read as null, and the sand lost its relief.
+    [Fact]
+    public void ADescriptorsOffsetAddedToTheKeyIsItsViewsOffset()
+    {
+        const uint Stride = 340;
+        var program = Program(
+            MoveScalarRegister(0, 16, 0),
+            MoveScalarRegister(4, 17, 1),
+            MoveScalarRegister(8, 18, 2),
+            MoveScalarRegister(12, 19, 3),
+            MoveScalarRegister(16, 24, 4),
+            MoveScalarRegister(20, 25, 5),
+            MoveScalarRegister(24, 26, 6),
+            MoveScalarRegister(28, 27, 7),
+            ReadFirstLane(32, 106, 7),
+            Sop2(36, "SMulI32", 106, Gen5Operand.Scalar(106), Operand(Stride)),
+            Sop2(44, "SAddI32", 40, Gen5Operand.Scalar(106), Operand(0x40)),
+            Sop2(52, "SAddU32", 41, Operand(0x40), Gen5Operand.Scalar(40)),
+            Sop2(60, "SAddI32", 42, Gen5Operand.Scalar(106), Operand(unchecked((uint)(0x20 - (int)Stride)))),
+            ScalarBufferLoad(68, 16, destination: 0, count: 8, dynamicOffsetRegister: 106),
+            ScalarBufferLoad(76, 16, destination: 8, count: 8, dynamicOffsetRegister: 40),
+            ScalarBufferLoad(84, 16, destination: 28, count: 8, immediateOffset: 0x20, dynamicOffsetRegister: 41),
+            ScalarBufferLoad(92, 16, destination: 44, count: 8, dynamicOffsetRegister: 42),
+            Image(100, "ImageSample", 0, 24),
+            Image(108, "ImageSample", 8, 24),
+            Image(116, "ImageSample", 28, 24),
+            Image(124, "ImageSample", 44, 24),
+            EndProgram(132));
+        // What each load's offset register holds past record * Stride, the load's immediate, and the field the two reach.
+        (int Added, uint Immediate, uint Field)[] reads = [(0, 0, 0), (0x40, 0, 0x40), (0x80, 0x20, 0xA0), (0x20 - (int)Stride, 0, 0x20)];
+
+        var plan = Extract(program, stage: ShaderStage.Compute, bindlessHeap: true);
+
+        Assert.Equal(reads.Length, plan.HeapRecords.Count);
+        Assert.Equal((uint)reads.Length, plan.Info.HeapViewCount);
+        var uses = Request(program, bindlessHeap: true).HeapImageByMemoryIndex.OrderBy(static use => use.Key).Select(static use => use.Value).ToArray();
+        for (var index = 0; index < reads.Length; index++)
+        {
+            var (added, immediate, field) = reads[index];
+            Assert.Equal(immediate, uses[index].Immediate);
+            var heap = new BindlessHeapDescriptor(false, 0x0001_0000, 6, Stride, plan.HeapRecordSources[uses[index].View].Immediate);
+            var view = HeapView.Of(heap, first: 1000, records: 6);
+            Assert.Equal(new HeapView(1000, Stride, field, 6), view);
+            Assert.Equal(heap.ViewKey, heap.ViewKey.ViewKey);
+            // The element the shader takes: the read's offset over the stride, at the view's field offset.
+            var offset = unchecked(3 * Stride + (uint)added + uses[index].Immediate);
+            Assert.Equal(view.FieldOffset, offset % view.Stride);
+            Assert.Equal(heap.Base + offset, view.DescriptorAddress(heap, offset / view.Stride));
+        }
     }
 
     // Where a view's descriptors are in guest memory. The records of a table are its elements: the T# 64 bytes into

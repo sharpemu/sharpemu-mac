@@ -1,5 +1,5 @@
 // The dwords of a BUFFER_LOAD_DWORDXn, placed and checked as an element (sharpemu_element_in_range, sharpemu_buffer_offset).
-__attribute__((noinline)) static uint4 sharpemu_load_device_element_apart(
+{{apart_linkage}} uint4 sharpemu_load_device_element_apart(
     device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words,
     ulong base, uint word3, uint index, uint records, uint soffset, uint stride, uint index_stride, uint offset, uint count)
 {

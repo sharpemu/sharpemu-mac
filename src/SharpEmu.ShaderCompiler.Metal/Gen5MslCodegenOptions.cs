@@ -578,6 +578,12 @@ public sealed record Gen5MslCodegenOptions(
     /// SHARPEMU_MSL_FLAT_ADDRESSES=0 searches again; the host reads the same variable and leaves the flat table out.</summary>
     public bool FlatDeviceAddresses { get; init; } = true;
 
+    /// <summary>The device-address lookup of a pixel program has no atomics, and where the pass shades once per pixel over more
+    /// depth samples (PixelPerPixelSampleInputs) no function of it is called: either makes Metal shade every sample, twice the
+    /// work or more in a two-sample pass. It reports by one byte a page and granule. Needs <see cref="FlatDeviceAddresses"/>.
+    /// SHARPEMU_MSL_PER_PIXEL_WALKS=0 has the lookup of the other stages again.</summary>
+    public bool PerPixelDeviceWalks { get; init; } = true;
+
     /// <summary>The dwords of a BUFFER_LOAD_DWORDXn or an S_BUFFER_LOAD_DWORDXn through a V# the program loads itself share one range
     /// test, one placement and one look into the flat table, four at a time (Gen5MslTranslator.SharedLoads.cs), instead of one each.
     /// Words and reports are the same. Needs <see cref="FlatDeviceAddresses"/>. SHARPEMU_MSL_SHARED_LOAD_TESTS=0 emits each dword on its own.</summary>
@@ -590,6 +596,14 @@ public sealed record Gen5MslCodegenOptions(
     /// so the common path is unchanged; words, fault feedback and the range cache are the same functions'.
     /// SHARPEMU_MSL_DEVICE_FALLBACK_CALLS=0 inlines every dword's walk again.</summary>
     public bool DeviceFallbackCalls { get; init; } = true;
+
+    /// <summary>A pixel program reads the bindless heap without atomics and, where the pass shades once per pixel over more
+    /// depth samples, without the functions of <see cref="HeapHelperThreshold"/>, for the reason given at
+    /// <see cref="PerPixelDeviceWalks"/>: the program of Ghost of Tsushima's near ground took 4.9 ms of a two-sample pass and
+    /// 2.2 of a one-sample one. It marks an element by a byte of its own (Gen5MslArgumentLayout.HeapPixelMarkWordBase), so no lane
+    /// loses another's mark, and asks for more records by a plain store. SHARPEMU_MSL_PER_PIXEL_HEAP=0 has the atomics
+    /// again.</summary>
+    public bool PerPixelHeapReads { get; init; } = true;
 
     /// <summary>A program that reads through one scalar base address many times (GLOBAL_LOAD_DWORDxN with SADDR), and
     /// loads that base from memory or gets it as user data, walks the page table once, where the base is written, and
@@ -729,6 +743,8 @@ public sealed record Gen5MslCodegenOptions(
         MeshExitJoin = Environment.GetEnvironmentVariable("SHARPEMU_MSL_MESH_EXIT_JOIN") == "1",
         DeviceFallbackCalls = Environment.GetEnvironmentVariable("SHARPEMU_MSL_DEVICE_FALLBACK_CALLS") != "0",
         FlatDeviceAddresses = Environment.GetEnvironmentVariable("SHARPEMU_MSL_FLAT_ADDRESSES") != "0",
+        PerPixelDeviceWalks = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PER_PIXEL_WALKS") != "0",
+        PerPixelHeapReads = Environment.GetEnvironmentVariable("SHARPEMU_MSL_PER_PIXEL_HEAP") != "0",
         SharedLoadTests = Environment.GetEnvironmentVariable("SHARPEMU_MSL_SHARED_LOAD_TESTS") != "0",
         AddressRegions = Environment.GetEnvironmentVariable("SHARPEMU_MSL_ADDRESS_REGIONS") != "0",
         BridgeComputeWaves = Environment.GetEnvironmentVariable("SHARPEMU_BRIDGE_COMPUTE_WAVES") != "0",

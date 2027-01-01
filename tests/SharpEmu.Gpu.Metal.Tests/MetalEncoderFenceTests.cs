@@ -17,18 +17,22 @@ namespace SharpEmu.Gpu.Metal.Tests;
 /// bindless heap are (MetalRenderHost.HeapOrderedByFence).
 /// <para>Each shape is a slow encoder and a quick one behind it that must not overtake it. The host opens and ends both, with
 /// its wait and its update; the draws and dispatches in them are this test's own, and the texture is all they share, so
-/// nothing but the fence keeps the quick one back. Without the wait of the second or the update of the first, 8 to 20 of 20
-/// rounds go wrong (Apple silicon). The clear pass's own update shows in the count of updates only.</para>
+/// nothing but the fence keeps the quick one back. Without the wait of the second or the update of the first, 16 to 20 of 20
+/// rounds go wrong (Apple M5). The clear pass's own update shows in the count of updates only.</para>
 /// </summary>
 public sealed unsafe class MetalEncoderFenceTests(ITestOutputHelper output)
 {
     private const uint Size = 64;
     private const nuint Rgba32Float = 125;
     private const nuint Rgba16Float = 115;
-    private const uint Slow = 400_000;
+    // About 2.5 ms in one vertex. More is not better: the GPU gave up on the vertex stage after some 20 ms (GPU Hang Error)
+    // when it had been idle, with 300,000 steps and with 400,000, which it did in 5 to 8 ms once it was warm.
+    private const uint Slow = 40_000;
     private const uint Quick = 1;
     private const float Before = 0f;
     private const float After = 2f;
+    // Stored by no shader here. A round whose command buffer failed leaves it; that is not an encoder overtaking another.
+    private const float NoResult = -1f;
 
     // spin: a loop the compiler cannot drop, because its result decides what is stored in one case in 2^32.
     private const string Source = """
@@ -104,6 +108,7 @@ public sealed unsafe class MetalEncoderFenceTests(ITestOutputHelper output)
         {
             scene.Clear(Before);
             scene.Submit();
+            scene.ForgetSeen();
             _ = scene.Host.TakeEncoderBarriers();
             var expected = After;
             switch (shape)
@@ -137,9 +142,12 @@ public sealed unsafe class MetalEncoderFenceTests(ITestOutputHelper output)
             // Each encoder left its update behind, the pass that only clears as well: what it writes is done so soon that a
             // missing update of its own shows in no picture.
             Assert.True(scene.Host.TakeEncoderBarriers() >= 2);
-            wrong += scene.Seen().Any(value => value != expected) ? 1 : 0;
+            var seen = scene.Seen();
+            Assert.True(!seen.Contains(NoResult), $"{shape}: round {round} has no result, which says nothing about the fence");
+            wrong += seen.Any(value => value != expected) ? 1 : 0;
         }
 
+        Assert.Equal(0L, scene.Host.Completions.FailedSubmissions);
         Assert.True(wrong == 0, $"{shape}: the second encoder overtook the first in {wrong} of {rounds} rounds");
     }
 
@@ -214,8 +222,12 @@ public sealed unsafe class MetalEncoderFenceTests(ITestOutputHelper output)
             Host.EndRendering();
             Host.FlushCommandBuffer();
             var serial = Host.LastWorkSerial;
+            // Also returns for a command buffer the GPU gave up on: the host counts it as done, so that nothing waits for ever.
             Assert.True(SpinWait.SpinUntil(() => Host.CompletedSerial >= serial, TimeSpan.FromSeconds(30)), "the GPU did not finish");
         }
+
+        /// <summary>Drops the last round's result, which would otherwise stand in for one that is missing.</summary>
+        public void ForgetSeen() => new Span<float>((void*)MetalNative.Send(_seen, Selector("contents")), (int)Size).Fill(NoResult);
 
         public float[] Seen() => new ReadOnlySpan<float>((void*)MetalNative.Send(_seen, Selector("contents")), (int)Size).ToArray();
 

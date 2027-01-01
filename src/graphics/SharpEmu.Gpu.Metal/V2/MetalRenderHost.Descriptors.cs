@@ -2314,6 +2314,7 @@ internal sealed partial class MetalRenderHost
         }
         else
         {
+            _computeStage[0] = stages.Length != 0 ? stages[0] as MetalStageBindings : null;
             // The stage whose words BindPipeline(Compute) chooses this dispatch's state by.
             NoteBufferWordComputeStage(committed, stages);
         }

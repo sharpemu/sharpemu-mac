@@ -137,9 +137,13 @@ public sealed partial class RenderExecutor
     // The draw packet asked to be executed even when its pipeline is still compiling.
     private bool _drawMustExecute;
 
+    // The draw packet lies between an occlusion query's begin and end dumps.
+    private bool _drawInOcclusionQuery;
+
     public void DrawIndexed(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments)
     {
         _drawMustExecute = arguments.MustExecute;
+        _drawInOcclusionQuery = arguments.InOcclusionQuery;
         using var meshTrace = MeshDrawTrace.Begin(submitId, banks.Shader.Vertex.ExportAddress, banks.Context.ShaderStages);
         try
         {
@@ -394,6 +398,7 @@ public sealed partial class RenderExecutor
     internal bool DrawIndexedRun(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments, uint[] offsets)
     {
         _drawMustExecute = arguments.MustExecute;
+        _drawInOcclusionQuery = arguments.InOcclusionQuery;
         _recordedRun = false;
         DrawIndexedCore(submitId, banks, in arguments, offsets);
         return _recordedRun;
@@ -835,6 +840,7 @@ public sealed partial class RenderExecutor
     public void DrawAuto(ulong submitId, RegisterBanks banks, in DrawAutoArguments arguments)
     {
         _drawMustExecute = arguments.MustExecute;
+        _drawInOcclusionQuery = arguments.InOcclusionQuery;
         NoteUnreadEmptyDraw();
         using var meshTrace = MeshDrawTrace.Begin(submitId, banks.Shader.Vertex.ExportAddress, banks.Context.ShaderStages);
         try
@@ -1812,7 +1818,7 @@ public sealed partial class RenderExecutor
         inputs.TaskLaunch = indirect && MeshTaskLaunch.Launches(indexed) && UsesMeshExecution(banks);
         // How the pixel program reads its sample inputs (upstream's DrawSampleShading); part of the inputs a prefetched
         // resolution must match, and passed to IShaderPipelineProvider.GetGraphicsPrograms by ResolveGraphicsPrograms.
-        inputs.SampleShading = SampleShadingOf(banks, ref state);
+        inputs.SampleShading = SampleShadingOf(banks, ref state, _host.TakesSampleLocationsPerDraw);
         if (TryTakeCarriedPrograms(banks, in inputs, ref state))
         {
             return;
@@ -1838,9 +1844,9 @@ public sealed partial class RenderExecutor
 
     // The color attachments hold fewer samples than the depth attachment (RenderRecorder.AcquireAttachments sets ColorSamples
     // for the same case): the draw shades once per pixel, so its pixel program must not read the sample id.
-    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, ref DrawState state) =>
+    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, ref DrawState state, bool locationsPerDraw) =>
         SampleShadingOf(banks, state.ColorCount != 0 ? state.Colors[0].Resolution.Samples : 0,
-            state.Depth.HasTarget ? state.Depth.Target.Target.Samples : 0);
+            state.Depth.HasTarget ? state.Depth.Target.Target.Samples : 0, locationsPerDraw);
 
     // The samples the host rasterizes for the draw: those of its attachments.
     private static uint HostSamplesOf(ref DrawState state) =>
@@ -1849,8 +1855,8 @@ public sealed partial class RenderExecutor
     private static uint HostSamplesOf(uint colorSamples, uint depthSamples) => Math.Max(1u, Math.Max(colorSamples, depthSamples));
 
     // The same from the first bound color's sample count and the depth target's (0 for none), which ProgramInputsOf
-    // derives from the registers alone.
-    internal static DrawSampleShading SampleShadingOf(RegisterBanks banks, uint colorSamples, uint depthSamples)
+    // derives from the registers alone. locationsPerDraw: IRenderHost.TakesSampleLocationsPerDraw.
+    internal static DrawSampleShading SampleShadingOf(RegisterBanks banks, uint colorSamples, uint depthSamples, bool locationsPerDraw = false)
     {
         var mixed = colorSamples != 0 && depthSamples != 0 && colorSamples < depthSamples;
         var context = banks.Context;
@@ -1863,7 +1869,8 @@ public sealed partial class RenderExecutor
             shaderInterface.PixelInputAddress, shaderInterface.PixelInputEnable, shaderInterface.BarycentricControl);
         if (sampleZero != 0 && SharpEmu.HLE.BranchPathCounters.Enabled)
             SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SampleZeroDraws);
-        return new DrawSampleShading(mixed, sampleZero, context.QuadDropOf(rasterSamples));
+        return new DrawSampleShading(
+            mixed, locationsPerDraw ? PixelSampleZero.WithLocationsPerDraw(sampleZero) : sampleZero, context.QuadDropOf(rasterSamples));
     }
 
     private static long _synchronousResolveTicks;

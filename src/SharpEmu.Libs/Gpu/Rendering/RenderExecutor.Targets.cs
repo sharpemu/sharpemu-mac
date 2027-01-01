@@ -72,6 +72,7 @@ public sealed partial class RenderExecutor
 
         state.WritesStencil = layout.WritesStencil;
         state.PixelActive = layout.PixelActive;
+        state.CountsSamples = _drawInOcclusionQuery && CountsPassedSamples(context);
         if (state.ColorCount == 0 && !state.Depth.HasTarget && !state.PixelActive &&
             VertexStageWritesMemory(banks, ref state))
         {
@@ -86,6 +87,15 @@ public sealed partial class RenderExecutor
             // written buffer or a device address): a lookup-table bake or similar pass whose
             // only output is what it stores. It runs for those stores alone.
             TraceDrawDisposition(banks, in draw, "pixel-stores-only");
+            return true;
+        }
+
+        if (state.ColorCount == 0 && !state.Depth.HasTarget && !state.PixelActive && state.CountsSamples)
+        {
+            // No attachment and no test: the DB still counts every sample the draw covers, and the guest reads that count
+            // back. Ghost of Tsushima measures how much of a light is visible by the samples of one draw with the depth
+            // test over those of the same draw without it.
+            TraceDrawDisposition(banks, in draw, "counts-samples-only");
             return true;
         }
 
@@ -104,6 +114,10 @@ public sealed partial class RenderExecutor
 
         return true;
     }
+
+    // DB_COUNT_CONTROL: ZPASS_ENABLE without ZPASS_INCREMENT_DISABLE, for a draw that rasterizes.
+    private static bool CountsPassedSamples(ContextRegisters context) =>
+        (context.DepthCountControl & (1u | (1u << 8))) == 1u << 8 && !context.Clip.RasterizationKill;
 
     internal bool DrawHasTargets(RegisterBanks banks)
     {

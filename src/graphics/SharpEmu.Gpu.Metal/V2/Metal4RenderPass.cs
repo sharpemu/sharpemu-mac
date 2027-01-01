@@ -39,8 +39,27 @@ internal static class Metal4RenderPass
             MetalV2Native.SendVoidValue(modern, set, MetalV2Native.SendValue(descriptor, get));
         }
 
+        CopySamplePositions(descriptor, modern);
         return modern;
     }
+
+    // A pass that places its samples itself (MetalRenderHost.CentreFirstDepthSample). None placed is a count of zero.
+    private static unsafe void CopySamplePositions(nint from, nint to)
+    {
+        // Asked with a count, Metal fails an assertion where it is not the number the pass has.
+        var count = (nuint)MetalV2Native.SendRange(from, Sel.GetSamplePositions, 0, 0);
+        if (count is 0 or > MaximumSamples)
+        {
+            return;
+        }
+
+        // MTLSamplePosition is two floats.
+        var positions = stackalloc float[2 * MaximumSamples];
+        MetalV2Native.SendRange(from, Sel.GetSamplePositions, (nuint)positions, count);
+        MetalV2Native.SendVoidArray(to, Sel.SetSamplePositions, (nint)positions, count);
+    }
+
+    private const int MaximumSamples = 8;
 
     /// <summary>Names what the pass reads and writes on its own: the attachments, their resolve targets, the visibility results.</summary>
     public static void Name(nint descriptor, Metal4Recording recording)
@@ -89,6 +108,9 @@ internal static class Metal4RenderPass
         public static readonly nint SetStencilAttachment = MetalNative.Selector("setStencilAttachment:");
         public static readonly nint VisibilityResultBuffer = MetalNative.Selector("visibilityResultBuffer");
         public static readonly nint SetVisibilityResultBuffer = MetalNative.Selector("setVisibilityResultBuffer:");
+
+        public static readonly nint GetSamplePositions = MetalNative.Selector("getSamplePositions:count:");
+        public static readonly nint SetSamplePositions = MetalNative.Selector("setSamplePositions:count:");
 
         public static readonly (nint Get, nint Set)[] Sizes =
         [

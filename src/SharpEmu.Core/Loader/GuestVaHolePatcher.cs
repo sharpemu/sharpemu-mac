@@ -34,10 +34,11 @@ namespace SharpEmu.Core.Loader;
 //
 // Addresses inside the window work as they are since guest accesses there are translated
 // (GuestAddressWindow), at a cost per access. So the patch is kept where it moves everything: RAGE
-// derives its whole arena from the one global, and runs at full speed above the window. A title of the
-// other pattern keeps absolute window addresses in many more places than the patch can know (Ghost of
-// Tsushima: some 180), so it is left alone and translated, unless translation is off.
-internal static class GuestVaHolePatcher
+// derives its whole arena from the one global, and an engine whose code describes all of its memory
+// (GuestVaHolePatcher.Regions.cs) starts from the bases found here; both run at full speed above the
+// window. A title of which only some one-entry batches are known is left alone and translated, unless
+// translation is off.
+internal static partial class GuestVaHolePatcher
 {
     // A signature byte that matches anything.
     private const short AnyByte = -1;
@@ -76,35 +77,6 @@ internal static class GuestVaHolePatcher
 
     // Where the global's displacement is in that signature; it counts from the end of its instruction.
     private const int RageArenaCursorDisplacement = 27;
-
-    // movabs rax, base; vmovups [rbx], ymm0; mov qword [rbx+0x20], 0; vxorps xmm0, xmm0, xmm0;
-    // mov [rbx+0x28], rax - Ghost of Tsushima's engine describes each of its two virtual-memory regions
-    // this way, [0x20, 0x30) and [0x30, 0xFC) x 2^32, the second with its size a literal right after
-    // (movabs rax, size; mov [rbx+0x30], rax). It maps everything it hands out inside them.
-    private static readonly short[] RegionDescriptorSignature =
-    [
-        0x48, 0xB8, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte,
-        0xC5, 0xFC, 0x11, 0x03,
-        0x48, 0xC7, 0x43, 0x20, 0x00, 0x00, 0x00, 0x00,
-        0xC5, 0xF8, 0x57, 0xC0,
-        0x48, 0x89, 0x43, 0x28,
-    ];
-
-    private static readonly short[] RegionSizeSignature =
-    [
-        0x48, 0xB8, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte, AnyByte,
-        0x48, 0x89, 0x43, 0x30,
-    ];
-
-    // SHARPEMU_VA_HOLE_REGIONS=1 (experimental): where those regions go instead, clear of the mappings
-    // placed anywhere (searched from 0x70_0000_0000 on macOS) and of where the arenas of
-    // [0x10, 0x20) x 2^32 move (0x80-0x8F). The first keeps its 64 GiB; the second keeps its end, so a
-    // literal size shrinks by as much as its base moves up.
-    private static readonly (ulong Base, ulong NewBase)[] RegionMoves =
-    [
-        (0x20_0000_0000UL, 0x90_0000_0000UL),
-        (0x30_0000_0000UL, 0xA0_0000_0000UL),
-    ];
 
     // The window macOS 27 guards, of which the user area's arenas are 4 GiB-aligned bases.
     private const ulong WindowStart = 0x10_0000_0000UL;
@@ -323,7 +295,8 @@ internal static class GuestVaHolePatcher
             return 0;
         }
 
-        var moveRegions = Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_REGIONS") == "1";
+        // SHARPEMU_VA_HOLE_REGIONS=0 leaves an engine that describes its memory as regions to the translation.
+        var regionsMove = Environment.GetEnvironmentVariable("SHARPEMU_VA_HOLE_REGIONS") != "0";
         var patched = 0;
         foreach (var header in programHeaders)
         {
@@ -342,42 +315,65 @@ internal static class GuestVaHolePatcher
                 continue;
             }
 
-            Span<byte> immediate = stackalloc byte[8];
             foreach (var cursor in FindArenaCursors(bytes))
             {
                 patched += MoveArenaCursor(memory, unchecked(segmentStart + (ulong)cursor)) ? 1 : 0;
             }
 
-            var sites = FindArenaBaseSites(bytes);
-            if (sites.Count != 0 && !MovesArenaBases(bytes, sites, GuestVaHole.Translates))
+            var moved = MoveArenas(memory, segmentStart, bytes, GuestVaHole.Translates, regionsMove, GuestVaHole.Shift);
+            if (moved != 0)
             {
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] VA hole patch: {sites.Count} arena base(s) inside the host's blocked window left as they are; guest accesses there are translated.");
-                continue;
-            }
-
-            foreach (var found in sites)
-            {
-                var site = segmentStart + (ulong)found.Offset;
-                var moved = unchecked(found.Base + GuestVaHole.Shift);
-                BitConverter.TryWriteBytes(immediate, moved);
-                var ok = memory.TryWrite(site + 2, immediate);
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] VA hole patch: arena base 0x{found.Base:X} -> 0x{moved:X} at 0x{site:X16} ok={ok}");
-                if (ok)
-                {
-                    patched++;
-                    GuestVaHole.NoteArenaBaseMoved();
-                }
-            }
-
-            if (moveRegions)
-            {
-                patched += MoveRegionDescriptors(memory, segmentStart, bytes);
+                patched += moved;
+                GuestVaHole.NoteArenaBaseMoved();
             }
         }
 
         return patched;
+    }
+
+    // Moves what one code segment knows of its arenas: every place of it, or none.
+    internal static int MoveArenas(
+        IVirtualMemory memory, ulong segmentStart, ReadOnlySpan<byte> code, bool translates, bool regionsMove, ulong shift)
+    {
+        var sites = FindArenaBaseSites(code);
+        var plan = regionsMove ? PlanRegionMoves(code, sites, shift) : null;
+        if (sites.Count == 0 && plan is null)
+        {
+            return 0;
+        }
+
+        if (!MovesArenaBases(code, sites, translates) && plan is not { Refusal: null })
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] VA hole patch: {sites.Count} arena base(s) inside the host's blocked window left as they are; guest accesses there are translated." +
+                (plan is null ? "" : $" Its memory regions were found too, but not everything that depends on them: {plan.Refusal}."));
+            return 0;
+        }
+
+        var edits = new List<CodeEdit>();
+        foreach (var site in sites)
+        {
+            var moved = unchecked(site.Base + shift);
+            edits.Add(new CodeEdit(site.Offset + 2, BitConverter.GetBytes(moved), $"arena base 0x{site.Base:X} -> 0x{moved:X}"));
+        }
+
+        edits.AddRange(plan?.Edits ?? []);
+        if (plan?.Refusal is { } unknown)
+        {
+            Console.Error.WriteLine($"[LOADER][WARN] VA hole patch: without translation the title may keep addresses that no longer hold: {unknown}.");
+        }
+
+        if (!TryApply(memory, segmentStart, code, edits))
+        {
+            return 0;
+        }
+
+        foreach (var edit in edits)
+        {
+            Console.Error.WriteLine($"[LOADER][INFO] VA hole patch: {edit.Text} at 0x{segmentStart + (ulong)edit.Offset:X16}");
+        }
+
+        return edits.Count;
     }
 
     // Moves the start of a RAGE arena that one global hands out. These builds use the AMM area too, so theirs goes above it.
@@ -401,50 +397,6 @@ internal static class GuestVaHolePatcher
         }
 
         return ok;
-    }
-
-    private static int MoveRegionDescriptors(IVirtualMemory memory, ulong segmentStart, ReadOnlySpan<byte> code)
-    {
-        var patched = 0;
-        Span<byte> immediate = stackalloc byte[8];
-        for (var offset = 0; offset + RegionDescriptorSignature.Length <= code.Length; offset++)
-        {
-            if (code[offset] != 0x48 || code[offset + 1] != 0xB8 || !Matches(code, offset, RegionDescriptorSignature))
-            {
-                continue;
-            }
-
-            var regionBase = BitConverter.ToUInt64(code.Slice(offset + 2, 8));
-            var move = Array.FindIndex(RegionMoves, m => m.Base == regionBase);
-            if (move < 0)
-            {
-                continue;
-            }
-
-            var newBase = RegionMoves[move].NewBase;
-            BitConverter.TryWriteBytes(immediate, newBase);
-            var site = segmentStart + (ulong)offset;
-            var ok = memory.TryWrite(site + 2, immediate);
-            var sizeAt = offset + RegionDescriptorSignature.Length;
-            var sizeNote = string.Empty;
-            if (ok && Matches(code, sizeAt, RegionSizeSignature))
-            {
-                var size = BitConverter.ToUInt64(code.Slice(sizeAt + 2, 8));
-                var newSize = regionBase + size > newBase ? regionBase + size - newBase : 0;
-                BitConverter.TryWriteBytes(immediate, newSize);
-                ok = newSize != 0 && memory.TryWrite(segmentStart + (ulong)sizeAt + 2, immediate);
-                sizeNote = $" size 0x{size:X} -> 0x{newSize:X}";
-            }
-
-            Console.Error.WriteLine(
-                $"[LOADER][INFO] VA hole patch: VM region base 0x{regionBase:X} -> 0x{newBase:X}{sizeNote} at 0x{site:X16} ok={ok}");
-            if (ok)
-            {
-                patched++;
-            }
-        }
-
-        return patched;
     }
 
     private static bool Matches(ReadOnlySpan<byte> code, int offset, short[] signature)

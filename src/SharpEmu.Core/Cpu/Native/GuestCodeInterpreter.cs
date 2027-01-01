@@ -22,6 +22,9 @@ internal sealed class GuestMachineState
     public uint Flags;
     public ulong MemoryHash;
 
+    /// <summary>The clock read of which the thread has done nothing but look at the clock since; 0 without one.</summary>
+    public ulong ClockRead;
+
     public ulong StackPointer => Registers[4];
 
     public void CopyFrom(GuestMachineState other)
@@ -32,11 +35,13 @@ internal sealed class GuestMachineState
         InstructionPointer = other.InstructionPointer;
         Flags = other.Flags;
         MemoryHash = other.MemoryHash;
+        ClockRead = other.ClockRead;
     }
 
     public bool Matches(GuestMachineState other) =>
         InstructionPointer == other.InstructionPointer &&
         MemoryHash == other.MemoryHash &&
+        ClockRead == other.ClockRead &&
         Flags == other.Flags &&
         KnownVectorHalves == other.KnownVectorHalves &&
         Registers.AsSpan().SequenceEqual(other.Registers) &&
@@ -66,7 +71,11 @@ internal sealed class GuestCodeInterpreter
     private readonly Func<ulong, ulong> _resolveCallTarget;
     private readonly ulong _threadPointer;
     private readonly ulong _threadPointerSlot;
+    // The clock stands still, so that a round which looks at it can end as it began. A thread that reads it at the same place
+    // again and touched no memory in between only lets time pass, as between two looks at what it waits for: it finds the
+    // clock _pause later. A wait for a time further away than that does not end here.
     private readonly ulong _clock;
+    private readonly ulong _pause;
     private readonly Dictionary<ulong, byte[]> _pages = [];
     private readonly Dictionary<ulong, Instruction> _instructions = [];
     private readonly Dictionary<ulong, ulong> _initialWords = [];
@@ -83,7 +92,8 @@ internal sealed class GuestCodeInterpreter
         Func<ulong, ulong> resolveCallTarget,
         ulong threadPointer,
         ulong threadPointerSlot,
-        ulong clock)
+        ulong clock,
+        ulong pause = 0)
     {
         State = state;
         _read = read;
@@ -92,6 +102,7 @@ internal sealed class GuestCodeInterpreter
         _threadPointer = threadPointer;
         _threadPointerSlot = threadPointerSlot;
         _clock = clock;
+        _pause = pause;
         state.Flags &= StatusFlags;
     }
 
@@ -109,6 +120,12 @@ internal sealed class GuestCodeInterpreter
 
     public bool ReadClock { get; private set; }
 
+    /// <summary>Whether the thread ever looked at the clock twice with nothing but that in between.</summary>
+    public bool WatchedClock { get; private set; }
+
+    /// <summary>The most time that passed while the thread only looked at the clock, in clock ticks.</summary>
+    public ulong PausedTicks { get; private set; }
+
     public void BeginObservation(ulong stackStart, ulong stackEnd)
     {
         _stackStart = stackStart;
@@ -118,6 +135,7 @@ internal sealed class GuestCodeInterpreter
         SharedMemoryHash = 0;
         ReadSharedMemory = false;
         ReadClock = false;
+        PausedTicks = 0;
         _observing = true;
     }
 
@@ -298,8 +316,17 @@ internal sealed class GuestCodeInterpreter
                 break;
             case Mnemonic.Rdtsc:
                 ReadClock = true;
-                State.Registers[0] = (uint)_clock;
-                State.Registers[2] = _clock >> 32;
+                var clock = _clock;
+                if (State.ClockRead == instruction.IP)
+                {
+                    clock += _pause;
+                    PausedTicks += _pause;
+                    WatchedClock = true;
+                }
+
+                State.ClockRead = instruction.IP;
+                State.Registers[0] = (uint)clock;
+                State.Registers[2] = clock >> 32;
                 break;
             case Mnemonic.Xchg:
                 var previous = Read(instruction, 0);
@@ -1181,6 +1208,7 @@ internal sealed class GuestCodeInterpreter
 
     private ulong Load(ulong address, int size)
     {
+        State.ClockRead = 0;
         if (address == HostSlotAddress && size == WordBytes) return _threadPointer;
         var offset = (int)(address % PageBytes);
         if (offset + size > PageBytes)
@@ -1226,6 +1254,7 @@ internal sealed class GuestCodeInterpreter
 
     private void StoreWord(ulong address, ulong mask, ulong bits)
     {
+        State.ClockRead = 0;
         if (!TryGetPage(address, out var page))
         {
             Fail($"unwritable memory at 0x{address:X}");

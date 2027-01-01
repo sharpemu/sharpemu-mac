@@ -1156,7 +1156,18 @@ internal sealed partial class ShaderProgramCache
     // Whether a materialization of the plan binds enough named images for the program to be planned again with heap records.
     private bool WantsHeapRecords(ProgramSourceEntry entry, ShaderResourcePlan plan, ResourceSnapshot snapshot) =>
         HeapRecordTableImages > 0 && snapshot.Images.Length >= HeapRecordTableImages && _host.SupportsBindlessHeap &&
-        !plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined && NamedImages(plan, snapshot) >= HeapRecordTableImages;
+        !plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined &&
+        (NamedImages(plan, snapshot) >= HeapRecordTableImages || HasLargeTable(plan));
+
+    // A compute program whose table has more slots than that goes to heap records at once, however few of them name an image
+    // yet. An open-world title's lighting programs select from 256 shadow maps: the first scene had a handful, the second
+    // filled the table, and 190 programs of three to four megabytes each, seven seconds a compile, were compiled a second time
+    // while the game stood. A smaller table, and a graphics program's, waits until it is full enough: reading the heap costs a
+    // draw more than its bindings. SHARPEMU_HEAP_TABLES_AT_ONCE=0 lets the large ones wait as well.
+    private bool HasLargeTable(ShaderResourcePlan plan) =>
+        HeapTablesAtOnce && plan.Stage == ShaderStage.Compute && plan.LargestIndirectTable > HeapRecordTableImages;
+
+    internal bool HeapTablesAtOnce { get; set; } = Environment.GetEnvironmentVariable("SHARPEMU_HEAP_TABLES_AT_ONCE") != "0";
 
     // CompleteProgram for a cached entry, off the shared tier: only where it reads nothing that tier owns and fills
     // nothing in it, that is a plan its program materializes, with no shader calls, nothing traced, no replan pending and a
@@ -3126,7 +3137,9 @@ internal sealed partial class ShaderProgramCache
                 if (prepared is not null)
                 {
                     program = prepared.Program;
-                    plan = prepared.Plan;
+                    // The prewarm extracts without a host. Without its policy the slots a table reserves count as images it
+                    // names (NamedImages), and a program that reads three textures is replanned with heap records.
+                    plan = WithHostPolicy(prepared.Plan);
                     plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
                 }
                 else
@@ -3428,6 +3441,32 @@ internal sealed partial class ShaderProgramCache
             arrays[use.View] |= slot < 0
                 ? uint.MaxValue
                 : (1u << slot) | (slot == BindlessHeap.VolumeSlot || slot == BindlessHeap.OneDimensionalSlot ? 1u << BindlessHeap.VolumeLayerSlot : 0);
+        }
+
+        return arrays;
+    }
+
+    // The sampler arrays each view of a program is read through (ShaderProgramInfo.HeapSamplerArrays), as the emitters pick
+    // them: the comparison array for an image the program compares with, the plain one for any other.
+    internal static uint[]? FindHeapSamplerArrays(ShaderCompileRequest request)
+    {
+        if (request.HeapSamplerByMemoryIndex.Count == 0)
+        {
+            return null;
+        }
+
+        var arrays = new uint[request.Bindings.HeapViewCount];
+        foreach (var (memoryIndex, use) in request.HeapSamplerByMemoryIndex)
+        {
+            var resource = request.Memory[memoryIndex].Resource;
+            if ((uint)use.View >= (uint)arrays.Length || resource >= (uint)request.Resources.Info.Images.Count)
+            {
+                return null;
+            }
+
+            arrays[use.View] |= 1u << (request.Resources.Info.Images[(int)resource].DepthCompare
+                ? BindlessHeap.CompareSamplerSlot
+                : BindlessHeap.SamplerSlot);
         }
 
         return arrays;
@@ -4877,6 +4916,7 @@ internal sealed partial class ShaderProgramCache
             DeviceAddressReadsWindowed = entry.Plan.DeviceAddressReadsWindowed,
             DeviceAddressWindowBytes = entry.Plan.DeviceAddressWindowBytes,
             HeapImageArrays = FindHeapImageArrays(request),
+            HeapSamplerArrays = FindHeapSamplerArrays(request),
             RecordTableSources = FindRecordTableSources(entry.Plan),
             DeviceAddressHandleCount = entry.Plan.DeviceAddressRanges.Count,
             DeviceWritesOnlyThroughTables = DeviceWritesOnlyThroughTables(entry.Plan),

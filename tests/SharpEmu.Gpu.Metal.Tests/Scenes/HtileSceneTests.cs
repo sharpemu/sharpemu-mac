@@ -27,10 +27,11 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
         public ulong Htile { get; }
         public ulong SliceSize { get; } = HtileAddressing.SliceSize(Size, Size);
 
-        public HtileRig(SceneRig rig, uint zFormat, bool stencil)
+        // ownPages: no image shares a 64 KiB page with the words.
+        public HtileRig(SceneRig rig, uint zFormat, bool stencil, bool ownPages = false)
         {
             Depth = new DepthRig(rig, Size, Size, zFormat, stencil);
-            Htile = rig.Memory.Allocate(SliceSize, 0x8000);
+            Htile = ownPages ? rig.Memory.Allocate(Math.Max(SliceSize, 0x10000), 0x10000) : rig.Memory.Allocate(SliceSize, 0x8000);
             var words = new uint[SliceSize / 4];
             Array.Fill(words, Garbage);
             rig.Memory.Write(Htile, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()));
@@ -179,6 +180,83 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
     [Fact]
     public void RenderedDepthWithCompressedStencilPublishesTheStencilState() => Run(zFormat: 3, stencil: true);
 
+    // The words of a multisampled depth target: the range of a tile is that of every sample in it, and a tile is clear only
+    // when all of them are. Ghost of Tsushima draws its main depth with two samples, clears the HTile to zero each frame and
+    // hands the words on to the pass that lists the tiles each shadow cascade reaches: kept at the clear, they put every tile
+    // at depth zero, no tile was listed, and the moon cast no shadow. The words lie as for one sample (the title copies them
+    // as they are to the HTile of a one-sample target of the size). A quad's edge cuts two pixel columns so that some of
+    // their samples hold the near depth and some the far one, which only a read of each sample sees.
+    [Theory]
+    [InlineData(1u, 3u, false)]
+    [InlineData(2u, 3u, false)]
+    [InlineData(2u, 1u, false)]
+    [InlineData(1u, 3u, true)]
+    public void RenderedMultisampledDepthPublishesTheRangeOfItsSamples(uint samplesLog2, uint zFormat, bool stencil)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var h = new HtileRig(rig, zFormat, stencil);
+        var color = rig.Memory.Allocate(0x100000, 0x10000);
+        SceneState State(byte stencilValue)
+        {
+            var state = h.State();
+            // 27 = 64KB_R_X: a multisampled colour target is tiled.
+            state.ColorTarget(0, color, Size, Size, tileMode: 27, samplesLog2: samplesLog2);
+            state.Context[Cx.DbZInfo] |= samplesLog2 << 2;
+            state.Context[Cx.PaScAaConfig] = samplesLog2 | (samplesLog2 << 4);
+            state.DepthControl(true, true, CompareFunc.Always, stencil: stencil);
+            if (stencil)
+            {
+                DepthSceneTests.SetStencil(state, new StencilFace(0, 4, 0, OpValue: stencilValue));
+            }
+
+            return state;
+        }
+
+        SceneVertex[] Columns(float z, float left, float right) =>
+            SceneDraws.Quad(z, 1, 0, 0, 1f, -1f + (2f * left / Size), -1f, -1f + (2f * right / Size), 1f);
+
+        h.Depth.Draw(State(StencilClear), h.Depth.Full(Clear, 0, 0, 0));
+        // Column 23 is the last of its tiles, and its left samples alone are covered; column 40 the first, by its right ones.
+        h.Depth.Draw(State(0x11), Columns(0.75f, 16f, 23.5f));
+        h.Depth.Draw(State(0x11), Columns(0.5f, 40.5f, 48f));
+        rig.Submit(h.Depth.Pm4);
+        var words = h.Words(rig);
+        Assert.Empty(rig.Fatals);
+
+        uint Word(float low, float high)
+        {
+            float Stored(float value) => zFormat == 1 ? MathF.Round(value * 65535f) / 65535f : value;
+            if (stencil)
+            {
+                // The stencil layout has no range of its own once a sample left the clear.
+                return 0xFu | 0xF0u | (3u << 8) | (0xFFFFFu << 12);
+            }
+
+            return ((uint)MathF.Ceiling(Stored(high) * 16383f) << 18) | ((uint)MathF.Floor(Stored(low) * 16383f) << 4) | 0xFu;
+        }
+
+        var quantized = (uint)Math.Round(Clear * 16383.0);
+        var clear = stencil ? 0xF0u | (quantized << 18) : (quantized << 18) | (quantized << 4);
+        var errors = new List<string>();
+        for (uint tileY = 0; tileY < Size / 8; tileY++)
+        {
+            for (uint tileX = 0; tileX < Size / 8; tileX++)
+            {
+                var expected = tileX switch { 2 => Word(Clear, 0.75f), 5 => Word(Clear, 0.5f), _ => clear };
+                var got = words[HtileAddressing.TileOffset(tileX, tileY, 0, Size, Size) / 4];
+                if (got != expected && errors.Count < 16)
+                {
+                    errors.Add($"tile ({tileX},{tileY}): got 0x{got:X8} want 0x{expected:X8}");
+                }
+            }
+        }
+
+        Assert.True(errors.Count == 0, string.Join('\n', errors));
+        var (generated, refused) = rig.Host.ImageCache.TakeHtileGenerationCounters();
+        Assert.True(generated >= 1 && refused == 0, $"generated={generated} refused={refused}");
+    }
+
     // Metal backs a Z16 target with stencil as Depth32FloatStencil8; the guest's memory holds the 16-bit codes the
     // writeback narrows the floats to. The HTile range must be the one of those codes (upstream keys the HTile by what
     // the image holds). The depth sits 0.525 codes above 12000, so it narrows to 12001 = 3000.11/16383, while the float
@@ -242,6 +320,72 @@ public sealed class HtileSceneTests(ITestOutputHelper output) : SceneTestBase(ou
         var words = h.Words(rig);
         Assert.Empty(rig.Fatals);
         Assert.All(words, word => Assert.Equal(Garbage, word));
+    }
+
+    // One 64-thread group; thread t copies record t of the V# in s[0:3] to record t of the one in s[4:7].
+    private static readonly uint[] CopyWords =
+    [
+        0xE0302000, 0x80000100,    // buffer_load_dword v1, v0, s[0:3], 0 idxen
+        0xBF8C3F70,                // s_waitcnt vmcnt(0)
+        0xE0702000, 0x80010100,    // buffer_store_dword v1, v0, s[4:7], 0 idxen
+        0xBF810000,                // s_endpgm
+    ];
+
+    // A title copies the words of its depth every frame, through the same read-only binding, which is then answered from
+    // the one before it (MetalReadBindingMemoV2; ranges: false, MetalReadBindingMemo). A depth pass in between leaves the
+    // words stale and adds no image, and where no image owns the words' pages that was all the ranged memo asked: the words
+    // were generated once and the copies kept the depth of that frame until the entry was evicted. Ghost of Tsushima lists
+    // the tiles of each shadow cascade from such a copy; with the words of an earlier camera the tiles near the character
+    // were in no list, and the moon shone on them through the rock.
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    public void AShaderReadsTheWordsOfThePassBeforeItThroughABindingItMadeEarlier(bool ranges, bool ownPages, bool laterSubmission)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.ReadBindingMemoRanges = ranges;
+        var h = new HtileRig(rig, zFormat: 3, stencil: false, ownPages);
+        var copies = rig.Memory.Allocate(0x10000, 0x10000);
+        var words = h.Htile + HtileAddressing.TileOffset(0, 0, 0, Size, Size);
+        float[] depths = [0.5f, 0.75f, 0.625f, 0.875f];
+        var hits = rig.Host.ReadBindingMemoCounts.Hits;
+        var pm4 = h.Depth.Pm4;
+        for (var pass = 0; pass < depths.Length; pass++)
+        {
+            rig.DrawMesh(pm4, h.State().DepthControl(true, true, CompareFunc.Always), h.Depth.Full(depths[pass], 1, 0, 0));
+            for (var copy = 0; copy < 2; copy++)
+            {
+                pm4.Event(ScenePm4.EventCsPartialFlush);
+                rig.Dispatch(pm4, CopyWords,
+                    [.. Descriptors.Buffer(words, 4, 64), .. Descriptors.Buffer(copies + (ulong)((pass * 2) + copy) * 0x100, 4, 64)], 1);
+                pm4.Event(ScenePm4.EventCsPartialFlush);
+            }
+
+            if (laterSubmission && pass + 1 < depths.Length)
+            {
+                rig.Submit(pm4);
+                pm4 = new ScenePm4();
+            }
+        }
+
+        rig.Submit(pm4);
+        var copied = rig.Read<uint>(copies, depths.Length * 2 * 64);
+        Assert.Empty(rig.Fatals);
+        // The second copy behind each pass is answered from the first: the memo gives up only the bindings that owe words.
+        Assert.Equal(depths.Length, rig.Host.ReadBindingMemoCounts.Hits - hits);
+        if (ranges && ownPages)
+        {
+            Assert.Equal(depths.Length - 1, rig.Host.ReadBindingMemoV2.MissHtileWords);
+        }
+
+        for (var copy = 0; copy < depths.Length * 2; copy++)
+        {
+            var depth = depths[copy / 2] * 16383f;
+            Assert.Equal(((uint)MathF.Ceiling(depth) << 18) | ((uint)MathF.Floor(depth) << 4) | 0xFu, copied[copy * 64]);
+        }
     }
 
     // The masked clear dispatch reads the old words: preparing it generates the words a depth-writing bind still owes.

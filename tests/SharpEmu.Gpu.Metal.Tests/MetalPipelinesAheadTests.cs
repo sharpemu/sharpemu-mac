@@ -416,6 +416,51 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         }
     }
 
+    // An end-of-pipe interrupt between two draws holds the resolution of the second until it ran, and nothing runs while the
+    // worker waits for the first one's library. The second's program is new too: it is translated and its library and pipeline
+    // start during that wait, which the draw then finds, and without looking past the gate not before the wait is over.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ANewProgramBehindAClosedGateIsStartedWhileTheWorkerWaitsInFrontOfIt(bool pastGates)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        var host = rig.Host;
+        host.AsynchronousGraphics = true;
+        host.PipelinesAhead = true;
+        host.LooksPastGates = pastGates;
+        var target = rig.ColorTarget(Size, Size);
+        rig.Submit(rig.DrawMesh(new ScenePm4(), State(target), SceneDraws.Quad(0.5f, 0, 0, 1)));
+        _ = host.TakePipelinesAheadCounters();
+        var held = 0;
+        var during = -1L;
+        host.BeforeLibraryCompile = () =>
+        {
+            if (Interlocked.Increment(ref held) != 1)
+            {
+                return;
+            }
+
+            _ = SpinWait.SpinUntil(() => host.PeekPipelinesAhead(PipelineAheadResult.Started) != 0, pastGates ? Patience : TimeSpan.FromMilliseconds(300));
+            during = host.PeekPipelinesAhead(PipelineAheadResult.Started);
+        };
+
+        var stream = rig.DrawMesh(new ScenePm4(), State(target), Strip(0, 1, 0, 0), pixelProgram: PaddedColor);
+        stream.Packet(0x49, 0x28u | (5u << 8), 1u << 24, 0, 0, 0, 0, 0);
+        RunQueued(rig, rig.DrawMesh(stream, State(target), Strip(4, 0, 1, 0), pixelProgram: TwicePaddedColor));
+        host.BeforeLibraryCompile = null;
+
+        Assert.Empty(rig.Fatals);
+        Assert.Equal(2, held);
+        Assert.Equal(pastGates ? 1 : 0, during);
+        var (_, taken, unused, failed) = host.TakePipelinesAheadCounters();
+        Assert.Equal((pastGates ? 1L : 0L, 0L, 0L), (taken, unused, failed));
+        var image = rig.ReadImage(target, Size, Size);
+        Assert.Equal(0x800000FFu, SceneDraws.Pixel(image, Size, 4, 2));
+        Assert.Equal(0x8000FF00u, SceneDraws.Pixel(image, Size, 4, 18));
+    }
+
     // The scene of the tests below: a first draw with a held library and, behind it, one draw with a new pipeline.
     private byte[] DrawBehindAHeldLibrary(SceneRig rig, ulong target, SceneState behind)
     {
@@ -516,5 +561,53 @@ public sealed class MetalPipelinesAheadTests(ITestOutputHelper output) : SceneTe
         var (looks, taken, unused, failed) = rig.Host.TakePipelinesAheadCounters();
         Assert.Equal(1, looks[(int)PipelineAheadResult.Started]);
         Assert.Equal((1L, 0L, 0L), (taken, unused, failed));
+    }
+
+    // One-sample colour over two-sample depth, alone or beside a two-sample id target (a checkerboard G-buffer), drawn through
+    // temporaries or against the depth stand-in: the sample counts the draw is recorded with follow from the registers too.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void APassWhoseTargetsDifferInSamplesIsPredictedFromTheRegisters(bool idTarget, bool temporaries)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.AsynchronousGraphics = true;
+        rig.Host.PipelinesAhead = true;
+        rig.Host.MixedColorTemporaries = temporaries;
+        var target = rig.ColorTarget(Size, Size);
+        var ids = rig.Memory.Allocate(0x40000, 0x10000);
+        var depth = rig.Memory.Allocate(0x100000, 0x10000);
+        SceneState Pass(CompareFunc compare)
+        {
+            var state = State(target).DepthTarget(depth, Size, Size, zFormat: 3).DepthControl(true, true, compare);
+            state.Context[Cx.DbZInfo] |= 1u << 2;
+            state.Context[Cx.PaScAaConfig] = 1u | (1u << 4);
+            if (idTarget)
+            {
+                state.ColorTarget(7, ids, Size, Size, format: 4, numberType: 4, tileMode: 27, samplesLog2: 1);
+                state.Context[Cx.CbTargetMask] = 0xF000_000F;
+                state.Context[Cx.VgtDrawPayloadCntl] = 1;
+                state.Context[Cx.PaClObjPrimIdCntl] = 0;
+            }
+
+            return state;
+        }
+
+        rig.Submit(rig.DrawMesh(new ScenePm4(), State(target), SceneDraws.Quad(0.5f, 0, 0, 1)));
+        _ = rig.Host.TakePipelinesAheadCounters();
+        _ = rig.Host.TakeMixedColorPasses();
+        _ = rig.Host.TakeMixedDepthPasses();
+
+        DrawBehindAHeldLibrary(rig, target, Pass(CompareFunc.Always));
+
+        var (looks, taken, unused, failed) = rig.Host.TakePipelinesAheadCounters();
+        Assert.Equal((1L, 0L), (looks[(int)PipelineAheadResult.Started], looks[(int)PipelineAheadResult.Targets]));
+        Assert.Equal((1L, 0L, 0L), (taken, unused, failed));
+        // The draw was recorded the way the case names.
+        Assert.Equal(temporaries || idTarget, rig.Host.TakeMixedColorPasses() != 0);
+        Assert.Equal(!temporaries && !idTarget, rig.Host.TakeMixedDepthPasses() != 0);
     }
 }

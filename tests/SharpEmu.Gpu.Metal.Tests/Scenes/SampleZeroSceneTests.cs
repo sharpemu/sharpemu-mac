@@ -80,4 +80,52 @@ public sealed class SampleZeroSceneTests(ITestOutputHelper output) : SceneTestBa
 
         Assert.True(errors.Count == 0, string.Join(" | ", errors));
     }
+
+    // A checkerboard renderer's frames: sample 0 a quarter pixel to the left, then to the right. Taken with the draw, the
+    // location gives the bits it gives as a constant of the program, and the second frame asks for no new library.
+    [Fact]
+    public void ALocationThatMovesEveryFrameDrawsTheSameBitsFromOneProgram()
+    {
+        if (CreateRig() is not { } probe) return;
+        probe.Dispose();
+
+        (byte[][] Frames, int[] Libraries) Draw(bool perDraw)
+        {
+            using var rig = CreateRig()!;
+            rig.Host.SampleLocationsPerDraw = perDraw;
+            var libraries = 0;
+            rig.Host.BeforeLibraryCompile = () => Interlocked.Increment(ref libraries);
+            var frames = new List<byte[]>();
+            var counts = new List<int>();
+            foreach (var location in new uint[] { 0x0C, 0x04, 0x0C, 0x04 })
+            {
+                var target = rig.ColorTarget(Size, Size);
+                var state = new SceneState(Size, Size).ColorTarget(0, target, Size, Size);
+                state.Context[Cx.SpiPsInputEna] = PerspectiveSample;
+                state.Context[Cx.SpiPsInputAddr] = PerspectiveSample;
+                state.Context[Cx.PaScAaConfig] = 1u | (1u << 4);
+                foreach (var word in new[] { 0, 4, 8, 12 })
+                {
+                    state.Context[0x2FEu + (uint)word] = location;
+                }
+
+                var before = Volatile.Read(ref libraries);
+                rig.Submit(rig.DrawMesh(new ScenePm4(), state, RedRamp()));
+                Assert.Empty(rig.Fatals);
+                frames.Add(rig.ReadImage(target, Size, Size));
+                counts.Add(Volatile.Read(ref libraries) - before);
+            }
+
+            return ([.. frames], [.. counts]);
+        }
+
+        var constants = Draw(perDraw: false);
+        var state = Draw(perDraw: true);
+        Assert.Equal(constants.Frames, state.Frames);
+        Assert.NotEqual(state.Frames[0], state.Frames[1]);
+        Assert.Equal(state.Frames[0], state.Frames[2]);
+        // The first frame makes the pair; the second one another pixel library where the location is a constant.
+        Assert.Equal([constants.Libraries[0], 1, 0, 0], constants.Libraries);
+        Assert.Equal([constants.Libraries[0], 0, 0, 0], state.Libraries);
+    }
 }

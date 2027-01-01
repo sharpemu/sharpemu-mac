@@ -235,6 +235,50 @@ public sealed class StaticComputePredictionTests : IDisposable
         return words;
     }
 
+    // The first dispatch finds eight textures in the 64 records, a later one 64, and the table has room for them from the start. Both ask for one program, which reads
+    // the table through the heap from the start; with the switch off the fuller table asks for a second one.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ATableThatFillsLaterKeepsItsFirstProgram(bool atOnce)
+    {
+        const uint materialBytes = 0x74;
+        const uint slots = 64;
+        const ulong records = TableAddress + 0x1000;
+        var program = MaterialTable();
+        var predicted = Predict(program, Host(Limits), out _, userScalars: 10);
+        var guest = new PipelineTestGuest(Msl);
+        guest.Host.ComputeImageDescriptorLimits = Limits;
+        guest.Host.GraphicsImageDescriptorLimits = Limits;
+        guest.Host.SupportsBindlessHeap = true;
+        guest.Host.RuntimeImageSwizzlesSupported = true;
+        guest.Host.NonUniformSampledImageIndexingEnabled = true;
+        guest.Programs.HeapRecordTableImages = 40;
+        guest.Programs.HeapTablesAtOnce = atOnce;
+        guest.RegisterProgram(CodeAddress, HeaderAddress, program);
+        guest.WriteWords(TableAddress + 0x20,
+            unchecked((uint)records), (uint)(records >> 32) | (materialBytes << 16), slots, Identity,
+            unchecked((uint)HeapAddress), (uint)(HeapAddress >> 32), slots * 32, Identity);
+        foreach (var named in new[] { 8u, slots })
+        {
+            for (var slot = 0u; slot < slots; slot++)
+            {
+                guest.WriteWords(records + slot * materialBytes + 60, slot % named);
+                guest.WriteWords(HeapAddress + slot * 32, 0x2000 + slot, 22u << 20, 0, Identity | (ImageType2D << 28), 0, 0, 0, 0);
+            }
+
+            var cursor = 0u;
+            guest.Programs.GetOrCompile(
+                guest.Source(CodeAddress, ShaderStage.Compute,
+                    [unchecked((uint)TableAddress), (uint)(TableAddress >> 32), 0x880, 0x00FFF000, 0x0A500000, 0, 0x880, 0x00FFF000, 0x0A500000, 0]),
+                new StageCompileOptions { ComputeInfo = predicted.Info, ComputeSystemRegisters = predicted.SystemRegisters },
+                ref cursor, out _);
+        }
+
+        Assert.Equal(atOnce ? [true] : new[] { false, true },
+            guest.Compiler.Requests.Select(static request => request.Resources.Info.UsesBindlessHeap));
+    }
+
     // A table that binds HeapRecordTableImages images or more moves to heap records at the program's first dispatch, so that
     // is what a program with a table is predicted with. A first dispatch whose table selects few images asks for another
     // program; nothing says so before it. Under a host that does not say it has the heap (what a recorded graphics program's

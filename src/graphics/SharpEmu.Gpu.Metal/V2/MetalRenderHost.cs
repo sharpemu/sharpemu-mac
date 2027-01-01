@@ -372,7 +372,25 @@ internal sealed partial class MetalRenderHost :
     // (ShaderProgramCache applies the switch on top of this answer).
     public bool RuntimeImageSwizzlesSupported => PrewarmRuntimeImageSwizzles;
 
-    public GpuSampleCount NoAttachmentSampleCounts => GpuSampleCount.Count1Bit;
+    // A pass without attachments takes its sample count from the descriptor (ConfigureAttachmentlessPass): any the device has.
+    public GpuSampleCount NoAttachmentSampleCounts => _noAttachmentSampleCounts != 0
+        ? _noAttachmentSampleCounts
+        : _noAttachmentSampleCounts = FindSampleCounts(_device);
+
+    private GpuSampleCount _noAttachmentSampleCounts;
+
+    private static GpuSampleCount FindSampleCounts(nint device)
+    {
+        var supports = MetalNative.Selector("supportsTextureSampleCount:");
+        var counts = GpuSampleCount.Count1Bit;
+        foreach (var (samples, flag) in (ReadOnlySpan<(int, GpuSampleCount)>)
+            [(2, GpuSampleCount.Count2Bit), (4, GpuSampleCount.Count4Bit), (8, GpuSampleCount.Count8Bit)])
+        {
+            counts |= MetalNative.SendBool(device, supports, samples) ? flag : 0;
+        }
+
+        return counts;
+    }
 
     // A pixel shader's wave32 row scan read at lane 15 or 31 becomes a SIMD-group reduction over the row
     // (Gen5MslTranslator.WaveReductions): a fragment simdgroup can hold only some of the guest wave's lanes, and a
@@ -586,10 +604,13 @@ internal sealed partial class MetalRenderHost :
         }
         else if (texture == 0 && otherTexture == 0)
         {
+            LandAllKeptColors(KeptLanding.Transfer);
             MaterializePendingClears();
         }
         else
         {
+            LandKeptColorsOf(texture, cause == MetalTransferCause.ColorClear ? KeptLanding.Clear : KeptLanding.Transfer);
+            LandKeptColorsOf(otherTexture, KeptLanding.Transfer);
             MaterializePendingClearsOf([texture, otherTexture]);
         }
 
@@ -817,6 +838,13 @@ internal sealed partial class MetalRenderHost :
             ? streamReason
             : FlushReasonName(why);
         _streamCommitReason = null;
+        if (cause == PassEndCause.Present && (_keptColors.Count != 0 || _mixedKept != 0))
+        {
+            // Also where the last pass is committed already: what is shown may be one of its targets.
+            EndEncoders(cause);
+            LandAllKeptColors(KeptLanding.Flip);
+        }
+
         if (_commandBuffer.IsNull)
         {
             return _nextSerial;
@@ -3602,7 +3630,7 @@ internal sealed partial class MetalRenderHost :
                 ? $"dcbhash_checks={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashChecks} dcbhash_mismatches={SharpEmu.Libs.Gpu.GpuCommands.GpuStreamDiagnostics.HashMismatches} "
                 : string.Empty) +
             SharpEmu.HLE.Diagnostics.DiagDelay.FormatCounters(_delayReport) +
-            $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} stream_by=[{TakeStreamCommitReasons()}] slice_flushes_uncounted={TakeSliceFlushesNotCounted()} empty_slice_flushes={Interlocked.Exchange(ref _emptySliceFlushes, 0)} label_events={FormatLabelEventCounts()} " +
+            $"draws={draws} passes={passes} mixed_depth_passes={TakeMixedDepthPasses()} mixed_depth_kept={TakeMixedDepthKept()} mixed_depth_fills={TakeMixedDepthFills()} {TakeMixedColorReport()} {TakeKeptColorReport()} flushes={flushes} flush_by=[{flushBy}] flush_deferred={TakeDeferredStreamFlushes()} stream_by=[{TakeStreamCommitReasons()}] slice_flushes_uncounted={TakeSliceFlushesNotCounted()} empty_slice_flushes={Interlocked.Exchange(ref _emptySliceFlushes, 0)} label_events={FormatLabelEventCounts()} " +
             // Page-guard write watches held, and the most one page reached (the guard fails past 127).
             $"page_watches={pageWatches} page_watch_peak={pageWatchPeak} " +
             $"draw_ms={(drawTicks * 1000.0 / frequency).ToString("F1", culture)} " +
@@ -3656,6 +3684,8 @@ internal sealed partial class MetalRenderHost :
             // How long the worker waited for pipelines, graphics and compute (library_wait_ms is the same for libraries),
             // and the pipelines of queued draws it started meanwhile (MetalRenderHost.PipelinesAhead).
             $"pipeline_wait_ms={TakePipelineWaitMilliseconds().ToString("F1", culture)} " +
+            // Those waits by what was waited for (PipelineWaitSplit).
+            $"pipeline_wait_by=[{_pipelineWaitsBy.Take()}] " +
             $"pipelines_ahead=[{FormatPipelinesAheadCounters()}] " +
             $"async_compiles_inflight={PipelinesCompiling} " +
             // Garbage collections in the window and what they paused (MetalRenderHost.GcCounters.cs).
@@ -3861,7 +3891,7 @@ internal sealed partial class MetalRenderHost :
             $"usage_promotions={_imageCache.TakeUsagePromotions()} " +
             $"views_past_container={_imageCache.TakeViewsPastContainer()} views_below_placement={_imageCache.TakeViewsBelowPlacement()} " +
             $"alias_on_device={_imageCache.TakeDeviceAliasPublishes()} " +
-            $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()} stencil_twin={_imageCache.TakeStencilTwinText()}{_imageCache.TakeStencilAloneCounters()} " +
+            $"stencil_planes={_imageCache.TakeStencilPlanePublishes()} stencil_device={_imageCache.TakeStencilDeviceHandOvers()} stencil_to_color={_imageCache.TakeStencilColorCopies()} stencil_twin={_imageCache.TakeStencilTwinText()}{_imageCache.TakeStencilAloneCounters()}{_imageCache.TakeDepthPlaneIdleCounters()} " +
             $"alias_reused={_imageCache.TakeDeviceAliasReuses()} alias_syncs_skipped={_imageCache.TakeAliasSyncsSkipped()} untested_depth_writes={TakeUntestedDepthWrites()} " +
             $"part_up={subRange.Uploads} part_up_mb={subRange.UploadBytes / (1024 * 1024)} " +
             $"part_wb={subRange.Writebacks} part_wb_mb={subRange.WritebackBytes / (1024 * 1024)} " +
@@ -4223,6 +4253,7 @@ internal sealed partial class MetalRenderHost :
         DisposeConstantReads();
         _workerCrew.Dispose();
         DisposeHostMovie();
+        ForgetKeptColors();
         DisposeBindlessHeap();
         DisposeBindlessImages();
         if (!DisposePipelines(keep: keepResolved))

@@ -36,7 +36,9 @@ internal enum Gen5MslPreludes
     WaitCaps = 1 << 15,
     // The test of a four-child BVH's node without calls and arrays (bvh_node_prelude.msl); always carries Bvh.
     BvhNode = 1 << 16,
-    All = (1 << 17) - 1,
+    // Ballots of a pixel program Metal may run once per sample (RunsQuadsNoThreadExecutes).
+    LiveLaneBallots = 1 << 17,
+    All = (1 << 18) - 1,
 }
 
 // Compiles shader requests into Metal source with argument-buffer bindings.
@@ -524,12 +526,32 @@ public static partial class Gen5MslTranslator
         /// <summary>A padded group of at most 32 threads whose EXEC never leaves the launch: the wave's upper 32 lanes are off
         /// from the first instruction to the last, so the wave is one simdgroup, padded to its 32 lanes, and not two that meet
         /// at a barrier for every mask, half of them with nothing to do. What an upper lane would hold is what the mesh stage's
-        /// narrow wave64 says of it (<see cref="IsNarrowWave64"/>).</summary>
+        /// narrow wave64 says of it (<see cref="IsNarrowWave64"/>), but for a scalar parked there
+        /// (<see cref="ReadsScalarsParkedInUpperLanes"/>).</summary>
         private bool PadsToOneSimdgroup => _padsToOneSimdgroup ??=
             _options.NarrowPartialWaves && PadsPartialWave && ComputeThreads <= 32 &&
-            Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program);
+            Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program) && !ReadsScalarsParkedInUpperLanes();
 
         private bool? _padsToOneSimdgroup;
+
+        /// <summary>Whether a V_READLANE may read from a lane past 31 what a V_WRITELANE put there. That one writes its lane
+        /// whatever EXEC says, so the guest's wave has the scalar in a lane that never ran; one simdgroup has no such lane. A
+        /// read that <see cref="LaneSpillPlan"/> serves from a copy asks for no lane.</summary>
+        private bool ReadsScalarsParkedInUpperLanes()
+        {
+            static bool MayNameUpperLane(Gen5ShaderInstruction instruction) =>
+                instruction.Sources.Count < 2 || !TryGetFixedReductionLane(instruction.Sources[1], 63u, out var lane) || lane >= 32;
+
+            var instructions = _request.Program.Instructions;
+            var parked = instructions
+                .Where(static instruction => instruction is { Opcode: "VWritelaneB32", Destinations.Count: > 0 } && MayNameUpperLane(instruction))
+                .Select(static instruction => instruction.Destinations[0].Value)
+                .ToHashSet();
+            return parked.Count != 0 && instructions.Any(instruction =>
+                instruction is { Opcode: "VReadlaneB32", Sources: [{ Kind: Gen5OperandKind.VectorRegister } read, ..] } &&
+                parked.Contains(read.Value) && MayNameUpperLane(instruction) &&
+                LaneSpillPlan()?.CopyReads.ContainsKey(instruction.Pc) != true);
+        }
 
         private bool PadsToWholeWave => PadsPartialWave && !PadsToOneSimdgroup;
 
@@ -730,7 +752,10 @@ public static partial class Gen5MslTranslator
             _options.DeviceComputeBridge && IsBridgedComputeWaves && AliasesWaveScratchIntoLds &&
             ComputeWaveScratchDwords + BridgedWavesPerThreadgroup <= (uint)Gen5MslArgumentLayout.ComputeBridgeSlotWords;
 
-        private const string PairBarrierBackoff =
+        private const string PairBarrierBackoff = DeviceAccess;
+
+        // One access to device memory whose value nothing uses.
+        private const string DeviceAccess =
             $"if ({ResourcesName}.{Gen5MslArgumentLayout.StepReportName} != nullptr) " +
             $"{{ (void)atomic_load_explicit({ResourcesName}.{Gen5MslArgumentLayout.StepReportName}, memory_order_relaxed); }}";
 
@@ -1096,6 +1121,7 @@ public static partial class Gen5MslTranslator
                     UsesPerVertexInputs = UsesVertexValueInputs,
                     InputLocationMask = _stage == Gen5MslStage.Pixel ? _pixelInputLocationMask : null,
                     UsesMipStatisticsConstant = UsesMipStatisticsConstant,
+                    ReadsSampleOffsets = ReadsSampleOffsets,
                     BufferWordConstants = BufferWordConstants(),
                     ConstantPositions = _stage == Gen5MslStage.Vertex && !DebugVertexPosition && _request.Tessellation is null
                         ? EvaluateConstantPositions(_request.Program.Instructions, _request.ClipSpace)
@@ -1234,7 +1260,7 @@ public static partial class Gen5MslTranslator
             // dispatch instead of being queried in-shader.
             var preludes = ModulePreludes();
             AppendLeadingPreludes(source, preludes, _outOfLineDeviceAddresses, _usesDeviceFallbackCalls, UsesAddressRegions,
-                _options.FlatDeviceAddresses && _hasDeviceAddressTable);
+                _options.FlatDeviceAddresses && _hasDeviceAddressTable, ReportsByBytes, InlinesDeviceWalks);
 
             // A request binds one argument buffer per stage; its lengths replace the uniforms.
             EmitResourceStruct(source);
@@ -1397,8 +1423,7 @@ public static partial class Gen5MslTranslator
                 // here too: Metal does that on its own only for a function that writes no memory, and a shader with
                 // buffer or image stores would run, and store, for fragments the guest hardware rejects before it
                 // starts. A kill and a sample mask compile beside it; a depth or stencil export was dropped above.
-                var earlyFragmentTests = _options.EarlyFragmentTests && _request.PixelEarlyDepth;
-                source.AppendLine($"{(earlyFragmentTests ? "[[early_fragment_tests]] " : string.Empty)}fragment Gen5PsOut {EntryPointName}(");
+                source.AppendLine($"{(TestsFragmentsEarly ? "[[early_fragment_tests]] " : string.Empty)}fragment Gen5PsOut {EntryPointName}(");
                 source.AppendLine("    Gen5PsIn sharpemu_in [[stage_in]],");
             }
             else if (_stage != Gen5MslStage.Mesh)
@@ -1409,6 +1434,7 @@ public static partial class Gen5MslTranslator
             {
                 EmitResourceParameters(source);
                 EmitPixelOrderParameter(source);
+                EmitSampleOffsetsParameter(source);
             }
 
             if (_stage == Gen5MslStage.Mesh)
@@ -1896,6 +1922,38 @@ public static partial class Gen5MslTranslator
         // threads' stores and atomics have no effect and their outputs are
         // dropped, so only a guest ballot of the entry mask can tell. A program
         // with memory atomics leaves them out (PixelExecExcludesHelpers).
+        //
+        // One kind of running lane never executes. A fragment function with an atomic, a texture write or a call of an
+        // out-of-line function anywhere in what it can reach, taken or not, is shaded once per sample in a multisampled
+        // pass (measured on an M5), and a quad whose sample failed the depth test keeps its lanes. simd_ballot(true) and
+        // simd_active_threads_mask() count them, a shuffle from one reads 0, and a waterfall loop that takes its next
+        // lane from such a mask waits for it for ever (Ghost of Tsushima's G-buffer hung the GPU). Only a value the
+        // lanes computed themselves tells them apart: each of them is a helper thread or is not, and a lane that does
+        // not execute votes for neither, so sharpemu_ballot asks both ways (LiveLaneBallots), and so does the ballot of a
+        // wave that is one quad. With the test after the shader the lanes that fail drop out at the program's first access
+        // to device memory, wherever that is, and a mask taken before it still holds them: such a program makes one access
+        // ahead of its entry EXEC. The access itself makes Metal shade every sample, so where only the LOD counters do, it is
+        // in the pipelines that have them.
+        // MslPixelHelperExecTests follows the calls of a translated program, so a helper that gains one of the three without
+        // being named here fails there.
+        private bool TestsFragmentsEarly => _options.EarlyFragmentTests && _request.PixelEarlyDepth;
+
+        private bool RunsQuadsNoThreadExecutes => (_usesMipStatistics && _stage == Gen5MslStage.Pixel) || ShadesSamplesBesideTheCounters;
+
+        private bool ShadesSamplesBesideTheCounters => _stage == Gen5MslStage.Pixel &&
+            ((_request.Bindings.UsesBindlessHeap && (!ReadsHeapPerPixel || HeapOutOfLine)) || _options.GraphicsLoopStepCap || ProgramWritesDeviceMemory() ||
+             _request.Resources.Info.Images.Any(static image => image.Written) ||
+             // The device-address lookup has atomics unless it reports by bytes, and what takes a load's dwords one by one is
+             // called unless the program inlines it (InlinesDeviceWalks); a GLC load is an atomic one
+             // (coherent_load_prelude.msl); a linked program marks and reports its calls.
+             (_hasDeviceAddressTable && (!ReportsByBytes || _outOfLineDeviceAddresses || _usesDeviceFormatFetch || UsesBvhPrelude() ||
+                 (!InlinesDeviceWalks && (_usesDeviceFallbackCalls || UsesAddressRegions || _usesDeviceDwords)))) ||
+             _usesCoherentLoads || _hasCallMarks ||
+             _argumentLayout?.Fields.Any(static entry => entry.FieldKind == MslArgumentFieldKind.CallFaults) == true ||
+             // A pixel program has no LDS: these reach GDS, which is device memory here. DS_SWIZZLE_B32 only moves lanes.
+             _request.Program.Instructions.Any(static instruction =>
+                 instruction.Opcode.StartsWith("Ds", StringComparison.Ordinal) && instruction.Opcode != "DsSwizzleB32"));
+
         // UNORM16/SNORM16 colour exports (HalfExportValue) and packed 16-bit UNORM storage images (PackPacked16Texel)
         // convert with the exact helpers.
         private bool UsesNormalizedConversions =>
@@ -1919,6 +1977,10 @@ public static partial class Gen5MslTranslator
             if (HasRealWaveLanes)
             {
                 preludes |= Gen5MslPreludes.RealWaveLanes;
+                if (RunsQuadsNoThreadExecutes)
+                {
+                    preludes |= Gen5MslPreludes.LiveLaneBallots;
+                }
             }
 
             if (_usesBufferOffset)
@@ -1989,7 +2051,8 @@ public static partial class Gen5MslTranslator
         // The helpers ahead of the resource struct: the unified-format decoder and the
         // device-address page table.
         internal static void AppendLeadingPreludes(StringBuilder source, Gen5MslPreludes preludes, bool outOfLineDeviceAddresses = false,
-            bool deviceFallbackCalls = false, bool addressRegions = false, bool flatDeviceAddresses = false)
+            bool deviceFallbackCalls = false, bool addressRegions = false, bool flatDeviceAddresses = false,
+            bool byteReports = false, bool inlineWalks = false)
         {
             // The decoder (format_load_prelude.msl) reads the format tables.
             if ((preludes & (Gen5MslPreludes.FormatLoads | Gen5MslPreludes.DecodedFormatLoads | Gen5MslPreludes.FormatFetch | Gen5MslPreludes.DeviceFormatFetch)) != 0)
@@ -2001,10 +2064,11 @@ public static partial class Gen5MslTranslator
                 source.AppendLine(MslTemplates.Render("norm_prelude"));
             }
 
-            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0, deviceFallbackCalls, flatDeviceAddresses);
+            EmitResourcePrelude(source, outOfLineDeviceAddresses, (preludes & (Gen5MslPreludes.Bvh | Gen5MslPreludes.BvhNode)) != 0, deviceFallbackCalls, flatDeviceAddresses,
+                byteReports);
             if (addressRegions)
             {
-                source.Append(AddressRegionPrelude(flatDeviceAddresses));
+                source.Append(AddressRegionPrelude(flatDeviceAddresses, inlineWalks));
             }
         }
 
@@ -2039,7 +2103,10 @@ public static partial class Gen5MslTranslator
                     : "    if ((addr & 3u) == 0u && addr <= bytes && (uint)(4 * N) <= bytes - addr)\n" +
                       "    {\n" +
                       "        uint index = addr >> 2;"),
-                ("ballot_return", (preludes & Gen5MslPreludes.RealWaveLanes) != 0
+                ("ballot_return", (preludes & Gen5MslPreludes.LiveLaneBallots) != 0
+                    ? "(uint)(uint64_t)simd_ballot(value && simd_is_helper_thread()) | " +
+                      "(uint)(uint64_t)simd_ballot(value && !simd_is_helper_thread())"
+                    : (preludes & Gen5MslPreludes.RealWaveLanes) != 0
                     ? "(uint)(uint64_t)simd_ballot(value)"
                     : "value ? 1u : 0u"),
                 ("dword_loads_device", MslTemplates.Render(dwordLoads, ("space", "device")))));
@@ -2345,6 +2412,14 @@ public static partial class Gen5MslTranslator
             }
             else
             {
+                // A program that keeps each lane's own bit takes no mask.
+                if (HasRealWaveLanes && RunsQuadsNoThreadExecutes && !TestsFragmentsEarly)
+                {
+                    source.AppendLine(UsesMipStatisticsConstant && !ShadesSamplesBesideTheCounters
+                        ? $"    if ({Gen5MslShader.MipStatisticsFunctionConstantName}) {{ {DeviceAccess} }}"
+                        : $"    {DeviceAccess}");
+                }
+
                 source.AppendLine($"    s[{ExecLoRegister}] = {MaskOf(EntryLaneCondition)};");
                 source.AppendLine($"    s[{ExecHiRegister}] = 0u;");
                 InitializeGuestExec(source);

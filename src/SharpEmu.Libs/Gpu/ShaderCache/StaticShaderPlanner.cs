@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.IO.Hashing;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using SharpEmu.Libs.Agc;
@@ -23,9 +24,13 @@ public enum StaticShaderKind : byte
 /// geometry program it was paired with, or none) under one draw state of its signature.
 /// <see cref="Id"/> is stable across starts, so a finished unit is not done again.
 /// <see cref="CodeHash"/> and <see cref="CodeSize"/> are the (pixel or compute) program's, as its draw or dispatch looks it up.
+/// <see cref="State"/> is the place of the draw state among those of the program's signature, <see cref="Rank"/> how many of them
+/// more programs were drawn with (<see cref="StaticShaderPlanner.RankOf"/>). <see cref="Drawn"/>: a recorded draw used the pixel
+/// program, under one of these states or another.
 /// </summary>
 public readonly record struct StaticShaderJob(
-    ulong Id, StaticShaderKind Kind, ulong Program, ulong Partner, int State, int Uses, bool Created, ulong CodeHash = 0, uint CodeSize = 0);
+    ulong Id, StaticShaderKind Kind, ulong Program, ulong Partner, int State, int Uses, bool Created, ulong CodeHash = 0, uint CodeSize = 0,
+    bool Drawn = false, int Rank = 0);
 
 /// <summary>What a unit translates: a compute record and its code, or a pixel record and, when
 /// its vertex half derived, a vertex record.</summary>
@@ -44,8 +49,9 @@ public sealed record StaticShaderBuild(
 /// <see cref="StatesPerSignature"/>, crossed with every geometry program it was paired with
 /// (at most <see cref="VerticesPerPixel"/>); its vertex half takes the most used vertex
 /// state. On Demon's Souls a state taken from another program of the same signature
-/// reproduced the draw's MSL for 325 of 326 pixel records that derive at all. Backend-neutral:
-/// the backend translates the builds and stores what it compiles.
+/// reproduced the draw's MSL for 325 of 326 pixel records that derive at all. What the session draws
+/// for the first time adds its states as it goes (<see cref="LearnDrawn"/>): a title's first session
+/// has none before that. Backend-neutral: the backend translates the builds and stores what it compiles.
 /// </summary>
 public sealed class StaticShaderPlanner : IDisposable
 {
@@ -53,31 +59,73 @@ public sealed class StaticShaderPlanner : IDisposable
     public const int VerticesPerPixel = 4;
     private const int VertexStates = 1;
 
+    // Draws of this session kept for programs the inventory does not have yet; a handful is made without it.
+    private const int MaxWaitingDraws = 256;
+
     private readonly ShaderInventoryFile _inventory;
-    private readonly Dictionary<ulong, List<(ShaderCorpusRecord State, int Uses, ulong Key)>> _palettes = new();
-    private readonly List<(ShaderCorpusRecord State, int Uses, ulong Key)> _vertexStates = [];
+    // A palette only grows, at its end, and is replaced as a whole: a unit names its state by the place it has there.
+    private readonly ConcurrentDictionary<ulong, (ShaderCorpusRecord State, int Uses, ulong Key)[]> _palettes = new();
+    private volatile (ShaderCorpusRecord State, int Uses, ulong Key)[] _vertexStates = [];
     private readonly HashSet<(ulong Vertex, ulong Pixel)> _seedPairs = [];
     private readonly Dictionary<ulong, List<ulong>> _seedVerticesOf = new();
     private readonly ConcurrentDictionary<ulong, ulong> _signatures = new();
+    // The pixel programs recorded draws used, by code.
+    private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize), byte> _drawn = new();
+    // Those the game has created, and how many of them are among the drawn.
+    private readonly HashSet<(ulong Hash, uint CodeSize)> _created = [];
+    private int _createdDrawn;
+    private readonly Dictionary<(ulong Hash, uint CodeSize), ulong> _pixelByCode = new();
+    // What this session created and drew, for LearnDrawn: the pixel programs of each signature, and the draws whose program
+    // the inventory does not have yet, for it is recorded behind the game.
+    private readonly HashSet<ulong> _sessionPrograms = [];
+    private readonly Dictionary<ulong, List<InventoryProgram>> _sessionBySignature = new();
+    private readonly Dictionary<(ulong Hash, uint CodeSize), List<ShaderCorpusRecord>> _waiting = new();
+    private int _waitingDraws;
+    private readonly object _learnGate = new();
+    private StableImageDescriptorLimits? _imageLimits;
     // What the live host answers a dispatch's plan and request. A recorded graphics program's answers are not it: a graphics
     // record does not keep whether the host has the bindless heap (GraphicsPrewarmList.Record), and a compute program with an
     // image table planned without it is another program.
     private readonly ShaderCorpusHostFlags _computeHost;
+    // IRenderHost.TakesSampleLocationsPerDraw: which form a program that reads sample 0 has.
+    private readonly bool _sampleLocationsPerDraw;
     private readonly object _seedGate = new();
 
-    private StaticShaderPlanner(ShaderInventoryFile inventory, ShaderCorpusHostFlags host)
+    private StaticShaderPlanner(ShaderInventoryFile inventory, ShaderCorpusHostFlags host, bool sampleLocationsPerDraw)
     {
         _inventory = inventory;
         _computeHost = host;
+        _sampleLocationsPerDraw = sampleLocationsPerDraw;
     }
 
+    internal ShaderInventoryFile Inventory => _inventory;
+
     public int Programs => _inventory.ProgramCount;
+
+    /// <summary>
+    /// Of the pixel programs the game has created so far, the share a draw used; 1 while it has created none. It says what
+    /// a guess at a created program is worth: some titles create what an area needs while they load it, others every
+    /// program they have before the first frame.
+    /// </summary>
+    public double DrawnShare
+    {
+        get
+        {
+            lock (_learnGate)
+            {
+                return _created.Count == 0 ? 1 : _createdDrawn / (double)_created.Count;
+            }
+        }
+    }
+
+    /// <summary>Whether a draw, of this session or a recorded one, used the pixel program.</summary>
+    public bool IsDrawn(ulong codeHash, uint codeSize) => _drawn.ContainsKey((codeHash, codeSize));
 
     public int Pairs => _inventory.PairCount + _seedPairs.Count;
 
     public int Signatures => _palettes.Count;
 
-    public int States => _palettes.Values.Sum(static palette => palette.Count) + _vertexStates.Count;
+    public int States => _palettes.Values.Sum(static palette => palette.Length) + _vertexStates.Length;
 
     public int FirstVariantVotes { get; private set; }
 
@@ -109,25 +157,18 @@ public sealed class StaticShaderPlanner : IDisposable
     /// <paramref name="computeHost"/> is what the live host answers a compute program's plan; without it the first recorded
     /// state's host stands in.
     public static StaticShaderPlanner? Open(string directory, IEnumerable<ShaderCorpusRecord> recorded, string? seedPath,
-        StableImageDescriptorLimits? imageLimits = null, ShaderCorpusHostFlags? computeHost = null)
+        StableImageDescriptorLimits? imageLimits = null, ShaderCorpusHostFlags? computeHost = null, bool sampleLocationsPerDraw = false)
     {
         if (ShaderInventoryFile.Open(directory) is not { } inventory)
         {
             return null;
         }
 
-        var records = recorded.Where(static record => record.Options is not null).ToList();
-        if (imageLimits is { } limits)
-        {
-            records = records
-                .Select(record => record with { Host = record.Host with { ComputeImageLimits = limits, GraphicsImageLimits = limits } })
-                .ToList();
-        }
-
+        var records = recorded.Where(static record => record.Options is not null).Select(record => Under(record, imageLimits)).ToList();
         var host = computeHost ?? records.FirstOrDefault()?.Host ??
             (imageLimits is { } budget ? new ShaderCorpusHostFlags { ComputeImageLimits = budget, GraphicsImageLimits = budget }
                 : new ShaderCorpusHostFlags());
-        var planner = new StaticShaderPlanner(inventory, host);
+        var planner = new StaticShaderPlanner(inventory, host, sampleLocationsPerDraw) { _imageLimits = imageLimits };
         var seed = seedPath is null ? null : ShaderSeedFile.Load(seedPath);
         planner.Learn(records, seed);
         return planner;
@@ -140,11 +181,153 @@ public sealed class StaticShaderPlanner : IDisposable
     public void AttachCapture(Action<StaticShaderJob> created) =>
         ShaderInventory.Attach(_inventory, (program, _) =>
         {
-            foreach (var job in JobsOf(program, created: true))
+            foreach (var job in NoteCreated(program))
             {
                 created(job);
             }
         });
+
+    /// <summary>The game created <paramref name="program"/>: its units under the states known so far.</summary>
+    internal List<StaticShaderJob> NoteCreated(InventoryProgram program)
+    {
+        if (program.Type != AgcShaderType.Pixel)
+        {
+            return JobsOf(program, created: true).ToList();
+        }
+
+        var code = (program.Hash, program.CodeSize);
+        lock (_learnGate)
+        {
+            _pixelByCode.TryAdd(code, program.Identity);
+            NoteCreatedCode(code);
+            if (_sessionPrograms.Add(program.Identity) && _inventory.TryReadHeader(program.Identity, out var header))
+            {
+                var signature = Signature(program.Identity, header);
+                if (!_sessionBySignature.TryGetValue(signature, out var programs))
+                {
+                    _sessionBySignature[signature] = programs = [];
+                }
+
+                programs.Add(program);
+            }
+
+            var jobs = new List<StaticShaderJob>();
+            if (_waiting.Remove(code, out var draws))
+            {
+                _waitingDraws -= draws.Count;
+                foreach (var draw in draws)
+                {
+                    jobs.AddRange(LearnDrawn(draw));
+                }
+            }
+
+            jobs.AddRange(JobsOf(program, created: true));
+            return jobs;
+        }
+    }
+
+    /// <summary>As if the game had created every program of the inventory in this session: for a replay of one.</summary>
+    public void NoteCreatedBefore()
+    {
+        foreach (var program in _inventory.Programs().Where(static program => program.Source == InventorySource.Created))
+        {
+            NoteCreated(program);
+        }
+    }
+
+    /// <summary>
+    /// Takes a draw's state in the session that drew it first: the units of the programs this session created with its
+    /// signature, when the state is new to it or more likely than it was. The first states of a session are those of its
+    /// title screen, and the game goes on with others. A draw whose program is not in the inventory yet waits for it.
+    /// </summary>
+    public List<StaticShaderJob> LearnDrawn(ShaderCorpusRecord drawn)
+    {
+        var record = Under(drawn, _imageLimits);
+        lock (_learnGate)
+        {
+            if (record.Stage == ShaderStage.Vertex && record.Options?.VertexInfo is not null)
+            {
+                if (_vertexStates.Length < VertexStates)
+                {
+                    _vertexStates = [(record, 1, VertexStateKey(record))];
+                }
+
+                return [];
+            }
+
+            if (record.Stage != ShaderStage.Pixel || record.Options?.PixelInfo is not { } info)
+            {
+                return [];
+            }
+
+            var code = (record.Hash, record.Code.CodeSize);
+            if (!_pixelByCode.TryGetValue(code, out var identity) || !_inventory.TryReadHeader(identity, out var header))
+            {
+                if (_waitingDraws < MaxWaitingDraws)
+                {
+                    _waitingDraws++;
+                    if (!_waiting.TryGetValue(code, out var draws))
+                    {
+                        _waiting[code] = draws = [];
+                    }
+
+                    draws.Add(record);
+                }
+
+                return [];
+            }
+
+            NoteDrawn(code);
+            Vote(identity, header, info);
+            var signature = Signature(identity, header);
+            var key = PixelStateKey(record);
+            var palette = _palettes.GetValueOrDefault(signature, []);
+            var state = Array.FindIndex(palette, state => state.Key == key);
+            if (state < 0)
+            {
+                if (palette.Length >= StatesPerSignature)
+                {
+                    return [];
+                }
+
+                state = palette.Length;
+                _palettes[signature] = [.. palette, (record, 1, key)];
+            }
+            else
+            {
+                var counted = palette.ToArray();
+                counted[state].Uses++;
+                _palettes[signature] = counted;
+                // Whether that moves its units up is looked at whenever its uses have doubled, which is seldom.
+                if (counted.Length == 1 || !BitOperations.IsPow2(counted[state].Uses))
+                {
+                    return [];
+                }
+            }
+
+            return _sessionBySignature.TryGetValue(signature, out var programs)
+                ? programs.SelectMany(program => JobsOf(program, created: true).Where(job => job.State == state)).ToList()
+                : [];
+        }
+    }
+
+    /// <summary>How many draw states of the unit's signature more programs were drawn with than with the unit's, as of now.</summary>
+    public int RankOf(in StaticShaderJob job) =>
+        job.Kind == StaticShaderKind.Graphics && _signatures.TryGetValue(job.Program, out var signature) &&
+        _palettes.TryGetValue(signature, out var palette) && job.State < palette.Length
+            ? Rank(palette, job.State)
+            : job.Rank;
+
+    private static int Rank((ShaderCorpusRecord State, int Uses, ulong Key)[] palette, int state)
+    {
+        var rank = 0;
+        for (var other = 0; other < palette.Length; other++)
+        {
+            rank += palette[other].Uses > palette[state].Uses || (palette[other].Uses == palette[state].Uses && other < state) ? 1 : 0;
+        }
+
+        return rank;
+    }
 
     /// <summary>
     /// Scans app0 for AGC programs into the inventory: the files that name shaders and the
@@ -204,7 +387,7 @@ public sealed class StaticShaderPlanner : IDisposable
             return true;
         }
 
-        if (!_palettes.TryGetValue(Signature(job.Program, header), out var palette) || job.State >= palette.Count)
+        if (!_palettes.TryGetValue(Signature(job.Program, header), out var palette) || job.State >= palette.Length)
         {
             reason = "no draw state";
             return false;
@@ -226,14 +409,14 @@ public sealed class StaticShaderPlanner : IDisposable
 
         var state = palette[job.State].State;
         if (!StaticStageInputs.TryPixel(header, code, vertexHeader, SecondInterpolantVariant, state,
-                state.Options!.PerVertexInputsFromPrimitive, out var pixel, out reason))
+                state.Options!.PerVertexInputsFromPrimitive, out var pixel, out reason, _sampleLocationsPerDraw))
         {
             return false;
         }
 
         ShaderCorpusRecord? vertex = null;
-        if (vertexHeader is not null && _vertexStates.Count != 0 &&
-            StaticStageInputs.TryVertex(vertexHeader, vertexCode!, header, pixel, _vertexStates[0].State, out var derived, out _))
+        if (vertexHeader is not null && _vertexStates is { Length: not 0 } vertexStates &&
+            StaticStageInputs.TryVertex(vertexHeader, vertexCode!, header, pixel, vertexStates[0].State, out var derived, out _))
         {
             vertex = derived;
         }
@@ -299,12 +482,13 @@ public sealed class StaticShaderPlanner : IDisposable
             vertices = [0];
         }
 
-        for (var index = 0; index < palette.Count; index++)
+        for (var index = 0; index < palette.Length; index++)
         {
             foreach (var vertex in vertices.Take(VerticesPerPixel))
             {
                 yield return new StaticShaderJob(JobId(StaticShaderKind.Graphics, program.Identity, vertex, palette[index].Key),
-                    StaticShaderKind.Graphics, program.Identity, vertex, index, palette[index].Uses, created, program.Hash, program.CodeSize);
+                    StaticShaderKind.Graphics, program.Identity, vertex, index, palette[index].Uses, created, program.Hash, program.CodeSize,
+                    _drawn.ContainsKey((program.Hash, program.CodeSize)), Rank(palette, index));
             }
         }
     }
@@ -326,14 +510,38 @@ public sealed class StaticShaderPlanner : IDisposable
     private ulong Signature(ulong identity, AgcShaderHeader header) =>
         _signatures.GetOrAdd(identity, static (_, header) => StaticStageInputs.PixelSignature(header), header);
 
+    private static ShaderCorpusRecord Under(ShaderCorpusRecord record, StableImageDescriptorLimits? imageLimits) => imageLimits is { } limits
+        ? record with { Host = record.Host with { ComputeImageLimits = limits, GraphicsImageLimits = limits } }
+        : record;
+
+    private void NoteCreatedCode((ulong Hash, uint CodeSize) code)
+    {
+        if (_created.Add(code) && _drawn.ContainsKey(code))
+        {
+            _createdDrawn++;
+        }
+    }
+
+    private void NoteDrawn((ulong Hash, uint CodeSize) code)
+    {
+        if (_drawn.TryAdd(code, 0) && _created.Contains(code))
+        {
+            _createdDrawn++;
+        }
+    }
+
+    // Before anything else sees the planner, so without its lock.
     private void Learn(List<ShaderCorpusRecord> records, ShaderSeedFile? seed)
     {
-        var byCode = new Dictionary<(ulong Hash, uint CodeSize), ulong>();
         foreach (var program in _inventory.Programs())
         {
             if (program.Type == AgcShaderType.Pixel)
             {
-                byCode.TryAdd((program.Hash, program.CodeSize), program.Identity);
+                _pixelByCode.TryAdd((program.Hash, program.CodeSize), program.Identity);
+                if (program.Source == InventorySource.Created)
+                {
+                    NoteCreatedCode((program.Hash, program.CodeSize));
+                }
             }
         }
 
@@ -365,7 +573,7 @@ public sealed class StaticShaderPlanner : IDisposable
             }
 
             if (record.Stage != ShaderStage.Pixel || record.Options!.PixelInfo is not { } pixelInfo ||
-                !byCode.TryGetValue((record.Hash, record.Code.CodeSize), out var identity) ||
+                !_pixelByCode.TryGetValue((record.Hash, record.Code.CodeSize), out var identity) ||
                 !_inventory.TryReadHeader(identity, out var header))
             {
                 continue;
@@ -373,6 +581,7 @@ public sealed class StaticShaderPlanner : IDisposable
 
             AddPixel(Signature(identity, header), record, 1);
             Vote(identity, header, pixelInfo);
+            NoteDrawn((record.Hash, record.Code.CodeSize));
         }
 
         if (seed is not null)
@@ -415,14 +624,15 @@ public sealed class StaticShaderPlanner : IDisposable
                 .ThenBy(static entry => entry.Key)
                 .Take(StatesPerSignature)
                 .Select(static entry => (entry.Value.State, entry.Value.Uses, entry.Key))
-                .ToList();
+                .ToArray();
         }
 
-        _vertexStates.AddRange(vertexStates
+        _vertexStates = vertexStates
             .OrderByDescending(static entry => entry.Value.Uses)
             .ThenBy(static entry => entry.Key)
             .Take(VertexStates)
-            .Select(static entry => (entry.Value.State, entry.Value.Uses, entry.Key)));
+            .Select(static entry => (entry.Value.State, entry.Value.Uses, entry.Key))
+            .ToArray();
     }
 
     // Which interpolant mapping the recorded draw's SPI_PS_INPUT_CNTL values are.
@@ -456,7 +666,8 @@ public sealed class StaticShaderPlanner : IDisposable
     }
 
     // What a pixel program takes from a draw: its color targets' output modes and export
-    // routing, the depth and stencil exports, the per-vertex input path and the host.
+    // routing, the depth and stencil exports, the per-vertex input path, where it reads its sample inputs, the leading
+    // vertex and the host.
     private static ulong PixelStateKey(ShaderCorpusRecord record)
     {
         var options = record.Options!;
@@ -466,6 +677,7 @@ public sealed class StaticShaderPlanner : IDisposable
             .Append(Convert.ToHexString(info.TargetOutputModes)).Append('|')
             .AppendJoin(',', info.TargetExportMappings.Select(static mapping => mapping.Packed)).Append('|')
             .Append(info.DepthExportEnable).Append(info.StencilExportEnable).Append(options.PerVertexInputsFromPrimitive)
+            .Append(options.PixelPerPixelSampleInputs).Append(StaticStageInputs.ReadsSampleZero(options)).Append(options.PixelProvokingVertexLast)
             .Append('|').Append(HostKey(record.Host));
         return XxHash3.HashToUInt64(MemoryMarshal.AsBytes(text.ToString().AsSpan()));
     }

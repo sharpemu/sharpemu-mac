@@ -206,7 +206,8 @@ internal sealed partial class MetalRenderHost
         if (openCount == 0 || nextCount <= openCount || nextCount > MaxColorAttachments ||
             _passAttachmentCount != openCount || _attachmentCount != nextCount || _passScratchMask != 0 ||
             next.Width != open.Width || next.Height != open.Height || next.Layers != open.Layers ||
-            next.Samples != open.Samples)
+            next.Samples != open.Samples || next.SubstitutedColorSamples != open.SubstitutedColorSamples ||
+            next.CoverageSamples != open.CoverageSamples)
         {
             return;
         }
@@ -454,7 +455,7 @@ internal sealed partial class MetalRenderHost
         if (state.ColorAttachmentCount != (uint)count || _attachmentCount != count ||
             _passAttachmentCount != count + union.ExtraCount ||
             state.Width != open.Width || state.Height != open.Height ||
-            state.Layers != open.Layers || state.Samples != open.Samples)
+            state.Layers != open.Layers || state.Samples != open.Samples || state.CoverageSamples != open.CoverageSamples)
         {
             return false;
         }

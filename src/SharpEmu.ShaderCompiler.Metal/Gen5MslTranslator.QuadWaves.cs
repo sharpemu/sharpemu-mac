@@ -34,11 +34,25 @@ public static partial class Gen5MslTranslator
     /// <summary>Pixel programs whose wave is one quad (<see cref="Gen5MslCodegenOptions.QuadWaves"/>).</summary>
     public static long QuadWavePrograms => Interlocked.Read(ref _quadWavePrograms);
 
-    private const string QuadWaveFunctions = """
+    private const string QuadBallot = """
         static inline uint sharpemu_quad_ballot(bool value)
         {
             return (uint)(quad_vote::vote_t)quad_ballot(value) & 0xFu;
         }
+
+        """;
+
+    // Of a program Metal may run once per sample (RunsQuadsNoThreadExecutes): a lane that does not execute votes for neither.
+    private const string LiveQuadBallot = """
+        static inline uint sharpemu_quad_ballot(bool value)
+        {
+            return ((uint)(quad_vote::vote_t)quad_ballot(value && simd_is_helper_thread()) |
+                (uint)(quad_vote::vote_t)quad_ballot(value && !simd_is_helper_thread())) & 0xFu;
+        }
+
+        """;
+
+    private const string QuadWaveFunctions = """
 
         // sharpemu_present_lane of a wave that is one quad.
         static inline uint sharpemu_quad_present_lane(uint lane)
@@ -123,7 +137,12 @@ public static partial class Gen5MslTranslator
             }
 
             source.Length = start;
-            source.Append(narrowed.Contains("sharpemu_quad_", StringComparison.Ordinal) ? QuadWaveFunctions : string.Empty).Append(narrowed);
+            if (narrowed.Contains("sharpemu_quad_", StringComparison.Ordinal))
+            {
+                source.Append(RunsQuadsNoThreadExecutes ? LiveQuadBallot : QuadBallot).Append(QuadWaveFunctions);
+            }
+
+            source.Append(narrowed);
             Interlocked.Increment(ref _quadWavePrograms);
         }
     }

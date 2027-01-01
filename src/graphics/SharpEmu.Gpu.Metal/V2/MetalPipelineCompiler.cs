@@ -22,6 +22,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// a compute key is its program id and a graphics key its GraphicsPipelineKey, which never
 /// compare equal. The threads are the compiler's own rather than the .NET pool's: a burst
 /// queues hundreds of compiles, and a pool thread parked on each would starve the pool.
+/// A build that waits for a library another thread compiles gives its place to a spare thread
+/// meanwhile (MetalPipelineCompiler.Spare.cs).
 /// </summary>
 internal sealed partial class MetalPipelineCompiler : IDisposable
 {
@@ -110,6 +112,8 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
             _threads[index] = MetalCompileThread.Start(
                 $"SharpEmu Metal v2 pipeline compile {index}", SharpEmu.HLE.Host.HostThreadQos.UserInitiated, Run);
         }
+
+        _spareThreads = new MetalCompileThread?[_threads.Length];
     }
 
     /// <summary>Held by tests to keep compiles in flight; null runs them at once.</summary>
@@ -209,7 +213,7 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
 
         Interlocked.Increment(ref _started);
         Interlocked.Increment(ref _running);
-        _queue.Add(started);
+        Enqueue(started);
         return false;
     }
 
@@ -236,7 +240,7 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
         Interlocked.Increment(ref _running);
         try
         {
-            _queue.Add(started);
+            Enqueue(started);
         }
         catch (Exception exception) when (exception is InvalidOperationException or ObjectDisposedException)
         {
@@ -307,6 +311,9 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
         ((IAsyncResult)pending.Work).AsyncWaitHandle.WaitOne();
     }
 
+    /// <summary>When the compile pending for this key was asked for (a Stopwatch timestamp), or zero when none is.</summary>
+    public long StartedTicksOf(object key) => _pending.TryGetValue(key, out var pending) ? pending.StartedTicks : 0;
+
     // The finished result, if this caller removed it: one dropped as abandoned meanwhile was
     // released and is not handed out.
     private bool TryTakeFinished(object key, Pending pending, out Result? result)
@@ -375,11 +382,26 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
         foreach (var pending in _queue.GetConsumingEnumerable())
         {
             Gate?.Wait();
-            // A caller that took it to build itself (TryWait) has it.
-            if (Interlocked.CompareExchange(ref pending.Claimed, 1, 0) == 0)
-            {
-                Build(pending);
-            }
+            BuildUnlessTaken(pending);
+        }
+    }
+
+    // A caller that took it to build itself (TryWait) has it.
+    private void BuildUnlessTaken(Pending pending)
+    {
+        if (Interlocked.CompareExchange(ref pending.Claimed, 1, 0) != 0)
+        {
+            return;
+        }
+
+        t_builds = this;
+        try
+        {
+            Build(pending);
+        }
+        finally
+        {
+            t_builds = null;
         }
     }
 
@@ -459,12 +481,18 @@ internal sealed partial class MetalPipelineCompiler : IDisposable
         _disposed = true;
         _queue.CompleteAdding();
         _needed.CompleteAdding();
+        StopSpares();
         Gate?.Set();
         // Bounded: a compile the driver never returns is reported and left, with what it may still touch.
         var ended = true;
         foreach (var thread in _threads)
         {
             ended &= thread.JoinOrReport(TimeSpan.FromSeconds(30));
+        }
+
+        foreach (var thread in _spareThreads)
+        {
+            ended &= thread?.JoinOrReport(TimeSpan.FromSeconds(30)) ?? true;
         }
 
         ended &= _neededThread?.JoinOrReport(TimeSpan.FromSeconds(30)) ?? true;

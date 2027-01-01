@@ -42,6 +42,9 @@ internal sealed partial class MetalRenderHost
         public byte Rewrite;
         // The vertex function is the point form (Gen5MslPointSize): each draw binds the point-size block.
         public bool PointForm;
+
+        /// <summary>See <see cref="Gen5MslShader.ReadsSampleOffsets"/>.</summary>
+        public bool ReadsSampleOffsets;
         public GpuPrimitiveTopology Topology;
         public MtlSize ThreadsPerThreadgroup;
         public bool CullsEverything;
@@ -752,18 +755,29 @@ internal sealed partial class MetalRenderHost
                 // Fast math off (the translated GCN float semantics do not survive
                 // it) and an explicit MSL version, so texture atomics are available.
                 MetalNative.ApplyMslCompileOptions(options);
-                if (usesPerVertexInputs)
-                {
-                    MetalNative.SetMslLanguageVersion(options, Gen5MslShader.PerVertexInputsLanguageVersion);
-                }
-
+                var version = Gen5MslShader.LanguageVersionOf(source, usesPerVertexInputs);
+                MetalNative.SetMslLanguageVersion(options, version);
                 nint compileError = 0;
                 var text = MetalNative.NsString(source);
-                var library = MetalCompilerService.Run(
+                nint Compile(ref nint failure) => MetalCompilerService.Run(
                     (ref nint next) => MetalNative.Send(
                         device, MetalNative.Selector("newLibraryWithSource:options:error:"), text, options, ref next),
                     $"a library of {source.Length} characters",
-                    ref compileError);
+                    ref failure);
+                var library = Compile(ref compileError);
+                if (library == 0 && version == Gen5MslShader.TextureLanguageVersion &&
+                    MetalNative.DescribeError(compileError) is var refused && !MetalCompilerService.IsFailure(refused))
+                {
+                    MetalNative.SetMslLanguageVersion(options);
+                    compileError = 0;
+                    library = Compile(ref compileError);
+                    if (library != 0)
+                    {
+                        MetalV2Diagnostics.WarnOnce("msl-version",
+                            $"A translated program needs MSL 3.2 for more than its fences, so it compiled twice (Gen5MslShader.LanguageVersionOf): {refused}");
+                    }
+                }
+
                 if (library == 0)
                 {
                     error = MetalNative.DescribeError(compileError);
@@ -826,7 +840,7 @@ internal sealed partial class MetalRenderHost
             {
                 if (module.Job is not { } queued || !MetalLibraryCompilePool.Shared.TryRunHere(queued))
                 {
-                    ((IAsyncResult)compiling).AsyncWaitHandle.WaitOne();
+                    MetalPipelineCompiler.Await(((IAsyncResult)compiling).AsyncWaitHandle);
                 }
             }
             else if (!compiling.IsCompleted)
@@ -1012,12 +1026,13 @@ internal sealed partial class MetalRenderHost
         // A draw that could be left out may have started this compile; it is waited for
         // rather than built a second time.
         var waited = System.Diagnostics.Stopwatch.GetTimestamp();
+        var asked = _compiler?.StartedTicksOf(GraphicsCompileKey(description)) ?? 0;
         if (_compiler is not { } compiler || !compiler.TryWait(GraphicsCompileKey(description), out var built))
         {
             built = BuildGraphicsPipelineStates(description, onWorker: true);
         }
 
-        _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - waited;
+        NotePipelineWait(_lastLeaveOutRefusal, description.VertexProgram, description.PixelInfo is null ? default : description.PixelProgram, waited, asked);
         SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? waited : 0);
         return RegisterGraphicsPipeline(description, built!);
     }
@@ -1085,6 +1100,7 @@ internal sealed partial class MetalRenderHost
         using var stall = SharpEmu.HLE.HostCompileStall.Shared.Begin();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var key = GraphicsCompileKey(description);
+        var asked = Compiler.StartedTicksOf(key);
         if (!LooksAhead)
         {
             Compiler.WaitFor(key);
@@ -1094,7 +1110,7 @@ internal sealed partial class MetalRenderHost
             WaitLookingAhead(compiling);
         }
 
-        _pipelineWaitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started;
+        NotePipelineWait(_lastLeaveOutRefusal, description.VertexProgram, description.PixelInfo is null ? default : description.PixelProgram, started, asked);
         SharpEmu.HLE.Diagnostics.FrameTrace.Wait(SharpEmu.HLE.Diagnostics.FrameTraceWait.Pipeline, SharpEmu.HLE.Diagnostics.FrameTrace.On ? started : 0);
     }
 
@@ -1221,6 +1237,7 @@ internal sealed partial class MetalRenderHost
             Rewrite = PrimitiveRewriteOf(parameters, mesh is not null || rectangleList,
                 PipelineStaticParameters.ProvokingVertexLastOf(parameters) && PixelReadsVertexOrder(pixelModule)),
             PointForm = UsesPointForm(description, vertexModule, mesh, rectangleList),
+            ReadsSampleOffsets = pixelModule is { Shader.ReadsSampleOffsets: true },
             Topology = parameters.Topology,
             StaticParameters = parameters,
             HasDepth = depthFormatOf(description) != MtlFormat.Invalid,

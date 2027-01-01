@@ -16,8 +16,11 @@ public sealed partial class DeferredCommandThread
     // Slots of items already run that may stay in front of _draining before a look drops them.
     private const int MaxRunSlots = 1024;
 
-    /// <summary>How far the producer runs ahead at most between <see cref="BeginDeepQueue"/> and <see cref="EndDeepQueue"/>.</summary>
-    public const int DeepOutstanding = 1024;
+    /// <summary>
+    /// How far the producer runs ahead at most between <see cref="BeginDeepQueue"/> and <see cref="EndDeepQueue"/>: most of a
+    /// frame (an open-world title queues ~6000 items for one), and no more than ParallelProgramPrefetch keeps gate kinds for.
+    /// </summary>
+    public const int DeepOutstanding = 4096;
 
     // How far the producer may run ahead now. Written by the consumer.
     private volatile int _depth = MaxOutstanding;

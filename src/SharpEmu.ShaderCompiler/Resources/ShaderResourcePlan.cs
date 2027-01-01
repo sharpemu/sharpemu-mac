@@ -44,6 +44,22 @@ public sealed partial class ShaderResourcePlan
     // powers of two and never shrunk (ResourceMaterializer.PadIndirectTable). Allocated on first use.
     internal int[]? IndirectTableCandidates;
 
+    /// <summary>The slots of the largest indirect image table its materializations have had, empty ones among them.</summary>
+    public int LargestIndirectTable
+    {
+        get
+        {
+            // The tables a loop selects from share one size.
+            var largest = Volatile.Read(ref SharedImageCandidates);
+            foreach (var slots in Volatile.Read(ref IndirectTableCandidates) ?? [])
+            {
+                largest = Math.Max(largest, slots);
+            }
+
+            return largest;
+        }
+    }
+
     // Whether materializations pad its indirect image tables to a grow-only size (ResourceMaterializer.PadIndirectTable):
     // the host's policy, which the program cache sets on the plans it materializes (ResourceMaterializer.PadIndirectTablesDefault).
     // Off for a plan extracted for anything else, which keeps the tables the candidates named.
@@ -307,11 +323,11 @@ public sealed partial class ShaderResourcePlan
     public IReadOnlyList<HeapRecordAccess> HeapRecords { get; private set; } = [];
     public IReadOnlyList<HeapRecordSource> HeapRecordSources { get; private set; } = [];
 
-    // The heap view a heap record access reads: its heap V#, descriptor kind and immediate offset.
+    // The heap view a heap record access reads: its heap V#, descriptor kind and the descriptor's offset in a record.
     public HeapRecordSource HeapRecordSourceOf(HeapRecordAccess record)
     {
         var heap = DescriptorSources[(int)record.Source].Heap!;
-        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.Immediate, heap.R128, heap.PointeeOffset);
+        return new HeapRecordSource(heap.HeapSource, record.Sampler, heap.FieldImmediate, heap.R128, heap.PointeeOffset);
     }
 
     // That view's number among HeapRecordSources.
@@ -513,6 +529,8 @@ public sealed partial class ShaderResourcePlan
                     plan.MarkCleanFlatSlots(plan.DescriptorSources[(int)candidate.Source], cleanSlots);
                 if (indirect.DirectLimitSource is { } limitSource)
                     plan.MarkCleanFlatSlots(plan.DescriptorSources[(int)limitSource], cleanSlots);
+                if (indirect.DirectTableSource is { } tableSource)
+                    plan.MarkCleanFlatSlots(plan.DescriptorSources[(int)tableSource], cleanSlots);
             }
             else if (indirect.Dense)
             {
@@ -543,6 +561,7 @@ public sealed partial class ShaderResourcePlan
         }
 
         plan.CallRecordCallees = CallRecordPlanner.Plan(plan);
+        plan.FollowedReads = FollowedReads.Plan(plan);
         plan.DeviceAddressReadsBounded = readsBounded && plan.CallRecordCallees.Count == 0;
         plan.DeviceAddressReadsWindowed = !plan.DeviceAddressReadsBounded && readsWindowed && plan.CallRecordCallees.Count == 0;
         plan.DeviceAddressWindowBytes = plan.DeviceAddressReadsWindowed ? windowBytes : 0;
@@ -677,6 +696,10 @@ public sealed partial class ShaderResourcePlan
     // Stores through V#s a counted loop selects from a table (DeviceAddressRangePlanner.PlanDescriptorTables),
     // bounded for each draw; and whether some other device-loaded-descriptor store was left unplanned.
     public IReadOnlyList<DeviceDescriptorTablePlan> DeviceDescriptorTables { get; private set; } = [];
+
+    /// <summary>The way to every read no range or bound buffer names; null when there is none or one cannot be followed.</summary>
+    public FollowedReads? FollowedReads { get; private set; }
+
     public bool UnplannedDeviceDescriptorWrites { get; private set; }
 
     public bool DeviceAddressReadsBounded { get; private set; }

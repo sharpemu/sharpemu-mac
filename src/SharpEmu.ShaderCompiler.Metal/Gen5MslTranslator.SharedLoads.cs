@@ -90,18 +90,20 @@ public static partial class Gen5MslTranslator
         {
             if (_usesDeviceDwords)
             {
-                source.Append(DeviceDwordsPrelude(_usesDeviceElementDwords, _outOfLineDeviceAddresses));
+                source.Append(DeviceDwordsPrelude(_usesDeviceElementDwords, _outOfLineDeviceAddresses, InlinesDeviceWalks));
             }
         }
 
         /// <summary>The helpers of both kinds of load; those of a vector load read buffer_offset_prelude.</summary>
-        internal static string DeviceDwordsPrelude(bool elements, bool outOfLineDeviceAddresses)
+        internal static string DeviceDwordsPrelude(bool elements, bool outOfLineDeviceAddresses, bool inlineWalks = false)
         {
+            var apart = ("apart_linkage", ApartLinkage(inlineWalks));
             var linkage = ("device_address_linkage", DeviceAddressLinkage(outOfLineDeviceAddresses));
             var wordMask = ("word_mask", FormatULong(DeviceAddressPaging.AddressMask & ~3ul));
             var dwords = MslTemplates.Render(
                 "device_dwords_prelude",
                 linkage,
+                apart,
                 wordMask,
                 ("page_bits", Number(DeviceAddressPaging.PageBits)),
                 ("page_bytes", Number(1 << DeviceAddressPaging.PageBits)),
@@ -112,7 +114,7 @@ public static partial class Gen5MslTranslator
                 ("flat_top_count", Number(DeviceAddressFlatLayout.Granules)),
                 ("flat_leaf_bits", Number(DeviceAddressFlatLayout.LeafPageBits)),
                 ("flat_page_carry", Number(32 - DeviceAddressPaging.PageBits)));
-            return elements ? dwords + MslTemplates.Render("device_element_dwords_prelude", linkage, wordMask) : dwords;
+            return elements ? dwords + MslTemplates.Render("device_element_dwords_prelude", linkage, apart, wordMask) : dwords;
         }
     }
 }

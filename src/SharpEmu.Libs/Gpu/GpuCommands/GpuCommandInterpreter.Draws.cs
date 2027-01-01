@@ -138,6 +138,7 @@ public sealed partial class GpuCommandInterpreter
             BaseVertexUserData: baseVertexUserData)
         {
             MustExecute = DrawsMustExecute,
+            InOcclusionQuery = _occlusionQueryOpen,
         });
     }
 
@@ -161,6 +162,7 @@ public sealed partial class GpuCommandInterpreter
             FirstVertexInRegister: firstVertexInRegister, FirstInstanceInRegister: firstInstanceInRegister, BaseVertexUserData: baseVertexUserData)
         {
             MustExecute = DrawsMustExecute,
+            InOcclusionQuery = _occlusionQueryOpen,
         });
     }
 
@@ -321,6 +323,7 @@ public sealed partial class GpuCommandInterpreter
                     DrawOffsetSource.IndirectArguments, startInstanceUserData, argumentsAddress, BaseVertexUserData: baseVertexUserData)
                 {
                     MustExecute = DrawsMustExecute,
+                    InOcclusionQuery = _occlusionQueryOpen,
                 });
                 return;
             }
@@ -356,6 +359,7 @@ public sealed partial class GpuCommandInterpreter
                 StartInstanceUserData: startInstanceUserData, BaseVertexUserData: baseVertexUserData)
             {
                 MustExecute = DrawsMustExecute,
+                InOcclusionQuery = _occlusionQueryOpen,
             });
             return;
         }

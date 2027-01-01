@@ -62,6 +62,36 @@ public sealed partial class KeptStageInputsTests
         Assert.Equal(requests, _guest.Compiler.Requests.Count);
     }
 
+    // On a host that takes the locations with the draw, the two frames of a checkerboard ask for one program.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PixelPrograms_AreOneWhereTheDrawBringsTheLocations(bool memo)
+    {
+        var cache = MemoCache(memo ? ResolveMemoMode.On : ResolveMemoMode.Off);
+        WriteContext(ContextRegisterOffset.PaScAaConfig, 1u);
+        WriteContext(ContextRegisterOffset.SpiPsInputEna, 1u);
+        WriteContext(ContextRegisterOffset.SpiPsInputAddr, 1u);
+        DrawSampleShading Frame(uint locations, bool perDraw)
+        {
+            WriteContext(ContextRegisterOffset.PaScAaSampleLocations0, locations, 0, 0, 0, locations, 0, 0, 0, locations, 0, 0, 0, locations, 0, 0, 0);
+            return RenderExecutor.SampleShadingOf(_banks, 1, 0, perDraw);
+        }
+
+        var even = Frame(4, perDraw: true);
+        Assert.Equal(even, Frame(12, perDraw: true));
+        Assert.Equal(PixelSampleZero.BarycentricsFlag | PixelSampleZero.PerDrawFlag, even.SampleZero);
+        Assert.NotEqual(Frame(4, perDraw: false), Frame(12, perDraw: false));
+
+        var baked = Programs(cache, Frame(4, perDraw: false));
+        var first = Programs(cache, even);
+        PixelRequestHas(even.SampleZero, false);
+        Assert.NotEqual(baked.Pixel, first.Pixel);
+        var requests = _guest.Compiler.Requests.Count;
+        Assert.Equal(first.Pixel, Programs(cache, Frame(12, perDraw: true)).Pixel);
+        Assert.Equal(requests, _guest.Compiler.Requests.Count);
+    }
+
     // RenderExecutor.SampleShadingOf from the pass's colour and depth sample counts, which are what the Metal host
     // rasterizes: the guest's target counts, a one-sample proxy pass for mixed counts with
     // SHARPEMU_METAL_V2_MIXED_TEMPORARIES=0, or temporaries of the depth count with it on (both mixed: shaded once per

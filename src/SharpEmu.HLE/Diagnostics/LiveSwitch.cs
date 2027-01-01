@@ -516,6 +516,14 @@ public static class LiveSwitches
     // ordered only against writes it can meet, not against every other dispatch (DispatchChain.KeepsOverlap).
     public static readonly LiveSwitch OverlapHeap = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_HEAP"));
 
+    // Under OverlapHeap, the pointers and V#s a dispatch loads from lists in guest memory are followed on the CPU, and what
+    // they name is compared like its other reads (DispatchChain.FollowedReads.cs). Verify orders as without it and counts.
+    public static readonly LiveSwitch OverlapFollowedReads = Add(Verified("SHARPEMU_DISPATCH_OVERLAP_FOLLOW"));
+
+    // Dispatches whose only use of the global data share is to append to its counters meet there as atomics on a buffer do, and
+    // stay beside each other for it (DispatchChain.Collect).
+    public static readonly LiveSwitch OverlapAppends = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_APPENDS"));
+
     // Under OverlapHeap, dispatches that write one and the same set of images and buffers run beside each other, whatever they
     // may read (DispatchChain.OutputsHash).
     public static readonly LiveSwitch OverlapSameOutputs = Add(Flag("SHARPEMU_DISPATCH_OVERLAP_SAME_OUTPUTS", unset: 0));

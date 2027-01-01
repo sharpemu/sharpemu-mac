@@ -59,6 +59,27 @@ public sealed partial class BindlessHeapSceneTests
         Assert.Equal(eager ? made + 40 : made, rig.Host.HeapEagerEntries);
     }
 
+    // A guest that bakes a texture dispatches once and never again, so the first dispatch over a table of a shape no shader
+    // has read must read the textures too: its program names the arrays it reads the table through.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheFirstDispatchOverATableOfAnUnknownShapeReadsIt(bool eager)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.HeapEagerEnabled = eager;
+        const int textures = 4;
+        var heap = Build(rig, textures, records: 8, tableRecords: 8);
+        var first = Pass(rig, heap, EightKeys);
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            AssertTexel(first[lane], eager ? Expected(EightKeys[lane] % textures) : Zero, $"eager={eager} lane {lane}");
+        }
+
+        Assert.Equal(eager ? 8 : 0, rig.Host.HeapEagerEntries);
+    }
+
     // A record no shader reads can hold anything. One whose texels are not mapped makes no element, and is not asked for again
     // until the guest writes it.
     [Fact]

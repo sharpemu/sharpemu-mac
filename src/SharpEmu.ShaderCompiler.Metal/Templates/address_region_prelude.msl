@@ -10,7 +10,7 @@ struct Gen5AddressRegion
 
 {{address_region}}
 // A load the region does not hold: every dword through the walk, with its faults, as a program without regions reads it.
-__attribute__((noinline)) static uint4 sharpemu_load_outside_region(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, ulong address, uint count)
+{{apart_linkage}} uint4 sharpemu_load_outside_region(device const Gen5AddressRange* ranges, uint range_count, device uint* faults, uint fault_words, ulong address, uint count)
 {
     Gen5RangeCache cache = { 0ul, 0ul, nullptr };
     uint4 words = uint4(0u);

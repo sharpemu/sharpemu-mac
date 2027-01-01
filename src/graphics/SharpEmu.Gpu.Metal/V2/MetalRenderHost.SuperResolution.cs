@@ -127,6 +127,11 @@ internal sealed partial class MetalRenderHost
             textures[index] = bindings[index].Image.Texture;
         }
 
+        foreach (var texture in textures)
+        {
+            LandKeptColorsOf(texture, KeptLanding.Transfer);
+        }
+
         MaterializePendingClearsOf(textures);
         var commandBuffer = EnsureCommandBuffer();
         NoteRecordedWork();

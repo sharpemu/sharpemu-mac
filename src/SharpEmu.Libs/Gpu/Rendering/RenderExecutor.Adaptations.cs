@@ -94,9 +94,9 @@ public sealed partial class RenderExecutor
 
     // A targetless draw whose pixel program samples images and stores nothing may be
     // retained and replayed later, so it needs its counts. Later draws can read stores
-    // before flip, so a draw that stores is never deferred.
+    // before flip, so a draw that stores is never deferred, nor one whose samples a query counts.
     private bool MayRetainTargetlessDraw(ref DrawState state) =>
-        state.ColorCount == 0 && !state.Depth.HasTarget && state.PixelActive &&
+        state.ColorCount == 0 && !state.Depth.HasTarget && state.PixelActive && !state.CountsSamples &&
         state.Programs.PixelInput.StageRef.Program is { Images.Length: > 0 } &&
         !DrawWritesMemory(state.Programs.PixelInput.StageRef) && !DrawWritesMemory(state.Programs.VertexInput.StageRef);
 
@@ -139,7 +139,7 @@ public sealed partial class RenderExecutor
         (programs.MeshInput is not null || StageMayWriteMemory(programs.VertexInput.StageRef.Program) ||
             StageMayWriteMemory(programs.PixelInput.StageRef.Program));
 
-    private static bool StageMayWriteMemory(ShaderProgramInfo? program)
+    internal static bool StageMayWriteMemory(ShaderProgramInfo? program)
     {
         if (program is null)
         {

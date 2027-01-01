@@ -20,6 +20,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
     private const ulong CodeArea = 0x100_0000_0000;
     private const int DataBytes = 4096;
     private const int StackBytes = 8192;
+    private const ulong ShortPauseTicks = 1000;
     private const int LockOffset = 0;
     private const int WorkOffset = 8;
     private const int DoneOffset = 16;
@@ -140,6 +141,75 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.ret();
         }, static a => { a.rdtsc(); a.ret(); }, out _, out var reason));
         Assert.Contains("only for time", reason);
+    }
+
+    // A job system that has no `pause` in its wait: it looks for work, watches the clock for a moment and looks again.
+    [GuestExecutionTheory]
+    [InlineData(ShortPauseTicks / 2, false, "")]
+    [InlineData(ShortPauseTicks, false, "")]
+    // A wait for a time that is further away is a timer, which must not go off late.
+    [InlineData(ShortPauseTicks + 1, false, "no call in the loop")]
+    // The clock only runs for a thread that looks at nothing else.
+    [InlineData(ShortPauseTicks / 2, true, "no call in the loop")]
+    public void ALoopMayWatchTheClockForAShortPause(ulong ticks, bool looksAtMemoryMeanwhile, string refusal)
+    {
+        var loop = Prove((a, poll, work) =>
+        {
+            var again = a.CreateLabel();
+            var pausing = a.CreateLabel();
+            a.Label(ref again);
+            a.call(poll);
+            a.test(al, al);
+            a.je(pausing);
+            a.call(work);
+            a.jmp(again);
+            a.Label(ref pausing);
+            EmitPause(a, ticks, looksAtMemoryMeanwhile);
+            a.jmp(again);
+        }, PollUnderLock, out var labels, out var reason);
+
+        Assert.StartsWith(refusal, reason);
+        if (refusal.Length != 0)
+        {
+            Assert.Null(loop);
+            return;
+        }
+
+        Assert.Equal("", reason);
+        Assert.Equal([labels.Start], loop!.WaitCalls);
+        Assert.Equal([labels.Second], loop.WorkCalls);
+        Assert.Equal(ShortPauseTicks, loop.PausedTicks);
+    }
+
+    // A wait written into a function that calls nothing meanwhile. Only translated code comes out for a clock read.
+    [GuestExecutionTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ALoopWithoutACallWaitsAtItsClockRead(bool clockReads)
+    {
+        var loop = Prove(static (a, _, _) =>
+        {
+            var again = a.CreateLabel();
+            a.Label(ref again);
+            EmitPause(a, ShortPauseTicks / 2, looksAtMemoryMeanwhile: false);
+            a.cmp(__qword_ptr[rbx + WorkOffset], 0);
+            a.je(again);
+            a.ret();
+        }, ReadWork, out var labels, out var reason, clockReads);
+
+        if (!clockReads)
+        {
+            Assert.Null(loop);
+            Assert.StartsWith("no call in the loop", reason);
+            return;
+        }
+
+        Assert.Equal("", reason);
+        Assert.True(loop!.WaitsAtClock);
+        Assert.Equal(2, loop.WaitCalls.Length);
+        Assert.Equal(labels.Start, loop.WaitCalls[0]);
+        Assert.Empty(loop.WorkCalls);
+        Assert.Empty(loop.RoundCalls);
     }
 
     [GuestExecutionFact]
@@ -428,12 +498,24 @@ public sealed unsafe class IdleLoopTests : IDisposable
     public Task TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(TheMonitorPutsAPollingThreadToSleepAndItStillTakesWork), () => PutAPollingThreadToSleep(false));
 
+    // The same with a microsecond on the clock between two looks.
+    [GuestExecutionFact]
+    public Task AThreadThatPausesOnTheClockIsPutToSleepToo() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(AThreadThatPausesOnTheClockIsPutToSleepToo), () => PutAPollingThreadToSleep(false, pauseMicroseconds: 1));
+
+    // A title's main loop waits for the GPU this way: no call, and 50 us on the clock between two looks.
+    [GuestExecutionFact]
+    public Task AThreadThatWaitsWithoutACallIsPutToSleepToo() => !DirectExecutionBackend.TranslatesGuestCode
+        ? Task.CompletedTask
+        : BlockedWindowExecutionTests.WithFaultHandler(typeof(IdleLoopTests), nameof(AThreadThatWaitsWithoutACallIsPutToSleepToo),
+            () => PutAPollingThreadToSleep(false, pauseMicroseconds: 50, calls: false));
+
     // After a while the wait makes one more call in every round, which looked like work when the loop was found.
     [GuestExecutionFact]
     public Task AThreadWhoseWaitChangesItsRoundSleepsAgain() => BlockedWindowExecutionTests.WithFaultHandler(
         typeof(IdleLoopTests), nameof(AThreadWhoseWaitChangesItsRoundSleepsAgain), () => PutAPollingThreadToSleep(true));
 
-    private void PutAPollingThreadToSleep(bool changesItsRound)
+    private void PutAPollingThreadToSleep(bool changesItsRound, uint pauseMicroseconds = 0, bool calls = true)
     {
         Assert.True(IdleWaitHooks.IsSupported);
         const int stopOffset = 32;
@@ -453,16 +535,31 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.Label(ref again);
             a.nop();
             a.Label(ref wait);
-            a.call(poll);
+            if (calls)
+            {
+                a.call(poll);
+            }
+            else
+            {
+                a.xor(eax, eax);
+                a.cmp(__qword_ptr[rbx + WorkOffset], 0);
+                a.setg(al);
+            }
+
             a.test(al, al);
             a.je(idle);
             a.@lock.dec(__qword_ptr[rbx + WorkOffset]);
             a.@lock.inc(__qword_ptr[rbx + DoneOffset]);
             a.jmp(next);
             a.Label(ref idle);
-            a.cmp(__dword_ptr[rbx + lateOffset], 0);
-            a.je(next);
-            a.call(check);
+            if (pauseMicroseconds != 0) EmitPause(a, pauseMicroseconds * IdleWaitHooks.CounterFrequency / 1_000_000, looksAtMemoryMeanwhile: false);
+            if (calls)
+            {
+                a.cmp(__dword_ptr[rbx + lateOffset], 0);
+                a.je(next);
+                a.call(check);
+            }
+
             a.Label(ref next);
             a.cmp(__dword_ptr[rbx + stopOffset], 0);
             a.je(again);
@@ -499,12 +596,13 @@ public sealed unsafe class IdleLoopTests : IDisposable
             LongestBackoffPeriods = 5,
         };
         using var handle = DirectExecutionBackend.OpenThreadForContext((uint)threadId);
+        Func<long> countSleeps = calls ? IdleWaitHooks.CountSleeps : IdleClockWaits.CountSleeps;
         try
         {
             Assert.NotNull(handle);
             monitor.Start();
-            var sleeps = IdleWaitHooks.CountSleeps();
-            Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleeps() - sleeps > 100, 20_000), "the thread never slept");
+            var sleeps = countSleeps();
+            Assert.True(SpinWait.SpinUntil(() => countSleeps() - sleeps > 100, 20_000), "the thread never slept");
             Assert.InRange(MeasureShare(handle), 0, 0.5);
 
             if (changesItsRound)
@@ -541,6 +639,82 @@ public sealed unsafe class IdleLoopTests : IDisposable
             Thread.Sleep(400);
             Assert.True(DirectExecutionBackend.TryReadThreadCycles(thread, out var last));
             return (last - first) / (Stopwatch.GetElapsedTime(started).TotalSeconds * KernelRuntimeCompatExports.HostTscFrequency);
+        }
+    }
+
+    // A main loop waits for its jobs, then for the GPU. The second wait is found soon after the first was put to sleep, not after
+    // the ten seconds a thread that works is left alone for.
+    [GuestExecutionFact]
+    public Task AThreadWithTwoWaitsIsSoonAsleepInBoth() => BlockedWindowExecutionTests.WithFaultHandler(
+        typeof(IdleLoopTests), nameof(AThreadWithTwoWaitsIsSoonAsleepInBoth), PutAThreadWithTwoWaitsToSleep);
+
+    private void PutAThreadWithTwoWaitsToSleep()
+    {
+        Assert.True(IdleWaitHooks.IsSupported);
+        const int stopOffset = 32;
+        const int secondOffset = WorkOffset + 8;
+        var calls = Assemble(a =>
+        {
+            var first = a.CreateLabel();
+            var second = a.CreateLabel();
+            var pollFirst = a.CreateLabel();
+            var pollSecond = a.CreateLabel();
+            a.push(rbx);
+            a.mov(rbx, (ulong)_data);
+            a.nop();
+            a.Label(ref first);
+            a.call(pollFirst);
+            a.test(al, al);
+            a.je(first);
+            a.nop(8);
+            a.Label(ref second);
+            a.call(pollSecond);
+            a.test(al, al);
+            a.je(second);
+            a.cmp(__dword_ptr[rbx + stopOffset], 0);
+            a.je(first);
+            a.pop(rbx);
+            a.ret();
+            foreach (var (label, offset) in new[] { (pollFirst, WorkOffset), (pollSecond, secondOffset) })
+            {
+                var poll = label;
+                a.Label(ref poll);
+                a.cmp(__qword_ptr[rbx + offset], 0);
+                a.setne(al);
+                a.ret();
+            }
+
+            return [first, second];
+        });
+        var threadId = 0;
+        var entry = (nint)_code;
+        *(long*)(_data + secondOffset) = 1;
+        var worker = new Thread(() =>
+        {
+            Volatile.Write(ref threadId, unchecked((int)DirectExecutionPlatform.Current.CurrentThreadId));
+            _caller.Call(entry);
+        });
+        worker.Start();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref threadId) != 0, 5000));
+        IReadOnlyList<(ulong, ulong)> ranges = [((ulong)_code, _codeEnd)];
+        IReadOnlyList<IdleThreadMonitor.GuestThread> threads = [new(threadId, 0, 0, 0, "two waits")];
+        // Next to other suites the thread gets much less than a core.
+        var monitor = new IdleThreadMonitor(() => threads, () => ranges, uint.MaxValue) { SuspiciousShare = 0.01 };
+        try
+        {
+            monitor.Start();
+            Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleepers(calls[0]) != 0, 20_000), "it never slept in the first wait");
+            Volatile.Write(ref *(long*)(_data + secondOffset), 0);
+            Volatile.Write(ref *(long*)(_data + WorkOffset), 1);
+            Assert.True(SpinWait.SpinUntil(() => IdleWaitHooks.CountSleepers(calls[1]) != 0, 5_000), "it did not soon sleep in the second wait");
+        }
+        finally
+        {
+            monitor.Stop();
+            Volatile.Write(ref *(int*)(_data + stopOffset), 1);
+            Volatile.Write(ref *(long*)(_data + WorkOffset), 1);
+            Volatile.Write(ref *(long*)(_data + secondOffset), 1);
+            worker.Join();
         }
     }
 
@@ -718,6 +892,25 @@ public sealed unsafe class IdleLoopTests : IDisposable
         });
     }
 
+    // As a compiler writes "wait until the clock has moved on by ticks". Uses rax, rcx and rdx.
+    private static void EmitPause(Assembler a, ulong ticks, bool looksAtMemoryMeanwhile)
+    {
+        var watching = a.CreateLabel();
+        a.rdtsc();
+        a.mov(ecx, eax);
+        a.add(rcx, (int)ticks);
+        a.shl(rdx, 32);
+        a.add(rcx, rdx);
+        a.Label(ref watching);
+        a.rdtsc();
+        a.mov(eax, eax);
+        a.shl(rdx, 32);
+        a.or(rdx, rax);
+        if (looksAtMemoryMeanwhile) a.test(__byte_ptr[rbx + WorkOffset], 1);
+        a.cmp(rdx, rcx);
+        a.jl(watching);
+    }
+
     private static void PollUnderLock(Assembler a)
     {
         a.mov(ecx, 1);
@@ -735,7 +928,8 @@ public sealed unsafe class IdleLoopTests : IDisposable
     }
 
     private IdleLoop? Prove(
-        Action<Assembler, Label, Label> emitLoop, Action<Assembler> emitPoll, out (ulong Start, ulong Second) labels, out string reason)
+        Action<Assembler, Label, Label> emitLoop, Action<Assembler> emitPoll, out (ulong Start, ulong Second) labels, out string reason,
+        bool clockReads = false)
     {
         var addresses = Assemble(a =>
         {
@@ -753,7 +947,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
             a.ret();
             return [start, work];
         });
-        var loop = IdleLoopProver.Prove(CreateMachine(addresses[0]), (ulong)_stack, (ulong)_stack + StackBytes, out reason);
+        var loop = IdleLoopProver.Prove(CreateMachine(addresses[0]), (ulong)_stack, (ulong)_stack + StackBytes, out reason, clockReads);
         labels = (addresses[0] + 1, FindCallTo(addresses[1]));
         return loop;
     }
@@ -766,7 +960,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         state.Registers[13] = 1;
         return new GuestCodeInterpreter(
             state, DirectExecutionBackend.TryReadGuestBytes, address => address >= (ulong)_code && address < _codeEnd,
-            static target => target, 0, 0, 12345);
+            static target => target, 0, 0, 12345, ShortPauseTicks);
     }
 
     private ulong FindCallTo(ulong target)

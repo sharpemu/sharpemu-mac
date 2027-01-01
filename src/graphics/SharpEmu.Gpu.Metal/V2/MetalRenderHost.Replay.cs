@@ -1289,6 +1289,7 @@ internal sealed partial class MetalRenderHost
         stage.WriteCallData(bindings.ShaderData.AsSpan(0, shaderDwords));
         _threadLimitsTarget = default;
         RestoreStage(captured, compute: true);
+        _computeStage[0] = captured.Bindings;
 
         // A dispatch that writes takes BindResources' buffer loop again, every buffer in order, after every refusal:
         // the invalidation and write record of a written buffer belong to this dispatch, and a read after it is

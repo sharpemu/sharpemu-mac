@@ -476,6 +476,7 @@ public readonly record struct ProgramStateStamp(long ContentEpoch, long DeviceDa
 
 // How a draw's pixel program reads its "@ sample" inputs. Mixed: the color attachments hold fewer samples than the draw
 // rasterizes, so the program shades once per pixel and reads no sample id. SampleZero: PixelSampleZero's state, the
-// interpolation at sample 0's programmed location when the guest declares more coverage samples than the host rasterizes.
+// interpolation at sample 0's programmed location when the guest declares more coverage samples than the host rasterizes;
+// without the location where the host takes it with the draw (IRenderHost.TakesSampleLocationsPerDraw).
 // QuadDrop: what the draw's quad mask leaves out of the samples the host rasterizes.
 public readonly record struct DrawSampleShading(bool Mixed, ulong SampleZero, QuadDrop QuadDrop = QuadDrop.None);

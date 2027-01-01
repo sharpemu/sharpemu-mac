@@ -177,6 +177,10 @@ public struct EnhancedQualityAntialiasingRegisters
     public bool InterpolateComponentZ;
     public bool StaticAnchorAssociations;
 
+    // OVERRASTERIZATION_AMOUNT: a color sample is written when any of this many (log2) samples of its group is covered. At zero
+    // color sample i takes the coverage of sample i alone.
+    public byte OverRasterizationSamples;
+
     public static EnhancedQualityAntialiasingRegisters Decode(uint value) => new()
     {
         MaxAnchorSamples = (byte)RegisterField.Get(value, 0, 0x7),
@@ -187,6 +191,7 @@ public struct EnhancedQualityAntialiasingRegisters
         IncoherentReads = RegisterField.Bit(value, 17),
         InterpolateComponentZ = RegisterField.Bit(value, 18),
         StaticAnchorAssociations = RegisterField.Bit(value, 20),
+        OverRasterizationSamples = (byte)RegisterField.Get(value, 24, 0x7),
     };
 }
 

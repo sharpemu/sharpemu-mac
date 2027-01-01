@@ -1225,7 +1225,10 @@ internal sealed partial class MetalRenderHost : IConcurrentResolveHost
 
     private bool PendingCommandWriteHolds(ulong address, ulong size) =>
         _commandThread is { } thread && ParallelProgramPrefetch.ResolvingJob is var job and >= 0 &&
-        thread.PendingRangeHolds(job, address, size);
+        // A job behind its open gate can only have ungated ranges ahead of it; one looked at past a closed gate any store.
+        (ParallelProgramPrefetch.LookingPastGate
+            ? thread.NamedStoreHolds(job, address, size)
+            : thread.PendingRangeHolds(job, address, size));
 
     // The shared event's value, read from any thread: CompletedSerial also notes it in the worker's
     // completion state.

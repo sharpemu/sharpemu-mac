@@ -28,7 +28,7 @@ internal sealed partial class MetalRenderHost
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOD_STATS"), "fallback", StringComparison.Ordinal);
 
     /// <summary>
-    /// A pixel pipeline carries the counters only once the title uses LOD statistics
+    /// A pixel pipeline carries the counters only once the title can read LOD statistics
     /// (MipStatistics.TitleUsesCounters): the sites sit behind a function constant
     /// (Gen5MslShader.MipStatisticsFunctionConstantName) that a pipeline made before is
     /// specialized false. SHARPEMU_LOD_STATS=always has them from the first draw, and

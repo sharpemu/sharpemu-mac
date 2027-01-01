@@ -31,6 +31,31 @@ public sealed class MixedSampleFallbackDecisionTests
     public void ASubstitutionIsNeededOnlyWithoutTheExtensionsAndWithFewerColorSamples(bool extensions, uint color, uint depth, bool expected) =>
         Assert.Equal(expected, MixedSampleColorResolver.NeedsSubstitution(extensions, color, depth));
 
+    // fewest and most color samples, depth samples, the device mixes attachments, the host stands in for the depth target;
+    // then the samples rasterized, the color's own when the device mixes them, and those drawn through temporaries.
+    [Theory]
+    [InlineData(1u, 1u, 0u, false, false, 1u, 0u, 0u)]
+    [InlineData(4u, 4u, 4u, false, false, 4u, 0u, 0u)]
+    [InlineData(0u, 0u, 4u, false, false, 4u, 0u, 0u)]
+    [InlineData(0u, 0u, 0u, false, false, 1u, 0u, 0u)]
+    [InlineData(1u, 1u, 2u, false, false, 2u, 0u, 1u)]
+    [InlineData(1u, 1u, 2u, true, false, 2u, 1u, 0u)]
+    [InlineData(1u, 1u, 2u, false, true, 1u, 0u, 0u)]
+    [InlineData(1u, 2u, 2u, false, false, 2u, 0u, 1u)]
+    [InlineData(1u, 2u, 2u, false, true, 2u, 0u, 1u)]
+    [InlineData(1u, 2u, 0u, false, false, 2u, 0u, 1u)]
+    [InlineData(1u, 2u, 4u, true, true, 4u, 0u, 1u)]
+    public void AScopeIsRecordedAtTheseSampleCounts(uint fewest, uint most, uint depth, bool mixes, bool standsIn,
+        uint samples, uint colorSamples, uint substituted) =>
+        Assert.Equal(new MixedSampleRules.ScopeSampleCounts(samples, colorSamples, substituted),
+            MixedSampleRules.ScopeSamples(fewest, most, depth, mixes, standsIn));
+
+    [Theory]
+    [InlineData(4u, 4u, 1u)]
+    [InlineData(1u, 4u, 2u)]
+    public void ColorWithMoreSamplesThanTheDepthHasNoScope(uint fewest, uint most, uint depth) =>
+        Assert.Null(MixedSampleRules.ScopeSamples(fewest, most, depth, mixesAttachments: true, standsInForDepth: true));
+
     [Theory]
     [InlineData(1u, false)]
     [InlineData(2u, true)]

@@ -9,12 +9,14 @@ namespace SharpEmu.ShaderCompiler;
 // inputs do too when SPI_BARYC_CNTL.POS_FLOAT_LOCATION asks for the iterated sample. The host rasterizes the draw's own sample
 // count, usually one, at the pixel center and cannot vary sample locations per row, so the translated program moves its
 // interpolation point to that location instead. Coverage and depth stay at the pixel center: a triangle edge can differ by up to
-// 1/4 pixel from the guest's, an accepted limitation.
+// 1/4 pixel from the guest's, an accepted limitation. A pixel whose sample 0 lies beyond that edge must not take values from
+// there; the Metal translator reads them inside the triangle.
 //
 // The state is one value that identifies the program variant: the sample-0 location bytes of the four pixels of a 2x2 quad
-// (the programmed location depends on the pixel's position in the quad), and which inputs move. Zero means the pixel center. It
-// is baked into the program, keyed on those four bytes only, since the only per-draw dynamic data a pixel program reads would
-// have to travel through the binding layout; a title that alternates the locations per frame costs one variant per set.
+// (the programmed location depends on the pixel's position in the quad), and which inputs move. Zero means the pixel center. On
+// a host that takes the locations with each draw (IRenderHost.TakesSampleLocationsPerDraw) the program names only the inputs and
+// PerDrawFlag, and reads the locations as draw state; elsewhere they are baked into it, one variant per set of locations. A
+// checkerboard title moves them every frame: each program was made twice, and a new one held the frame up twice.
 public static class PixelSampleZero
 {
     // The location bytes, one per quad position in the order of PA_SC_AA_SAMPLE_LOCS: X0Y0, X1Y0, X0Y1, X1Y1 (low byte first).
@@ -23,6 +25,8 @@ public static class PixelSampleZero
     public const ulong BarycentricsFlag = 1ul << 32;
     // POS_X_FLOAT and POS_Y_FLOAT sit at sample 0.
     public const ulong PositionFlag = 1ul << 33;
+    // The program reads the locations as draw state: the location bytes of its state are zero.
+    public const ulong PerDrawFlag = 1ul << 34;
 
     private const uint InputPerspectiveSample = 1u << 0;
     private const uint InputLinearSample = 1u << 4;
@@ -77,6 +81,12 @@ public static class PixelSampleZero
 
         return state == 0 ? 0 : state | PackLocations(locationWords);
     }
+
+    // The state of a program that reads the locations as draw state, whatever they are now. A program that moves nothing stays
+    // the one it is, and a state that is already one of these is itself.
+    public static ulong WithLocationsPerDraw(ulong state) => state == 0 ? 0 : (state & ~LocationMask) | PerDrawFlag;
+
+    public static bool TakesLocationsPerDraw(ulong state) => (state & PerDrawFlag) != 0;
 
     public static bool InterpolatesBarycentrics(ulong state) => (state & BarycentricsFlag) != 0;
 

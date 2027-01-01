@@ -33,6 +33,14 @@ public sealed class MipStatisticsTests
         Assert.False(Texture(slot: 0xAB, counter: 0).MipStatsEnabled);
     }
 
+    // sceAgcDcbWriteData and a function of another library ask for no report.
+    [Theory]
+    [InlineData(false, "i1jyy49AjXU", "tU5e3f9gSiU")]
+    [InlineData(true, "i1jyy49AjXU", "vuSXe69VILM")]
+    [InlineData(true, "rUuVjyR+Rd4", "i1jyy49AjXU")]
+    public void OnlyAModuleThatImportsTheFunctionsLinksTheReport(bool links, params string[] nids) =>
+        Assert.Equal(links, MipStatistics.LinksTheReport(nids));
+
     [Fact]
     public void Report_AsksForTheFinestMipOfASlotWhoseTexturesWereSampled()
     {

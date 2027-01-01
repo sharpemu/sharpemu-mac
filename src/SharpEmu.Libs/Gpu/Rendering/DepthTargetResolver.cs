@@ -32,6 +32,8 @@ public enum DepthAttachmentUse : byte
     UsesStencil = 4,
     // The registers name an aspect the draw writes: the HTILE of the surface falls behind it.
     WritesAspects = 8,
+    // The depth plane is tested, written or cleared.
+    UsesDepth = 16,
 }
 
 // The depth and stencil pipeline state of a draw, resolved from the context bank.
@@ -101,6 +103,11 @@ public readonly record struct DepthStencilState(
         if (StencilTestEnabled || StencilClearEnabled || (aspects & GpuImageAspect.StencilBit) != 0)
         {
             uses |= DepthAttachmentUse.UsesStencil;
+        }
+
+        if (DepthTestEnabled || DepthBoundsTestEnabled || DepthClearEnabled || (uses & DepthAttachmentUse.WritesDepthPlane) != 0)
+        {
+            uses |= DepthAttachmentUse.UsesDepth;
         }
 
         return uses;

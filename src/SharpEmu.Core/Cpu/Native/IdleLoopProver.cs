@@ -7,13 +7,26 @@ namespace SharpEmu.Core.Cpu.Native;
 
 internal sealed record IdleLoop(int Instructions, ulong[] WaitCalls, ulong[] WorkCalls)
 {
+    /// <summary>The loop makes no call: <see cref="WaitCalls"/> are its clock reads (<see cref="IdleClockWaits"/>).</summary>
+    internal bool WaitsAtClock { get; init; }
+
     /// <summary>Every call a round of the wait makes, also those it makes under a lock.</summary>
     internal ulong[] RoundCalls { get; init; } = [];
+
+    /// <summary>How long a round may do nothing but look at the clock, in clock ticks.</summary>
+    internal ulong PausedTicks { get; init; }
 }
 
 internal static class IdleLoopProver
 {
     internal const int InstructionLimit = 200_000;
+
+    /// <summary>
+    /// How long a round may let pass by looking at the clock, tried in this order: a pause between two looks at what the thread
+    /// waits for, as a <c>pause</c> instruction is. What the loop passes is part of how long a round may take before it counts as
+    /// work, so the shortest that will do is the best. A longer one is a wait for that time, which must not end late.
+    /// </summary>
+    internal static readonly double[] PauseMicroseconds = [2, 20, 100];
 
     private const int CallBytes = 5;
     private const int CacheLineBytes = 64;
@@ -22,7 +35,8 @@ internal static class IdleLoopProver
     private const int LongestRound = 4;
     private const int ShortestCheck = 20_000;
 
-    internal static IdleLoop? Prove(GuestCodeInterpreter machine, ulong stackStart, ulong stackEnd, out string reason)
+    /// <param name="clockReads">Whether a loop without a call can wait at a clock read.</param>
+    internal static IdleLoop? Prove(GuestCodeInterpreter machine, ulong stackStart, ulong stackEnd, out string reason, bool clockReads = false)
     {
         var instructions = FindRepetition(machine);
         if (instructions == 0)
@@ -38,23 +52,36 @@ internal static class IdleLoopProver
             machine.Step();
         }
 
-        reason = $"no call in the loop around 0x{machine.State.InstructionPointer:X}";
-        for (var index = 0; index < instructions; index++)
+        var around = machine.State.InstructionPointer;
+        reason = string.Empty;
+        for (var atClock = false; ; atClock = true)
         {
-            if (machine.StackPointer == outerStack && IsWaitCall(machine, machine.State.InstructionPointer) &&
-                Observe(machine, instructions, outerStack, stackStart, stackEnd, out reason) is { } loop)
+            for (var index = 0; index < instructions; index++)
             {
-                return loop;
+                if (machine.StackPointer == outerStack && IsWaitPlace(machine, machine.State.InstructionPointer, atClock) &&
+                    Observe(machine, instructions, outerStack, stackStart, stackEnd, atClock, out reason) is { } loop)
+                {
+                    return loop;
+                }
+
+                if (!machine.Step())
+                {
+                    reason = machine.Failure!;
+                    return null;
+                }
             }
 
-            if (!machine.Step())
+            if (reason.Length != 0)
             {
-                reason = machine.Failure!;
+                return null;
+            }
+
+            if (atClock || !clockReads)
+            {
+                reason = $"no call in the loop around 0x{around:X}";
                 return null;
             }
         }
-
-        return null;
     }
 
     internal static bool StillWaits(GuestCodeInterpreter machine, int instructions, ulong stackStart, ulong stackEnd)
@@ -125,7 +152,7 @@ internal static class IdleLoopProver
     }
 
     private static IdleLoop? Observe(
-        GuestCodeInterpreter machine, int instructions, ulong outerStack, ulong stackStart, ulong stackEnd, out string reason)
+        GuestCodeInterpreter machine, int instructions, ulong outerStack, ulong stackStart, ulong stackEnd, bool atClock, out string reason)
     {
         var start = new GuestMachineState();
         start.CopyFrom(machine.State);
@@ -140,7 +167,7 @@ internal static class IdleLoopProver
                 var address = machine.State.InstructionPointer;
                 path.Add(address);
                 sharedStates.TryAdd(machine.SharedMemoryHash, index);
-                if (machine.SharedMemoryHash == 0 && IsWaitCall(machine, address))
+                if (machine.SharedMemoryHash == 0 && IsWaitPlace(machine, address, atClock))
                 {
                     waitCalls.Add(address);
                 }
@@ -167,6 +194,7 @@ internal static class IdleLoopProver
             return null;
         }
 
+        var pausedTicks = machine.PausedTicks;
         foreach (var steps in sharedStates.Values.Where(static steps => steps != 0))
         {
             var runs = CanRunBesideWaiter(machine, instructions, outerStack, steps);
@@ -181,7 +209,9 @@ internal static class IdleLoopProver
         reason = "";
         return new IdleLoop(instructions, waitCalls.ToArray(), FindWorkCalls(machine, path))
         {
-            RoundCalls = path.Where(address => IsWaitCall(machine, address)).ToArray(),
+            WaitsAtClock = atClock,
+            RoundCalls = path.Where(address => IsWaitPlace(machine, address, atClock: false)).ToArray(),
+            PausedTicks = pausedTicks,
         };
     }
 
@@ -207,8 +237,8 @@ internal static class IdleLoopProver
         return true;
     }
 
-    private static bool IsWaitCall(GuestCodeInterpreter machine, ulong address) =>
-        machine.TryDecode(address, out var instruction) && CanRedirect(instruction);
+    private static bool IsWaitPlace(GuestCodeInterpreter machine, ulong address, bool atClock) =>
+        machine.TryDecode(address, out var instruction) && (atClock ? instruction.Code == Code.Rdtsc : CanRedirect(instruction));
 
     private static ulong[] FindWorkCalls(GuestCodeInterpreter machine, HashSet<ulong> path)
     {

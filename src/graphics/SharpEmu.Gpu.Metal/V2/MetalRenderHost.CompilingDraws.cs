@@ -20,6 +20,19 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// the title has flipped <see cref="RebuiltFrames"/> times, nor while a clear waits to be
 /// folded into the next pass.
 /// SHARPEMU_METAL_V2_ASYNC_GRAPHICS=0 waits for every graphics pipeline, as before.
+/// A deferred renderer clears its depth every frame and its G-buffer not at all, and most of its pixel programs write mip
+/// statistics (the texture streamer's feedback, gathered over frames): by the rule above it left nothing out, and walking
+/// into a new area waited 42 of 58 seconds for libraries and pipelines. So a draw is also left out of colour targets that
+/// keep the last frame's pixels, when each frame marks those pixels empty and the draw respects the mark:
+/// - the draw's depth target is one every frame clears the depth of, and the draw tests against it. An object left out
+///   leaves cleared depth, or the depth of what is behind it, and then that object's colours too;
+/// - it writes depth itself, or blends over what stands there (a decal, a particle). One that does neither may shade what
+///   a depth prepass already put there, whose pixels then keep the last frame's colours under this frame's depth. For
+///   that reason a test for equal depth is refused as well;
+/// - passes drew into each colour target in every one of those frames with this draw's viewport. A cache, an atlas or an
+///   impostor sheet that is filled piece by piece has another piece in the next frame.
+/// A draw with no colour target is never left out this way: its depth target may be a shadow map kept for many frames.
+/// SHARPEMU_METAL_V2_ASYNC_GRAPHICS=1 leaves out only draws into targets rebuilt every frame again.
 /// Wide mode (SHARPEMU_METAL_V2_ASYNC_GRAPHICS=wide, the default for Grand Theft Auto V) fits a
 /// deferred renderer whose G-buffer is cleared nowhere but its depth. It also leaves out draws
 /// into colour targets that passes only drew into, not rebuilt, in each of those frames; draws
@@ -53,6 +66,8 @@ internal sealed partial class MetalRenderHost
         _ => false,
     };
 
+    private static readonly bool KeptTargetsDefault = AsynchronousGraphicsMode is null or "" or "wide";
+
     /// <summary>The frames, this one included, a target has to have been rebuilt in.</summary>
     internal const int RebuiltFrames = 3;
 
@@ -65,6 +80,11 @@ internal sealed partial class MetalRenderHost
     // clearing the depth of (wide mode only).
     private readonly Dictionary<TargetSubresource, (long Flip, uint Frames)> _drawnTargets = new();
     private readonly Dictionary<TargetSubresource, (long Flip, uint Frames)> _depthClearedTargets = new();
+
+    // Colour targets a pass drew into, apart for each viewport a pass began with (the kept-target rule).
+    private readonly Dictionary<DrawnThrough, (long Flip, uint Frames)> _drawnThrough = new();
+
+    internal readonly record struct DrawnThrough(TargetSubresource Target, float X, float Y, float Width, float Height);
 
     // Why the host's part refused a draw it was asked about (each window, for the PERF line).
     private long _leaveOutAllowed;
@@ -88,9 +108,17 @@ internal sealed partial class MetalRenderHost
 
     public bool LeavesOutDrawsWhileCompiling => AsynchronousGraphics;
 
-    public bool LeavesOutDepthWritesWhileCompiling => AsynchronousGraphics && AsynchronousWide;
+    /// <summary>
+    /// Whether draws are also left out of colour targets that keep the last frame's pixels under a depth every frame clears
+    /// (see the class summary); tests set it.
+    /// </summary>
+    internal bool AsynchronousKeptTargets { get; set; } = KeptTargetsDefault;
 
-    public bool LeavesOutMipStatisticsWhileCompiling => AsynchronousGraphics && AsynchronousWide;
+    public bool LeavesOutDepthWritesWhileCompiling => AsynchronousGraphics && (AsynchronousWide || AsynchronousKeptTargets);
+
+    public bool LeavesOutDepthOnlyWhileCompiling => AsynchronousGraphics && AsynchronousWide;
+
+    public bool LeavesOutMipStatisticsWhileCompiling => AsynchronousGraphics && (AsynchronousWide || AsynchronousKeptTargets);
 
     /// <summary>The host's leave-out answers since the last call: allowed, and refused for a colour target, the depth target, a pending clear.</summary>
     internal (long Allowed, long Color, long Depth, long Clears) TakeLeaveOutCounters() =>
@@ -150,7 +178,9 @@ internal sealed partial class MetalRenderHost
         return false;
     }
 
-    public bool MayLeaveOutWhileCompiling(in RenderingState rendering)
+    public bool MayLeaveOutWhileCompiling(in RenderingState rendering) => MayLeaveOutWhileCompiling(in rendering, default, blends: false);
+
+    public bool MayLeaveOutWhileCompiling(in RenderingState rendering, in DynamicDrawState draw, bool blends)
     {
         if (!AsynchronousGraphics)
         {
@@ -166,6 +196,11 @@ internal sealed partial class MetalRenderHost
             return false;
         }
 
+        ref readonly var depthStencil = ref rendering.DepthStencilAttachment;
+        var depthTarget = new TargetSubresource(_depthAttachmentTexture, _depthAttachmentRealLevel, _depthAttachmentRealLayer);
+        var depthBound = depthStencil.View.Handle != 0 && (depthStencil.HasDepth || depthStencil.HasStencil);
+        var depthCleared = depthBound && depthStencil.HasDepth && DepthClearedEveryFrame(depthTarget);
+        var respectsDepth = AsynchronousKeptTargets && depthCleared && RespectsDepth(in draw, blends);
         for (var index = 0; index < rendering.ColorAttachmentCount; index++)
         {
             if (index >= _attachmentCount || index >= MaxColorAttachments)
@@ -176,19 +211,20 @@ internal sealed partial class MetalRenderHost
             }
 
             var target = new TargetSubresource(_attachmentTextures[index], _attachmentRealLevels[index], _attachmentRealLayers[index]);
-            if (!RebuiltEveryFrame(target) && !(AsynchronousWide && EveryFrame(_drawnTargets, target)))
+            if (!RebuiltEveryFrame(target) && !(AsynchronousWide && EveryFrame(_drawnTargets, target)) &&
+                !(respectsDepth && EveryFrame(_drawnThrough, Through(target, in draw))))
             {
                 Interlocked.Increment(ref _leaveOutRefusedColor);
-                _lastLeaveOutRefusal = "color-not-every-frame";
+                _lastLeaveOutRefusal = AsynchronousKeptTargets && !AsynchronousWide
+                    ? KeptTargetRefusal(depthBound, depthCleared, in draw, blends)
+                    : "color-not-every-frame";
                 return false;
             }
         }
 
-        ref readonly var depthStencil = ref rendering.DepthStencilAttachment;
-        var depthTarget = new TargetSubresource(_depthAttachmentTexture, _depthAttachmentRealLevel, _depthAttachmentRealLayer);
-        if (depthStencil.View.Handle != 0 && (depthStencil.HasDepth || depthStencil.HasStencil) &&
-            !RebuiltEveryFrame(depthTarget) &&
-            !(AsynchronousWide && depthStencil.HasDepth && DepthClearedEveryFrame(depthTarget)))
+        // Without a colour target only wide mode takes a depth target whose stencil is kept.
+        if (depthBound && !RebuiltEveryFrame(depthTarget) &&
+            !(depthCleared && (AsynchronousWide || (AsynchronousKeptTargets && rendering.ColorAttachmentCount != 0))))
         {
             Interlocked.Increment(ref _leaveOutRefusedDepth);
             _lastLeaveOutRefusal = "depth-not-every-frame";
@@ -199,6 +235,25 @@ internal sealed partial class MetalRenderHost
         _lastLeaveOutRefusal = "allowed";
         return true;
     }
+
+    // Whether what this draw would have written shows only where its depth stands, or lies over colours other draws of the
+    // frame wrote (see the class summary).
+    private static bool RespectsDepth(in DynamicDrawState draw, bool blends) =>
+        draw.DepthTestEnabled && (draw.DepthWriteEnabled || blends) &&
+        draw.DepthCompare is SharpEmu.Libs.Gpu.Abstractions.GpuCompareOp.Less or SharpEmu.Libs.Gpu.Abstractions.GpuCompareOp.LessOrEqual or
+            SharpEmu.Libs.Gpu.Abstractions.GpuCompareOp.Greater or SharpEmu.Libs.Gpu.Abstractions.GpuCompareOp.GreaterOrEqual;
+
+    // Which condition of the kept-target rule a draw into a colour target that is not rebuilt failed (diagnostics).
+    private static string KeptTargetRefusal(bool depthBound, bool depthCleared, in DynamicDrawState draw, bool blends) =>
+        !depthBound ? "kept-color-without-depth"
+        : !depthCleared ? "kept-color-depth-not-cleared"
+        : !draw.DepthTestEnabled ? "kept-color-no-depth-test"
+        : !(draw.DepthWriteEnabled || blends) ? "kept-color-shades-only"
+        : !RespectsDepth(in draw, blends) ? "kept-color-depth-equal-or-always"
+        : "kept-color-not-every-frame-through-viewport";
+
+    private static DrawnThrough Through(TargetSubresource target, in DynamicDrawState draw) =>
+        new(target, draw.ViewportX, draw.ViewportY, draw.ViewportWidth, draw.ViewportHeight);
 
     // A flip: the frame the next pass belongs to is a new one. Also drops the compiles of
     // draws left out and never drawn again (MetalPipelineCompiler.DropAbandoned).
@@ -219,23 +274,41 @@ internal sealed partial class MetalRenderHost
         }
     }
 
-    // A pass began with this colour attachment (wide mode).
+    // A pass began with this colour attachment, for the draw whose state is set.
     private void NoteColorTargetDrawn(int index)
     {
-        if (AsynchronousWide && index < _attachmentCount && index < MaxColorAttachments)
+        if (index >= _attachmentCount || index >= MaxColorAttachments)
         {
-            NoteTargetIn(_drawnTargets, new TargetSubresource(
-                _attachmentTextures[index], _attachmentRealLevels[index], _attachmentRealLayers[index]));
+            return;
+        }
+
+        var target = new TargetSubresource(_attachmentTextures[index], _attachmentRealLevels[index], _attachmentRealLayers[index]);
+        if (AsynchronousWide)
+        {
+            NoteTargetIn(_drawnTargets, target);
+        }
+
+        if (AsynchronousKeptTargets)
+        {
+            NoteTargetDrawn(target, in _dynamicState);
         }
     }
 
-    // A pass began by clearing the depth of its depth/stencil attachment, its stencil loaded or not (wide mode).
+    internal void NoteTargetDrawn(TargetSubresource target, in DynamicDrawState draw)
+    {
+        if (target.Texture != 0)
+        {
+            NoteIn(_drawnThrough, Through(target, in draw));
+        }
+    }
+
+    // A pass began by clearing the depth of its depth/stencil attachment, its stencil loaded or not.
     private void NoteDepthCleared() =>
         NoteDepthCleared(new TargetSubresource(_depthAttachmentTexture, _depthAttachmentRealLevel, _depthAttachmentRealLayer));
 
     internal void NoteDepthCleared(TargetSubresource target)
     {
-        if (AsynchronousWide)
+        if (AsynchronousWide || AsynchronousKeptTargets)
         {
             NoteTargetIn(_depthClearedTargets, target);
         }
@@ -253,7 +326,16 @@ internal sealed partial class MetalRenderHost
 
     private void NoteTargetIn(Dictionary<TargetSubresource, (long Flip, uint Frames)> targets, TargetSubresource target)
     {
-        if (target.Texture == 0 || !AsynchronousGraphics)
+        if (target.Texture != 0)
+        {
+            NoteIn(targets, target);
+        }
+    }
+
+    private void NoteIn<TKey>(Dictionary<TKey, (long Flip, uint Frames)> targets, TKey target)
+        where TKey : struct
+    {
+        if (!AsynchronousGraphics)
         {
             return;
         }
@@ -265,7 +347,8 @@ internal sealed partial class MetalRenderHost
             : (flip, 1u);
     }
 
-    private bool EveryFrame(Dictionary<TargetSubresource, (long Flip, uint Frames)> targets, TargetSubresource target)
+    private bool EveryFrame<TKey>(Dictionary<TKey, (long Flip, uint Frames)> targets, TKey target)
+        where TKey : struct
     {
         const uint every = (1u << RebuiltFrames) - 1;
         var flip = Interlocked.Read(ref _flips);
@@ -286,11 +369,13 @@ internal sealed partial class MetalRenderHost
         Prune(_rebuiltTargets, flip);
         Prune(_drawnTargets, flip);
         Prune(_depthClearedTargets, flip);
+        Prune(_drawnThrough, flip);
     }
 
-    private static void Prune(Dictionary<TargetSubresource, (long Flip, uint Frames)> targets, long flip)
+    private static void Prune<TKey>(Dictionary<TKey, (long Flip, uint Frames)> targets, long flip)
+        where TKey : struct
     {
-        List<TargetSubresource>? stale = null;
+        List<TKey>? stale = null;
         foreach (var (target, seen) in targets)
         {
             if (flip - seen.Flip >= RebuiltFrames)

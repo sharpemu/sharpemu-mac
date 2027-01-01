@@ -154,5 +154,5 @@ public sealed partial class ParallelProgramPrefetch
 
     private GraphicsProgramInputs InputsOf(Job job) =>
         RenderExecutor.ProgramInputsOf(job.Banks, _host.FormatSupport, WorkerScratch.Enabled ? _fatal : _host.Fatal, job.Indexed,
-            job.StartInstanceUserData, _host.SupportsShaderStencilExport);
+            job.StartInstanceUserData, _host.SupportsShaderStencilExport, _host.TakesSampleLocationsPerDraw);
 }

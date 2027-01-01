@@ -730,6 +730,144 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.Equal(4u, rendering.Samples);
     }
 
+    // Color sample 0 takes the coverage of sample 0 alone, so a draw of which nothing else is per sample is drawn at one sample
+    // where the host stands in for the depth target.
+    private RegisterBanks SameAtOneSample(string change, RegisterBanks? banks = null)
+    {
+        banks ??= Banks(withDepth: true);
+        banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 1, depthWrite: change == "writes depth");
+        banks.Context.EnhancedQualityAntialiasing.OverRasterizationSamples = change == "over-rasterizes" ? (byte)1 : (byte)0;
+        banks.ShaderInterfaceForWrite.AlphaToMaskEnable = change == "alpha to mask";
+        banks.Context.DepthCountControl = 1u << 8;
+        BufferResourceInfo[] stores = change == "pixel program stores" ? [new BufferResourceInfo(false, true, false, false, false, 4, 0)] : [];
+        _pipelines.Graphics = Programs(pixelStage: Stage(Program(ShaderStageKind.Pixel, buffers: stores),
+            buffers: stores.Length != 0 ? [BufferDescriptor(VertexBase, 4, 16)] : []));
+        return banks;
+    }
+
+    [Theory]
+    [InlineData("nothing", true)]
+    [InlineData("writes depth", false)]
+    [InlineData("over-rasterizes", false)]
+    [InlineData("alpha to mask", false)]
+    [InlineData("counted by a query", false)]
+    [InlineData("pixel program stores", false)]
+    public void Attachments_ADrawThatIsTheSameAtOneSampleIsDrawnAtOne(string change, bool atOneSample)
+    {
+        _host.StandsInWhereSame = true;
+        _executor.DrawIndexed(1, SameAtOneSample(change), Indexed(3) with { InOcclusionQuery = change == "counted by a query" });
+
+        var rendering = Assert.Single(_host.BegunRenderings);
+        Assert.Equal(atOneSample ? (1u, 0u) : (2u, 1u), (rendering.Samples, rendering.SubstitutedColorSamples));
+        Assert.Equal(atOneSample ? 0u : change == "over-rasterizes" ? 2u : 1u, rendering.CoverageSamples);
+        Assert.Equal(atOneSample ? 0 : 1, _host.MixedSampleFallbackPreparations);
+    }
+
+    // The targets are the previous draw's, but not the pass: a draw that is not the same at one sample acquires them again.
+    [Theory]
+    [InlineData("nothing", 1u)]
+    [InlineData("over-rasterizes", 2u)]
+    [InlineData("counted by a query", 2u)]
+    [InlineData("pixel program stores", 2u)]
+    public void Attachments_ADrawIntoTheTargetsOfAOneSampleDrawIsDrawnAtItsOwnCount(string change, uint samples)
+    {
+        _host.StandsInWhereSame = true;
+        _host.WideTargetReuse = true;
+        _host.Scope = new DrawScopeToken(1, 1, 1);
+        var banks = SameAtOneSample("nothing");
+        _executor.DrawIndexed(1, banks, Indexed(3));
+        _host.Calls.Clear();
+        SameAtOneSample(change, banks);
+        banks.MarkWritten(RenderExecutorDrawTests.TargetStampBits);
+        _executor.DrawIndexed(2, banks, Indexed(3) with { InOcclusionQuery = change == "counted by a query" });
+
+        Assert.Equal((1u, samples), (_host.BegunRenderings[0].Samples, _host.BegunRenderings[^1].Samples));
+        Assert.Equal(samples == 1, !_host.Calls.Any(call => call.StartsWith("acquire_color", StringComparison.Ordinal)));
+    }
+
+    // The same through temporaries: DB_EQAA is no target register, but it says which of their samples count.
+    [Theory]
+    [InlineData((byte)0, 1u)]
+    [InlineData((byte)1, 2u)]
+    [InlineData((byte)4, 2u)]
+    public void Attachments_TheSamplesThatCountAreTheDrawsOwn(byte overRasterization, uint samples)
+    {
+        _host.WideTargetReuse = true;
+        _host.Scope = new DrawScopeToken(1, 1, 1);
+        var banks = SameAtOneSample("nothing");
+        _executor.DrawIndexed(1, banks, Indexed(3));
+        banks.Context.EnhancedQualityAntialiasing.OverRasterizationSamples = overRasterization;
+        banks.MarkWritten(RenderExecutorDrawTests.TargetStampBits);
+        _executor.DrawIndexed(2, banks, Indexed(3));
+
+        Assert.Equal((1u, 1u), (_host.BegunRenderings[0].SubstitutedColorSamples, _host.BegunRenderings[0].CoverageSamples));
+        Assert.Equal((1u, samples), (_host.BegunRenderings[^1].SubstitutedColorSamples, _host.BegunRenderings[^1].CoverageSamples));
+    }
+
+    // Ghost of Tsushima's checkerboard G-buffer: one-sample color in slot 0, and in slot 7 the 32-bit target that takes the
+    // object and primitive id (VGT_DRAW_PAYLOAD_CNTL.OBJPRIM_ID_EN) with two samples, as the depth target has.
+    private RegisterBanks CheckerboardBanks(bool withDepth = true, bool writesObjectId = true)
+    {
+        var banks = Banks(withDepth: withDepth);
+        if (withDepth)
+        {
+            banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 1);
+        }
+
+        banks.Context.ColorTargets[7] = RegisterWords.Color(RecordingRenderHost.MemoryBase + 0x40_0000, 64, 64, GuestTileMode.RenderTarget,
+            samplesLog2: 1, fragmentsLog2: 1, layout: ChannelLayout.Bits32, type: ChannelType.UInt);
+        banks.Context.RenderTargetMask = 0xF000_000F;
+        banks.Context.ShaderInterface.TargetOutputModes[0] = 4;
+        banks.Context.ShaderInterface.DrawPayloadControl = writesObjectId ? 1u : 0u;
+        _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = 0xF }));
+        return banks;
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void Attachments_ColorTargetsOfDifferentSampleCountsRasterizeAtTheHighest(bool withDepth, bool depthStandIn)
+    {
+        _host.SupportsMixedColorSamples = true;
+        _host.SupportsMixedDepthSamples = depthStandIn;
+        _executor.DrawIndexed(1, CheckerboardBanks(withDepth), Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal((2u, 2u), (rendering.ColorAttachmentCount, rendering.Samples));
+        Assert.Equal((1u, 0u), (rendering.SubstitutedColorSamples, rendering.ColorSamples));
+        Assert.Equal(1, _host.MixedSampleFallbackPreparations);
+    }
+
+    [Fact]
+    public void Attachments_ColorTargetsOfDifferentSampleCountsAreFatalWhereTheHostCannotDrawThem()
+    {
+        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, CheckerboardBanks(), Indexed(3)));
+        Assert.Contains("Mixed color attachment sample counts are not supported", fatal.Message);
+        Assert.Contains("objectIdSlot=7", fatal.Message);
+        Assert.Contains("samplesLog2=1 fragmentsLog2=1", fatal.Message);
+        Assert.Empty(_host.BegunRenderings);
+    }
+
+    [Fact]
+    public void Attachments_AnIdTargetTheDrawDoesNotWriteTakesNoPartInTheSampleCount()
+    {
+        _executor.DrawIndexed(1, CheckerboardBanks(writesObjectId: false), Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal((1u, 2u, 1u), (rendering.ColorAttachmentCount, rendering.Samples, rendering.SubstitutedColorSamples));
+    }
+
+    [Fact]
+    public void Attachments_AColorTargetWithMoreSamplesThanTheDepthStaysFatalBesideAOneSampleOne()
+    {
+        _host.SupportsMixedColorSamples = true;
+        var banks = CheckerboardBanks();
+        banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64);
+        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, banks, Indexed(3)));
+        Assert.Contains("Mixed color and depth sample counts are not supported: color=2 depth=1", fatal.Message);
+    }
+
     [Fact]
     public void RenderingBoundary_ADispatchEndsRenderingBeforeItsPipeline()
     {

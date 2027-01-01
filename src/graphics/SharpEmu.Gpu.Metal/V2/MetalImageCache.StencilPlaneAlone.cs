@@ -142,8 +142,9 @@ internal sealed partial class MetalImageCache
 
     // A stale stencil plane reloaded from guest memory alone into a texture whose depth plane is current (owed to guest
     // memory or equal to it): the depth plane neither goes out nor comes back. False leaves the image to the whole reload
-    // (depth plane written back first). Caller holds the lock.
-    private bool TryReloadStencilPlaneAloneLocked(MetalCachedImage image)
+    // (depth plane written back first). leavesDepthStale: the depth plane is stale and stays so (TryLeaveDepthPlaneStale).
+    // Caller holds the lock.
+    private bool TryReloadStencilPlaneAloneLocked(MetalCachedImage image, bool leavesDepthStale = false)
     {
         if (!StencilPlaneAlone)
         {
@@ -157,7 +158,7 @@ internal sealed partial class MetalImageCache
             return false;
         }
 
-        if (image.IsCpuDirty)
+        if (image.IsCpuDirty && !leavesDepthStale)
         {
             // Guest memory holds newer bytes of the depth plane too: the whole reload takes both.
             RefuseStencilAlone(StencilAloneRefusal.CpuDirty);

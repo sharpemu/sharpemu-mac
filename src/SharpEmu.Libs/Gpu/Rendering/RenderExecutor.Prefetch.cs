@@ -246,9 +246,10 @@ public sealed partial class RenderExecutor
     // The inputs ResolveShaderPrograms derives from the targets TryResolveDrawTargets binds, from the
     // registers alone: the target requests and the pixel and depth activity, without the images.
     // shaderStencilExport: the host's IRenderHost.SupportsShaderStencilExport, as TryResolveDrawTargets passes it, so the
-    // depth resolution and the pixel stage's activity match what the draw itself derives.
+    // depth resolution and the pixel stage's activity match what the draw itself derives. sampleLocationsPerDraw: the host's
+    // IRenderHost.TakesSampleLocationsPerDraw, for the same reason.
     public static GraphicsProgramInputs ProgramInputsOf(RegisterBanks banks, IImageFormatSupport formats, Func<string, Exception> fatal, bool indexed = false,
-        int startInstanceUserData = -1, bool shaderStencilExport = false)
+        int startInstanceUserData = -1, bool shaderStencilExport = false, bool sampleLocationsPerDraw = false)
     {
         var inputs = GraphicsProgramInputs.Create();
         var context = banks.Context;
@@ -283,7 +284,7 @@ public sealed partial class RenderExecutor
         inputs.Indexed = indexed;
         inputs.StartInstanceUserData = startInstanceUserData;
         // As SampleShadingOf derives it from the bound targets: slot 0's color sample count against the depth's.
-        inputs.SampleShading = SampleShadingOf(banks, firstColorSamples, depth is { } sampled ? sampled.Target.Samples : 0);
+        inputs.SampleShading = SampleShadingOf(banks, firstColorSamples, depth is { } sampled ? sampled.Target.Samples : 0, sampleLocationsPerDraw);
         return inputs;
     }
 

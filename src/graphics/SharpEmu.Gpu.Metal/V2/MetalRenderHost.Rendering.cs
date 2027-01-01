@@ -107,9 +107,14 @@ internal sealed partial class MetalRenderHost
         return _encoderFence;
     }
 
+    // Encoders begun so far, and the number of the open pass's.
+    private long _encodersStarted;
+    private long _passEncoder;
+
     // Right after a render or compute encoder is created, before anything is encoded into it.
     private void WaitForPreviousEncoder(MetalEncoder encoder, bool render)
     {
+        _encodersStarted++;
         if (EncoderOrdering != EncoderOrderingMode.Fence || encoder.IsNull)
         {
             return;
@@ -137,7 +142,9 @@ internal sealed partial class MetalRenderHost
         if (render)
         {
             // Same shape as waitForFence:beforeStages: (encoder, selector, fence, stages).
-            encoder.UpdateFence(EncoderFence(), Mtl.RenderStageFragment);
+            encoder.UpdateFence(EncoderFence(), _mixedTiled != 0 && encoder == _renderEncoder
+                ? Mtl.RenderStageFragment | Mtl.RenderStageTile
+                : Mtl.RenderStageFragment);
         }
         else
         {
@@ -350,6 +357,8 @@ internal sealed partial class MetalRenderHost
     private float _boundBlendGreen = float.NaN;
     private float _boundBlendBlue = float.NaN;
     private float _boundBlendAlpha = float.NaN;
+    // The sample-0 locations whose offsets the encoder has (BindSampleOffsets); none until a pipeline reads them.
+    private uint? _boundSampleLocations;
     private float _boundBiasConstant = float.NaN;
     private float _boundBiasSlope = float.NaN;
     private float _boundBiasClamp = float.NaN;
@@ -385,6 +394,7 @@ internal sealed partial class MetalRenderHost
         _boundBlendGreen = float.NaN;
         _boundBlendBlue = float.NaN;
         _boundBlendAlpha = float.NaN;
+        _boundSampleLocations = null;
         _boundBiasConstant = float.NaN;
         _boundBiasSlope = float.NaN;
         _boundBiasClamp = float.NaN;
@@ -549,6 +559,7 @@ internal sealed partial class MetalRenderHost
             state.Width != _renderingState.Width || state.Height != _renderingState.Height ||
             state.Layers != _renderingState.Layers || state.Samples != _renderingState.Samples ||
             state.SubstitutedColorSamples != _renderingState.SubstitutedColorSamples ||
+            state.CoverageSamples != _renderingState.CoverageSamples ||
             _attachmentCount != _passAttachmentCount)
         {
             return false;
@@ -603,14 +614,14 @@ internal sealed partial class MetalRenderHost
         ref readonly var open = ref _renderingState;
         for (var index = 0; index < open.ColorAttachmentCount; index++)
         {
-            if (index < 32 && (_passScratchMask & (1u << index)) != 0)
+            if ((index < 32 && (_passScratchMask & (1u << index)) != 0) || CopiesInTiles(index))
             {
-                // A stand-in was created with its store action named.
+                // A stand-in was created with its store action named; SettleMixedColorTiles names a temporary's.
                 continue;
             }
 
-            // A mixed-sample pass's attachments are temporaries the pass's end still reads.
-            var discard = MixedColorActive ? false : hasNext
+            // A mixed-sample pass's temporaries are still read by the pass's end.
+            var discard = DrawsThroughTemporary(index) ? false : hasNext
                 ? NextPassClearsColorAttachment(in next, index)
                 : index < MaxColorAttachments && NotedClearCoversAttachment(
                     _passTextures[index],
@@ -977,7 +988,8 @@ internal sealed partial class MetalRenderHost
         // An attachment still waiting for its upload was not the open pass's target when
         // that pass began, so the pass cannot be continued: it is resolved below instead.
         var keepsPass = !foldedClear && _pendingClears.Count == 0 && !_imageCache.HasDeferredRefreshes &&
-            !SamplesFoldedDepthClear(in state) && !(classicPass && _renderEncoder.IsMetal4);
+            !SamplesFoldedDepthClear(in state) && !(classicPass && _renderEncoder.IsMetal4) &&
+            !((_keptColors.Count != 0 || _mixedStale != 0) && DrawReadsKeptColor());
         var continues = keepsPass && scratchMask == _passScratchMask && CanContinuePass(in state);
         if (continues && _openUnion is not null)
         {
@@ -992,8 +1004,9 @@ internal sealed partial class MetalRenderHost
 
         // A draw into the set a union pass was opened for, before any into the larger set,
         // continues it as it would have continued that set's own pass (MetalRenderHost.UnionPass.cs).
-        // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is never joined.
-        var mixedColor = state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0);
+        // A pass drawn through mixed-sample colour temporaries (MetalRenderHost.MixedSampleColor.cs) is joined like another.
+        var mixedColor = !JoinsMixedColor &&
+            (state.SubstitutedColorSamples != 0 || (_renderingActive && _renderingState.SubstitutedColorSamples != 0));
         if (!continues && keepsPass && launch is null && scratchMask == 0 && !mixedColor &&
             _passScratchMask == 0 && ContinueUnionPass(in state, upcoming))
         {
@@ -1061,7 +1074,7 @@ internal sealed partial class MetalRenderHost
         // attachments alone, and the arrays describe them while the pass is made.
         RenderingState unionState = default;
         MetalPipelineEntry? unionVariant = null;
-        var union = state.SubstitutedColorSamples != 0 ? null
+        var union = state.SubstitutedColorSamples != 0 && !JoinsMixedColor ? null
             : PlanUnionPass(in state, upcoming, scratchMask, launch is not null, out unionState, out unionVariant);
         var ownAttachments = (int)state.ColorAttachmentCount;
         var opening = state;
@@ -1084,6 +1097,7 @@ internal sealed partial class MetalRenderHost
         }
 
         ResolveDeferredRefreshes(in opening);
+        LandKeptColorsForPass(in opening);
         var commandBuffer = EnsureCommandBuffer();
         // A depth target with more samples than the pass rasterises with is drawn through a
         // one-sample proxy (MetalRenderHost.MixedSampleDepth), filled before the pass begins.
@@ -1162,14 +1176,21 @@ internal sealed partial class MetalRenderHost
                             : _overrideClearColor[index]);
                 }
 
-                if (MixedColorActive)
+                if (DrawsThroughTemporary(index))
                 {
                     // Drawn into the temporary, which holds the real texel (cleared first) in every sample.
                     MetalNative.SendVoid(slot, SelSetTexture, _mixedColorTemporary[index]);
                     MetalV2Native.SendVoidValue(slot, SelSetLevel, 0);
                     MetalV2Native.SendVoidValue(slot, SelSetSlice, 0);
                     MetalV2Native.SendVoidValue(slot, SelSetDepthPlane, 0);
-                    MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionLoad);
+                    if (CopiesInTiles(index))
+                    {
+                        AttachMixedColorTiles(slot, index);
+                    }
+                    else
+                    {
+                        MetalV2Native.SendVoidValue(slot, SelSetLoadAction, Mtl.LoadActionLoad);
+                    }
                 }
             }
 
@@ -1272,6 +1293,7 @@ internal sealed partial class MetalRenderHost
             }
 
             WaitForPreviousEncoder(_renderEncoder, render: true);
+            _passEncoder = _encodersStarted;
             _renderEncoder.SetBuffer(MetalStage.Fragment, _guestMemory.PixelOrderGate, 0, Gen5MslArgumentLayout.PixelOrderGateBufferIndex);
         }
         finally
@@ -1410,6 +1432,7 @@ internal sealed partial class MetalRenderHost
         var ending = _renderingState;
         if (!_renderEncoder.IsNull)
         {
+            SettleMixedColorTiles();
             if (MetalV2Diagnostics.DeferStoreActions)
             {
                 ResolveStoreActions(in next, hasNext);
@@ -1525,6 +1548,7 @@ internal sealed partial class MetalRenderHost
         // the dispatch sees ends an open compute encoder and this opens another.
         if (materializeClears)
         {
+            LandKeptColorsForCompute();
             MaterializePendingClearsForCompute();
         }
 
@@ -1715,6 +1739,11 @@ internal sealed partial class MetalRenderHost
             throw Fatal("A draw has no open Metal render encoder.");
         }
 
+        if (_mixedTilesUndrawn)
+        {
+            FillMixedColorTiles();
+        }
+
         var entry = _pendingGraphicsPipeline ??
             throw Fatal("A draw has no bound Metal render pipeline state.");
         var entryChanged = !ReferenceEquals(_boundGraphicsPipeline, entry);
@@ -1748,6 +1777,11 @@ internal sealed partial class MetalRenderHost
         if (entry.PointForm)
         {
             BindPointState(in _dynamicState);
+        }
+
+        if (entry.ReadsSampleOffsets && _boundSampleLocations != _dynamicState.SampleZeroLocations)
+        {
+            BindSampleOffsets(_dynamicState.SampleZeroLocations);
         }
 
         // Encoder state survives between draws, so only what changed is sent. A draw
@@ -2815,6 +2849,7 @@ internal sealed partial class MetalRenderHost
         Interlocked.Increment(ref _drawCount);
         SharpEmu.Libs.VideoOut.PerfOverlay.RecordDraw();
         NotePassDraw(_boundGraphicsPipeline?.Profile);
+        NoteMixedDepthWrites(in _dynamicState);
         if (startedTicks != 0)
         {
             Interlocked.Add(ref _drawTicks, (System.Diagnostics.Stopwatch.GetTimestamp() - startedTicks) * (DrawTimingSampleMask + 1));
@@ -3470,9 +3505,14 @@ internal sealed partial class MetalRenderHost
         MaterializePendingClearsOf(new ReadOnlySpan<nint>(_usedResources, 0, _usedResourceCount));
     }
 
-    // Whether a clear still waiting for its pass is of this texture or what it views.
+    // Whether a clear still waiting for its pass, or colour still in a mixed-sample temporary, is of this texture or what it views.
     private bool PendingClearTouches(nint texture)
     {
+        if (OwedKeptColor(texture))
+        {
+            return true;
+        }
+
         if (_pendingClears.Count == 0)
         {
             return false;

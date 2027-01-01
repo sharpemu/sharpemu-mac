@@ -173,6 +173,27 @@ public sealed partial record Gen5MslShader(
     /// a pixel shader declares metal::vertex_value inputs, which only that version has.</summary>
     public const nuint PerVertexInputsLanguageVersion = (4 << 16) | 0;
 
+    /// <summary>MSL 3.2, for the fences and the sequential order some programs use.</summary>
+    public const nuint FenceLanguageVersion = (3 << 16) | 2;
+
+    /// <summary>MSL 3.1, which has the texture atomics.</summary>
+    public const nuint TextureLanguageVersion = (3 << 16) | 1;
+
+    /// <summary>
+    /// The MSL version a translated program compiles under: 3.1 unless it uses something newer. Under 3.2 every texture type
+    /// has a parameter for its coherence and twice the member functions, which the front end makes for each type a program
+    /// names: some 32 ms a type against 10, and most programs name one or two. A small textured pixel program's library
+    /// took 85 ms and takes 42 (30 programs of an open-world title: 125 ms against 80 on average); its machine code is the
+    /// same byte for byte (17 of 17 compared). Under 3.0 it is not, and that saves only 9 ms more.
+    /// The host compiles a program that turns out to need more again under 3.2 (MetalRenderHost.TryCompileLibrary). The
+    /// version follows from the source, so it is not in the library's key: a file stored under another one holds the same code.
+    /// </summary>
+    public static nuint LanguageVersionOf(string source, bool usesPerVertexInputs) =>
+        usesPerVertexInputs ? PerVertexInputsLanguageVersion
+        : source.Contains("atomic_thread_fence", StringComparison.Ordinal) || source.Contains("memory_order_seq_cst", StringComparison.Ordinal)
+            ? FenceLanguageVersion
+            : TextureLanguageVersion;
+
     /// <summary>The source declares per-vertex pixel inputs; see <see cref="PerVertexInputsLanguageVersion"/>.</summary>
     public bool UsesPerVertexInputs { get; init; }
 
@@ -191,6 +212,10 @@ public sealed partial record Gen5MslShader(
     /// sites run only in a function the host specialized with the constant true, and the
     /// function must be made with a value for it (<c>newFunctionWithName:constantValues:error:</c>).</summary>
     public bool UsesMipStatisticsConstant { get; init; }
+
+    /// <summary>The fragment function reads where sample 0 lies in the pixel as draw state: each draw binds the block at
+    /// <see cref="Gen5MslTranslator.SampleOffsetsBufferIndex"/> (PixelSampleZero.PerDrawFlag).</summary>
+    public bool ReadsSampleOffsets { get; init; }
 
     /// <summary>One buffer-word function constant a source declares (PortableBufferWord.ConstantsEnabled):
     /// its <c>[[function_constant(n)]]</c> index and the shader-data dword it stands in for.</summary>

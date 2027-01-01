@@ -44,6 +44,9 @@ public readonly record struct DrawIndexedArguments(
     // Predicated, or inside an occlusion query: never left out while its pipeline compiles.
     public bool MustExecute { get; init; }
 
+    // Between a query's begin and end dumps: the samples it passes are read back, whether or not it has a target.
+    public bool InOcclusionQuery { get; init; }
+
     // Retained when CPU argument resolution folds firstIndex into IndexAddress.
     internal uint FirstIndex { get; init; }
 }
@@ -70,6 +73,9 @@ public readonly record struct DrawAutoArguments(
 {
     // Predicated, or inside an occlusion query: never left out while its pipeline compiles.
     public bool MustExecute { get; init; }
+
+    // Between a query's begin and end dumps: the samples it passes are read back, whether or not it has a target.
+    public bool InOcclusionQuery { get; init; }
 }
 
 public enum EndOfPipeWriteKind

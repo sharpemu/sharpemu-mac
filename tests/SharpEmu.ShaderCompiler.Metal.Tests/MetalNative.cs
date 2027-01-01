@@ -18,11 +18,6 @@ internal static partial class MetalNative
     private const string ObjCLibrary = "/usr/lib/libobjc.A.dylib";
     private const string MetalFramework = "/System/Library/Frameworks/Metal.framework/Metal";
 
-    // MTLLanguageVersion3_2: (major << 16) | minor. Texture atomics arrived in
-    // MSL 3.1 and the default version is older, so the backend asks for this one
-    // explicitly and the harness has to match it.
-    private const nuint MslLanguageVersion = (3 << 16) | 2;
-
     [StructLayout(LayoutKind.Sequential)]
     private struct MtlSize
     {
@@ -180,12 +175,12 @@ internal static partial class MetalNative
 
         // Metal defaults to fast-math; GCN float semantics do not survive it, so the
         // harness compiles the way a real Metal backend must: fast-math off, and
-        // the same language version the backend asks for so a feature that needs
-        // MSL 3.1 or later (texture atomics) compiles here too.
+        // the language version the backend asks for with this source, so a program that
+        // needs a newer one than the rule gives it fails here.
         var options = Send(Send(objc_getClass("MTLCompileOptions"), Selector("alloc")), Selector("init"));
         SendVoidBool(options, Selector("setFastMathEnabled:"), false);
         ApplyMathMode(options, mathMode ?? MslMathMode.Default);
-        SendVoidUInt(options, Selector("setLanguageVersion:"), MslLanguageVersion);
+        SendVoidUInt(options, Selector("setLanguageVersion:"), Gen5MslShader.LanguageVersionOf(source, usesPerVertexInputs: false));
 
         nint nsError = 0;
         library = Send(

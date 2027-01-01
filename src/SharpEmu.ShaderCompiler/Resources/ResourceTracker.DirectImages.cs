@@ -89,6 +89,7 @@ public sealed partial class ResourceTracker
 
         IEnumerable<uint> results;
         var unboundedLoop = false;
+        var firstRecords = false;
         ScalarValue? limit = null;
         var inclusive = false;
         var signedLimit = false;
@@ -102,6 +103,7 @@ public sealed partial class ResourceTracker
             {
                 if (readKind != ScalarValueKind.ScalarBufferWord) return false;
                 bound = MaxRecordDirectCandidates;
+                firstRecords = true;
             }
             results = Enumerable.Range(0, (int)bound).Select(index => (uint)index);
         }
@@ -183,11 +185,14 @@ public sealed partial class ResourceTracker
             if (!ValidateSource(bound, out _)) return false;
             limitSource = InternSource(bound);
         }
+        var table = firstRecords ? RecordTable(keyRead, selector, keys, carried) : null;
         var imageSource = new DescriptorSource
         {
             Dwords = sources[0].Dwords,
             IndirectImage = new IndirectImageSelector(0, 0, 0, 0, 0)
             {
+                DirectTableSource = table?.Source,
+                DirectTableEnd = table?.End ?? 0,
                 DirectCandidates = candidates,
                 DirectLimitSource = limitSource,
                 DirectLimitInclusive = inclusive,
@@ -206,6 +211,30 @@ public sealed partial class ResourceTracker
             Reads = reads,
         };
         return true;
+    }
+
+    // The V# whose first MaxRecordDirectCandidates records the candidates are, and the offset of the record after them;
+    // null when the selector has no further record (its key wraps to one of theirs) or the V# is not one the host can read.
+    private (uint Source, uint End)? RecordTable(ScalarValue keyRead, ScalarValue selector, HashSet<uint> keys,
+        Dictionary<ScalarValue, ScalarValue> carried)
+    {
+        if (keyRead.Operands[0] is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } handle) return null;
+        var replacements = new Dictionary<ScalarValue, ScalarValue>(carried)
+        {
+            [selector] = _graph.Constant((uint)MaxRecordDirectCandidates),
+        };
+        var memo = new Dictionary<ScalarValue, ScalarValue>();
+        var end = _graph.Substitute(keyRead.Operands[1], replacements, memo);
+        if (!end.IsConstant || end.Type != ScalarValueType.U32 || keys.Contains(end.ConstantU32)) return null;
+        var source = new DescriptorSource
+        {
+            Dwords = handle.Operands.Select(dword => _graph.Substitute(dword, replacements, memo)).ToArray(),
+        };
+        if (!ValidateSource(source, out _)) return null;
+        if (TraceChainedImages)
+            Console.Error.WriteLine($"[SHADER][RECORD-TABLE] hash=0x{_plan.Hash:X16} stage={_plan.Stage} key_pc=0x{_plan.Memory[keyRead.MemoryIndex].Pc:X} " +
+                $"listed={end.ConstantU32} record={end.ConstantU32 / MaxRecordDirectCandidates}");
+        return (InternSource(source), end.ConstantU32);
     }
 
     // The phis under these values that only merge a value with itself, each mapped to that value, so a substitution
@@ -314,11 +343,14 @@ public sealed partial class ResourceTracker
 
         for (var index = 0; index < candidates.Count; index++)
             candidates[index] = candidates[index] with { Source = InternSource(sources[index]) };
+        var table = RecordTable(keyRead, selector, keys, []);
         var imageSource = new DescriptorSource
         {
             Dwords = sources[0].Dwords,
             IndirectImage = new IndirectImageSelector(0, 0, 0, 0, 0)
             {
+                DirectTableSource = table?.Source,
+                DirectTableEnd = table?.End ?? 0,
                 DirectCandidates = candidates,
                 DirectRecordsMayEnd = true,
             },

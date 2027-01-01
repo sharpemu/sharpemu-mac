@@ -71,6 +71,11 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         // The program cache stamp the resolution began under (IShaderPipelineProvider.ProgramState): a take under
         // another one is refused, since a lookup made now may find a replaced entry (replanned).
         internal ProgramStateStamp ProgramState;
+        // What the job is expected to resolve to, found past its closed gate while the worker waited for a compile
+        // (ResolvePastGate). Only for starting compiles: no take reads it.
+        internal GraphicsPrograms? Expected;
+        internal int ExpectedBaseVertexUserData;
+        internal ComputeProgram? ExpectedCompute;
 
         // Everything back to a new job's: this one may be a finished one used again (StreamObjects.Jobs).
         internal Job For(RegisterBanks banks, long gate, bool indexed = false, int startInstanceUserData = -1)
@@ -104,6 +109,9 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             LastCollectGate = 0;
             ResolveState = null;
             ProgramState = default;
+            Expected = null;
+            ExpectedBaseVertexUserData = 0;
+            ExpectedCompute = null;
             return this;
         }
     }
@@ -319,6 +327,12 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         public bool WaitingOnPause;
         // The gate the shard's thread sleeps on; long.MaxValue while it does not.
         public long SleepingOnGate = long.MaxValue;
+        // Its thread looks at a job past the closed gate (ResolvePastGate).
+        public bool LooksPastGate;
+        // The jobs still to be looked at so, with their Index (a finished job is used again), and the first Index not listed yet.
+        public readonly List<(Job Job, long Index)> PastGate = [];
+        public int NextPastGate;
+        public long PastGateListed;
         // Its thread only: jobs taken (allocation sampling, resolver_jobs).
         public long ResolverJobs;
         // Since the last report: jobs its thread or the caller resolved, and its thread's resolving time (resolve_ms).
@@ -434,7 +448,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
     {
         foreach (var shard in _shards)
         {
-            if (shard.Running)
+            if (shard.Running || shard.LooksPastGate)
             {
                 return true;
             }
@@ -501,6 +515,8 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         // once it has set the state.
         job.Programs = null;
         job.ComputeResult = null;
+        job.Expected = null;
+        job.ExpectedCompute = null;
     }
 
     public void DropGraphics(RegisterBanks banks)
@@ -1662,7 +1678,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
             $"draw_gate_raises=({FormatByKind(_drawGateRaises)}) {TakeDrawLookaheadReport()} resolver_jobs={resolverJobs} " +
             $"resolver_idle_ms={Milliseconds(Interlocked.Exchange(ref _idleTicks, 0)).ToString("F1", culture)} " +
             $"gate_sleep_ms={Milliseconds(Interlocked.Exchange(ref _gateTicks, 0)).ToString("F1", culture)} idle_wakes={Interlocked.Exchange(ref _idleWakes, 0)} " +
-            $"idle_spin_takes={Interlocked.Exchange(ref _idleSpinTakes, 0)} " +
+            $"idle_spin_takes={Interlocked.Exchange(ref _idleSpinTakes, 0)} {TakePastGateReport()} " +
             $"alloc_b_per_job={(sampledJobs == 0 ? 0 : sampledBytes / (double)sampledJobs).ToString("F0", culture)} " +
             $"alloc_by_path=({TakeAllocationByPath()}) alloc_by_step=({TakeAllocationByStep(sampledJobs)}) " +
             $"wait_by=({TakeWaitsByKind()}) {SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.TakePlanningReport()} " +
@@ -1773,7 +1789,7 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
         lock (_lock)
         {
             var claimed = shard.WorkerClaimed;
-            if (_stopping || _paused || shard.Running || job.State != 0 ||
+            if (_stopping || _paused || shard.Running || shard.LooksPastGate || job.State != 0 ||
                 (claimed ? !ClaimSteal : _outstanding > MaximumCallerOutstanding) ||
                 job.Gate > Volatile.Read(ref _executedGate) || !shard.Queue.TryPeek(out var head) || !ReferenceEquals(head, job))
                 return false;
@@ -1943,9 +1959,15 @@ public sealed partial class ParallelProgramPrefetch : IProgramPrefetch, IDisposa
                         break;
                     }
 
+                    if (_looksPastGates && !_paused && TryLookPastGate(shard))
+                    {
+                        continue;
+                    }
+
                     shard.WaitingOnPause = _paused;
                     _waiters++;
-                    Monitor.Wait(_lock, 50);
+                    // Jobs queued meanwhile wake nobody: a thread that looks past its gate comes back for them.
+                    Monitor.Wait(_lock, _looksPastGates ? 1 : 50);
                     _waiters--;
                     shard.WaitingOnPause = false;
                 }

@@ -133,7 +133,7 @@ internal static class StaticStageInputs
     /// interpolators come from the output semantics of the paired <paramref name="vertex"/>.
     /// </summary>
     public static bool TryPixel(AgcShaderHeader pixel, ShaderCodeCapture code, AgcShaderHeader? vertex, bool secondInterpolantVariant,
-        ShaderCorpusRecord state, bool meshCapable, out DerivedPixel derived, out string reason)
+        ShaderCorpusRecord state, bool meshCapable, out DerivedPixel derived, out string reason, bool sampleLocationsPerDraw = false)
     {
         derived = null!;
         if (pixel.Type != AgcShaderType.Pixel || state.Options?.PixelInfo is not { } statePixel)
@@ -230,6 +230,10 @@ internal static class StaticStageInputs
             PixelInputAddress = shaderInterface.PixelInputAddress,
             PerVertexInputsFromPrimitive = perVertexParameters != 0,
             ManualInterpolation = manual is not null,
+            // The draw's part in how the program reads its inputs (RenderExecutor.SampleShadingOf, PA_SU_SC_MODE_CNTL).
+            PixelPerPixelSampleInputs = state.Options.PixelPerPixelSampleInputs,
+            PixelSampleZeroState = SampleZeroState(shaderInterface, state.Options, sampleLocationsPerDraw),
+            PixelProvokingVertexLast = state.Options.PixelProvokingVertexLast,
         };
         var record = new ShaderCorpusRecord
         {
@@ -420,6 +424,28 @@ internal static class StaticStageInputs
             DirectResourceCount = snapshot.DirectResourceCount,
             DirectResourceOffsets = snapshot.DirectResourceOffsets,
         };
+    }
+
+    // Whether a draw with this state reads sample 0's location (PixelSampleZero.ReadsSampleZero). Its program's state says so
+    // where the program reads an input there. A program that reads none leaves it open; a draw into fewer color than depth
+    // samples is then taken to read it, since the guest declares more samples than it colors (a checkerboard's targets).
+    internal static bool ReadsSampleZero(StageCompileOptions state) => state.PixelSampleZeroState != 0 ||
+        (state.PixelPerPixelSampleInputs &&
+            PixelSampleZero.Create(true, [], state.PixelInputAddress, state.PixelInputEnable, 2u << 16) == 0);
+
+    // PixelSampleZero's state for another program under that draw: which of its inputs move is the program's own.
+    private static ulong SampleZeroState(ShaderInterfaceRegisters registers, StageCompileOptions state, bool perDraw)
+    {
+        if (!ReadsSampleZero(state))
+        {
+            return 0;
+        }
+
+        var moved = PixelSampleZero.Create(true, [], registers.PixelInputAddress, registers.PixelInputEnable, registers.BarycentricControl);
+        // Baked in, the location is that of the draw the state was taken from; without one there is none to bake.
+        return moved == 0 ? 0
+            : perDraw ? PixelSampleZero.WithLocationsPerDraw(moved)
+            : state.PixelSampleZeroState == 0 ? 0 : moved | (state.PixelSampleZeroState & PixelSampleZero.LocationMask);
     }
 
     private static bool WithPredictedSpecialization(ref ShaderCorpusRecord record, out string reason)

@@ -637,4 +637,36 @@ public sealed class StencilPlaneWriteSceneTests(ITestOutputHelper output) : Scen
         Assert.All(words[..128], word => Assert.Equal(Written * 0x0101_0101u, word));
         Assert.All(words[128..], word => Assert.Equal(second * 0x0101_0101u, word));
     }
+
+    // The binding is older than the depth image: a pass that adds the image moves what the memo asks its page owners by, and
+    // the plane, which lies in pages no image is listed for, has to be asked for then too.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AShaderReadsThePassesStencilThroughABindingOlderThanTheDepthImage(bool ranges)
+    {
+        using var rig = CreateRig();
+        if (rig is null) return;
+        rig.Host.ReadBindingMemoRanges = ranges;
+        var d = NewRig(rig);
+        var output = rig.Memory.Allocate(4 * 0x100, 0x10000);
+        var pm4 = new ScenePm4();
+        void Copy(uint slot)
+        {
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+            rig.Dispatch(pm4, CopyWords,
+                [.. Descriptors.Buffer(d.Stencil, 4, 64), .. Descriptors.Buffer(output + slot * 0x100, 4, 64)], 1);
+            pm4.Event(ScenePm4.EventCsPartialFlush);
+        }
+
+        Copy(0);
+        Copy(1);
+        FillStencil(d, pm4, Passed);
+        Copy(2);
+        rig.Submit(pm4);
+        var words = rig.Read<uint>(output, 3 * 64);
+        Assert.Empty(rig.Fatals);
+        Assert.All(words[..128], word => Assert.Equal(Guest * 0x0101_0101u, word));
+        Assert.All(words[128..], word => Assert.Equal(Passed * 0x0101_0101u, word));
+    }
 }

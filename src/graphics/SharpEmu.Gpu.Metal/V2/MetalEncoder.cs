@@ -13,6 +13,8 @@ internal enum MetalStage
     Fragment,
     Object,
     Mesh,
+    // A tile kernel inside a render pass.
+    Tile,
 }
 
 /// <summary>
@@ -574,6 +576,22 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
         MetalNative.SendDispatch(_handle, Sel.DispatchThreads, grid, threads);
     }
 
+    /// <summary>Runs the tile kernel of a render encoder's pipeline once for every pixel of every tile.</summary>
+    public void DispatchTiles()
+    {
+        if (Recorded(MetalRingOp.DispatchTiles, new RingValue(0)))
+        {
+            return;
+        }
+
+        MetalV2Native.SendDispatchThreadsPerTile(_handle, Sel.DispatchThreadsPerTile, new MtlSize
+        {
+            Width = MetalV2Native.SendValue(_handle, Sel.TileWidth),
+            Height = MetalV2Native.SendValue(_handle, Sel.TileHeight),
+            Depth = 1,
+        });
+    }
+
     public void DispatchIndirect(nint arguments, nuint argumentsOffset, MtlSize threads)
     {
         if (Recorded(MetalRingOp.DispatchIndirect, new RingGridIndirect(arguments, argumentsOffset, threads, default)))
@@ -882,6 +900,7 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
             MetalNative.Selector("setFragmentBuffer:offset:atIndex:"),
             MetalNative.Selector("setObjectBuffer:offset:atIndex:"),
             MetalNative.Selector("setMeshBuffer:offset:atIndex:"),
+            MetalNative.Selector("setTileBuffer:offset:atIndex:"),
         ];
 
         public static readonly nint[] SetBytes =
@@ -891,6 +910,7 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
             MetalNative.Selector("setFragmentBytes:length:atIndex:"),
             MetalNative.Selector("setObjectBytes:length:atIndex:"),
             MetalNative.Selector("setMeshBytes:length:atIndex:"),
+            MetalNative.Selector("setTileBytes:length:atIndex:"),
         ];
 
         public static readonly nint[] SetTexture =
@@ -900,6 +920,7 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
             MetalNative.Selector("setFragmentTexture:atIndex:"),
             MetalNative.Selector("setObjectTexture:atIndex:"),
             MetalNative.Selector("setMeshTexture:atIndex:"),
+            MetalNative.Selector("setTileTexture:atIndex:"),
         ];
 
         public static readonly nint[] SetSamplerState =
@@ -909,6 +930,7 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
             MetalNative.Selector("setFragmentSamplerState:atIndex:"),
             MetalNative.Selector("setObjectSamplerState:atIndex:"),
             MetalNative.Selector("setMeshSamplerState:atIndex:"),
+            MetalNative.Selector("setTileSamplerState:atIndex:"),
         ];
 
         public static readonly nint SetComputePipelineState = MetalNative.Selector("setComputePipelineState:");
@@ -958,6 +980,9 @@ internal readonly unsafe struct MetalEncoder : IEquatable<MetalEncoder>
         public static readonly nint DispatchThreadgroups =
             MetalNative.Selector("dispatchThreadgroups:threadsPerThreadgroup:");
         public static readonly nint DispatchThreads = MetalNative.Selector("dispatchThreads:threadsPerThreadgroup:");
+        public static readonly nint DispatchThreadsPerTile = MetalNative.Selector("dispatchThreadsPerTile:");
+        public static readonly nint TileWidth = MetalNative.Selector("tileWidth");
+        public static readonly nint TileHeight = MetalNative.Selector("tileHeight");
         public static readonly nint DispatchIndirect =
             MetalNative.Selector("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:");
         public static readonly nint CopyBuffer =

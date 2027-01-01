@@ -68,6 +68,13 @@ public sealed class Gen5MslArgumentLayout
     public const string BindlessImagesName = "bindless_images";
     public const string HeapElementsName = "heap_elements";
     public const string HeapFeedbackName = "heap_feedback";
+
+    // Behind the feedback words, the marks of the pixel programs (Gen5MslCodegenOptions.PerPixelHeapReads): a byte for each
+    // element of each array, then a byte for each block of 1,024 of those, set with any mark in the block.
+    public static uint HeapPixelMarkWordBase => BindlessHeap.FeedbackWords;
+    public static uint HeapPixelMarkBytes => (uint)BindlessHeap.ArrayCount * BindlessHeap.LogicalElements;
+    public const int HeapPixelMarkBlockShift = 10;
+    public static uint HeapPixelMarkBlocks => HeapPixelMarkBytes >> HeapPixelMarkBlockShift;
     /// <summary>The bytes of one bindless heap element: a texture's or sampler's gpuResourceID.</summary>
     public const int HeapElementBytes = 8;
     /// <summary>The elements of one array of the bindless heap's element table: element e of slot s is at

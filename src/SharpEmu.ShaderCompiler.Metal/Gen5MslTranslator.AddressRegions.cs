@@ -229,7 +229,7 @@ public static partial class Gen5MslTranslator
             return true;
         }
 
-        private static string AddressRegionPrelude(bool flat) =>
-            MslTemplates.Render("address_region_prelude", ("address_region", AddressRegionLookup(flat)));
+        private static string AddressRegionPrelude(bool flat, bool inlineWalks = false) =>
+            MslTemplates.Render("address_region_prelude", ("address_region", AddressRegionLookup(flat)), ("apart_linkage", ApartLinkage(inlineWalks)));
     }
 }

@@ -245,6 +245,10 @@ internal sealed partial class MetalRenderHost
 /// (MetalDeviceAddressTable.TrapFlag), words 2 and 3 locate the bitmap of backing pages they
 /// reached (first word, word count) and word 4 is set in the shadow mode, where such an
 /// access goes through; from word 8 one bit per granule, then the trap bitmap.
+///
+/// A pixel program has no atomics to report with (Gen5MslCodegenOptions.PerPixelDeviceWalks): it stores a byte for each of
+/// those bits, behind them, from word 5's place on, and sets word 7 beside one of released memory. A byte is its reporter's
+/// alone and is taken with an atomic exchange, so no report is lost: one that lands after the exchange is there for the next take.
 /// </summary>
 internal sealed class MetalDeviceAddressReach
 {
@@ -253,6 +257,8 @@ internal sealed class MetalDeviceAddressReach
     internal const int TrapBitmapWord = 2;
     internal const int TrapBitmapCountWord = 3;
     internal const int TrapShadowWord = 4;
+    internal const int PixelBytesWord = 5;
+    internal const int PixelTrapWord = 7;
     internal const int HeaderWords = 8;
 
     // Submissions whose trap bitmap words may land after their count was taken: the bitmap is
@@ -265,10 +271,12 @@ internal sealed class MetalDeviceAddressReach
     private readonly int _bitmapWords;
     private readonly int _trapFirstWord;
     private readonly int _trapWords;
+    private readonly int _pixelFirstWord;
     private readonly List<ulong> _learnedGranules = new();
     private long _misses;
     private long _learned;
     private int _trapRescans;
+    private int _pixelTrapRescans;
 
     // Everything the title ever reached (the profile, and what this session learned), and the granules learned from a miss.
     private readonly MetalWindowSet _ever = new();
@@ -296,7 +304,8 @@ internal sealed class MetalDeviceAddressReach
         var trapPages = memory.TrapChunkBytes == 0 ? 0UL : (memory.AliasBytes + DeviceAddressPaging.PageSize - 1) >> DeviceAddressPaging.PageBits;
         _trapFirstWord = HeaderWords + _bitmapWords;
         _trapWords = (int)((trapPages + 31) / 32);
-        var words = _trapFirstWord + _trapWords;
+        _pixelFirstWord = _trapFirstWord + _trapWords;
+        var words = _pixelFirstWord + ((_bitmapWords + _trapWords) * 8);
         Buffer = memory.CreateResidentSharedBuffer(
             (ulong)words * sizeof(uint), "device-address.reach", out _contents, out var address);
         FeedbackAddress = address;
@@ -307,6 +316,7 @@ internal sealed class MetalDeviceAddressReach
             span[TrapBitmapWord] = (uint)_trapFirstWord;
             span[TrapBitmapCountWord] = (uint)_trapWords;
             span[TrapShadowWord] = memory.IsSingleCopyShadow ? 1u : 0u;
+            span[PixelBytesWord] = (uint)_pixelFirstWord;
         }
 
         AddProfile(profile, _ever);
@@ -456,20 +466,17 @@ internal sealed class MetalDeviceAddressReach
             for (var bits = (uint)Interlocked.Exchange(ref words[HeaderWords + word], 0); bits != 0; bits &= bits - 1)
             {
                 var granule = (word * 32) + System.Numerics.BitOperations.TrailingZeroCount(bits);
-                if (granule >= _memory.GranuleCount)
-                {
-                    continue;
-                }
-
-                // Named meanwhile or not, an access nothing announced was here: it stays from now on.
-                if (_missedGranules.Add(granule))
-                {
-                    _learnedGranules.Add((ulong)granule);
-                    _ever.Add(granule);
-                }
-
-                added += Reached.Add(granule) ? 1 : 0;
+                added += Missed(granule) ? 1 : 0;
             }
+        }
+
+        // A few hundred bytes every submission: the pixel programs' misses.
+        var bytes = new Span<byte>(words + _pixelFirstWord, _memory.GranuleCount);
+        for (var granule = NextReport(bytes, 0); granule >= 0; granule = NextReport(bytes, granule + 1))
+        {
+            misses++;
+            Interlocked.Increment(ref _misses);
+            added += Missed(granule) ? 1 : 0;
         }
 
         if (_learnedGranules.Count != 0)
@@ -483,6 +490,46 @@ internal sealed class MetalDeviceAddressReach
         }
 
         return added;
+    }
+
+    // Named meanwhile or not, an access nothing announced was in the granule: it stays from now on.
+    private bool Missed(int granule)
+    {
+        if (granule >= _memory.GranuleCount)
+        {
+            return false;
+        }
+
+        if (_missedGranules.Add(granule))
+        {
+            _learnedGranules.Add((ulong)granule);
+            _ever.Add(granule);
+        }
+
+        return Reached.Add(granule);
+    }
+
+    // The next byte a pixel program set, from `first` on, taken; -1 for none.
+    private static int NextReport(Span<byte> bytes, int first)
+    {
+        while (first < bytes.Length)
+        {
+            var found = bytes[first..].IndexOfAnyExcept((byte)0);
+            if (found < 0)
+            {
+                return -1;
+            }
+
+            first += found;
+            if (Interlocked.Exchange(ref bytes[first], 0) != 0)
+            {
+                return first;
+            }
+
+            first++;
+        }
+
+        return -1;
     }
 
     public (long Misses, long Learned) TakeCounters() =>
@@ -538,38 +585,51 @@ internal sealed class MetalDeviceAddressReach
 
         var words = (int*)_contents;
         var hits = (long)(uint)Interlocked.Exchange(ref words[TrapCountWord], 0);
-        if (hits != 0)
+        if (Rescans(hits != 0, ref _trapRescans))
         {
-            _trapRescans = TrapRescans;
-        }
-        else if (_trapRescans == 0)
-        {
-            return 0;
-        }
-        else
-        {
-            _trapRescans--;
-        }
-
-        var bitmap = new ReadOnlySpan<int>(words + _trapFirstWord, _trapWords);
-        for (var start = 0; start < bitmap.Length;)
-        {
-            var found = bitmap[start..].IndexOfAnyExcept(0);
-            if (found < 0)
+            var bitmap = new ReadOnlySpan<int>(words + _trapFirstWord, _trapWords);
+            for (var start = 0; start < bitmap.Length;)
             {
-                break;
-            }
+                var found = bitmap[start..].IndexOfAnyExcept(0);
+                if (found < 0)
+                {
+                    break;
+                }
 
-            var word = start + found;
-            for (var bits = (uint)Interlocked.Exchange(ref words[_trapFirstWord + word], 0); bits != 0; bits &= bits - 1)
+                var word = start + found;
+                for (var bits = (uint)Interlocked.Exchange(ref words[_trapFirstWord + word], 0); bits != 0; bits &= bits - 1)
+                {
+                    pages.Add(((ulong)word * 32) + (ulong)System.Numerics.BitOperations.TrailingZeroCount(bits));
+                }
+
+                start = word + 1;
+            }
+        }
+
+        // About a megabyte of a 16 GiB backing, read after a pixel program's trap only. Its hits count as pages.
+        if (Rescans(Interlocked.Exchange(ref words[PixelTrapWord], 0) != 0, ref _pixelTrapRescans))
+        {
+            var bytes = new Span<byte>(words + _pixelFirstWord + (_bitmapWords * 8), _trapWords * 32);
+            for (var page = NextReport(bytes, 0); page >= 0; page = NextReport(bytes, page + 1))
             {
-                pages.Add(((ulong)word * 32) + (ulong)System.Numerics.BitOperations.TrailingZeroCount(bits));
+                pages.Add((ulong)page);
+                hits++;
             }
-
-            start = word + 1;
         }
 
         return hits;
+    }
+
+    // Whether the reports are read now: after a count, and for a few takes more.
+    private static bool Rescans(bool counted, ref int left)
+    {
+        if (counted)
+        {
+            left = TrapRescans;
+            return true;
+        }
+
+        return left != 0 && left-- != 0;
     }
 }
 

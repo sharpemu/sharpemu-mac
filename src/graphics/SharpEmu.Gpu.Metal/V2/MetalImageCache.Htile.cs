@@ -43,9 +43,13 @@ internal sealed partial class MetalImageCache
     internal (long Generated, long Refused) TakeHtileGenerationCounters() =>
         (Interlocked.Exchange(ref _htileSlicesGenerated, 0), Interlocked.Exchange(ref _htileSlicesRefused, 0));
 
-    // Only a single-sample bind of mip 0 is kept, and only its slices below 32 (the width of the stale mask); multisampled
-    // targets and the HTile of other mips lie out differently and stay unmaintained, as upstream.
-    internal static bool HtileIsMaintained(uint samples, uint baseLevel) => samples == 1 && baseLevel == 0;
+    /// <summary>Slices generated since those counters were last taken (the read-binding memo's verify mode).</summary>
+    internal long HtileSlicesGenerated => Interlocked.Read(ref _htileSlicesGenerated);
+
+    // Only a bind of mip 0 is kept, and only its slices below 32 (the width of the stale mask); the HTile of other mips lies
+    // out differently and stays unmaintained, as upstream. A multisampled target has one word per 8x8 pixels in the same
+    // places, whatever its sample count (the size and address rules of HTile know no samples); upstream leaves it alone.
+    internal static bool HtileIsMaintained(uint baseLevel) => baseLevel == 0;
 
     /// <summary>
     /// A bind that writes depth leaves the HTile of the layers it renders to behind the image. <paramref name="firstLayer"/>
@@ -291,7 +295,7 @@ internal sealed partial class MetalImageCache
             // A depth image that is gone, or no longer the one rendered to, leaves nothing to generate from: the words stay
             // as the guest left them (upstream does the same).
             if (_slots.TryGet(entry.Image) is not { } image || image.Texture == 0 || !image.Description.IsDepth ||
-                image.Shape.SampleCount != 1 || image.FirstLevel != 0 || imageLayer >= image.Description.TransferLayers ||
+                image.FirstLevel != 0 || imageLayer >= image.Description.TransferLayers ||
                 !TryHtileDepthEncoding(image.Shape.PixelFormat, image.Description.PixelFormat, out var encoding, out var depthBytes))
             {
                 Interlocked.Increment(ref _htileSlicesRefused);
@@ -310,10 +314,18 @@ internal sealed partial class MetalImageCache
                 return;
             }
 
+            if (image.OwesStencilAlone && image.IsCpuDirty)
+            {
+                // The words hold the depth range too, and a bind that used the stencil alone left the depth plane stale.
+                SynchronizeAliases(entry.Image, takesGpuOwnership: false, role: "htile");
+                RefreshFromGuest(image);
+            }
+
             var stencil = image.Description.Metadata.StencilCompressed && MetalGuestFormats.HasStencilPlane((MtlPixelFormat)image.Shape.PixelFormat);
             var clear = Math.Clamp(entry.DepthClear, 0f, 1f);
             texture = image.Texture;
-            generation = new MetalHtileGeneration(encoding, depthBytes, stencil, image.Shape.PixelFormat, width, height, (uint)imageLayer,
+            generation = new MetalHtileGeneration(encoding, depthBytes, stencil, image.Shape.PixelFormat, width, height,
+                image.Shape.SampleCount, (uint)imageLayer,
                 StoredClearDepth(encoding, entry.DepthClear), entry.StencilClear, (uint)Math.Round(clear * 16383.0));
         }
 
@@ -463,6 +475,7 @@ internal readonly record struct MetalHtileGeneration(
     ulong PixelFormat,
     uint Width,
     uint Height,
+    uint Samples,
     uint Slice,
     uint ClearDepthStored,
     uint ClearStencil,

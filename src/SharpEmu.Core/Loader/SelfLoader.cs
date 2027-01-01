@@ -13,6 +13,7 @@ using SharpEmu.Core.Memory;
 using SharpEmu.Core.Patches;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.Core.Loader;
@@ -396,6 +397,12 @@ public sealed class SelfLoader : ISelfLoader
         var finalizedImportStubs = effectiveImportStubs.Count == 0
             ? EmptyImportStubs
             : effectiveImportStubs;
+
+        // The counters of a title that can ask for LOD statistics are in its pipelines from the first draw on.
+        if (MipStatistics.LinksTheReport(finalizedImportStubs.Values))
+        {
+            _ = MipStatistics.NoteTitleUsesCounters();
+        }
 
         // Before the red-zone pass: it only rewrites immediates in place, and the red-zone pass moves
         // instructions into trampolines and rewrites vector stores, which would hide its signatures.

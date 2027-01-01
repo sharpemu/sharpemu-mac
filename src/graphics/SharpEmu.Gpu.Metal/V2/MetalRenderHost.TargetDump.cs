@@ -407,6 +407,7 @@ internal sealed partial class MetalRenderHost
             depth = 1;
         }
 
+        LandKeptColorsOf(texture, KeptLanding.Transfer);
         var readback = _guestMemory.CreateReportBuffer(total * depth, "SharpEmu TargetSnapshot", out var contents, out _);
         var blit = PassProfileEnabled
             ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, "target-snapshot")
@@ -764,6 +765,7 @@ internal sealed partial class MetalRenderHost
             try
             {
                 EndEncoders(PassEndCause.Other);
+                LandAllKeptColors(KeptLanding.Transfer);
                 MaterializePendingClears();
                 var blit = PassProfileEnabled
                     ? PassProfileOpenEncoder(EnsureCommandBuffer(), MetalProfiledEncoder.Blit, "target-dump")
