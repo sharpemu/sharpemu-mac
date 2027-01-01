@@ -67,6 +67,12 @@ public sealed class GraphicsPrewarmList : IDisposable
 
     public int LoadedCount => _loaded.Count;
 
+    /// <summary>
+    /// Hears of every program this session adds to the list, on the thread that translates it and once it is written; what
+    /// it is handed is what the next start loads.
+    /// </summary>
+    public Action<Item>? Added { get; set; }
+
     public static GraphicsPrewarmList? Open(string directory)
     {
         try
@@ -313,6 +319,8 @@ public sealed class GraphicsPrewarmList : IDisposable
             body.CopyTo(payload, PrefixBytes);
             Append(GraphicsKind, payload);
         }
+
+        Added?.Invoke(new Item(identity, code, body));
     }
 
     public void Dispose()

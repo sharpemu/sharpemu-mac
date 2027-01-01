@@ -15,6 +15,8 @@ namespace SharpEmu.Gpu.Metal.V2;
 /// next. Of its first 1,000 undrawn ones in any of ten orders (size, creation, neighbours and partners of drawn ones among
 /// them) 18 to 46 were drawn later, where chance finds 33. So each program gets its most likely state before any gets its
 /// second, programs no draw has used go before those whose real states are recorded already, and larger ones first among equals.
+/// Which state is the most likely one changes while a session learns them (<see cref="StaticShaderPlanner.LearnDrawn"/>): a unit
+/// added again with a better rank moves up, and one whose rank or program changed since goes back (<see cref="PutBack"/>).
 /// </para>
 /// </summary>
 internal sealed class StaticUnitQueue
@@ -36,9 +38,11 @@ internal sealed class StaticUnitQueue
 
     // Under itself; by code size, then in the order of creation.
     private readonly PriorityQueue<StaticShaderJob, (long Size, long Order)> _computes = new();
-    private readonly PriorityQueue<StaticShaderJob, (bool Drawn, int State, long Size, long Order)> _graphics = new();
+    private readonly PriorityQueue<StaticShaderJob, (bool Drawn, int Rank, long Size, long Order)> _graphics = new();
     // What was ever added: a game creates its programs again whenever it loads an area again.
     private readonly HashSet<ulong> _createdIds = [];
+    // The graphics units still to take, with their rank. One that moved up is in the queue twice.
+    private readonly Dictionary<ulong, int> _waiting = new();
     private readonly object _created = new();
     private List<StaticShaderJob> _plan = [];
     private int _last = -1;
@@ -61,7 +65,7 @@ internal sealed class StaticUnitQueue
         {
             lock (_created)
             {
-                return _computes.Count + _graphics.Count;
+                return _computes.Count + _waiting.Count;
             }
         }
     }
@@ -72,6 +76,11 @@ internal sealed class StaticUnitQueue
         {
             if (!_createdIds.Add(job.Id))
             {
+                if (_waiting.TryGetValue(job.Id, out var rank) && job.Rank < rank)
+                {
+                    EnqueueGraphics(job);
+                }
+
                 return;
             }
 
@@ -81,11 +90,26 @@ internal sealed class StaticUnitQueue
             }
             else
             {
-                _graphics.Enqueue(job, (job.Drawn, job.State, -(long)job.CodeSize, _createdCount));
+                EnqueueGraphics(job);
             }
 
             Interlocked.Increment(ref _createdCount);
         }
+    }
+
+    /// <summary>Puts a created graphics unit back that was taken with a rank or a program state it no longer has.</summary>
+    public void PutBack(in StaticShaderJob job)
+    {
+        lock (_created)
+        {
+            EnqueueGraphics(job);
+        }
+    }
+
+    private void EnqueueGraphics(in StaticShaderJob job)
+    {
+        _waiting[job.Id] = job.Rank;
+        _graphics.Enqueue(job, (job.Drawn, job.Rank, -(long)job.CodeSize, _createdCount));
     }
 
     public void SetPlan(List<StaticShaderJob> plan)
@@ -110,7 +134,7 @@ internal sealed class StaticUnitQueue
                     return Taken.Unit;
                 }
 
-                graphics = _graphics.Count != 0;
+                graphics = _waiting.Count != 0;
             }
 
             if (graphics)
@@ -122,9 +146,12 @@ internal sealed class StaticUnitQueue
 
                 lock (_created)
                 {
-                    if (_graphics.TryDequeue(out job, out _))
+                    while (_graphics.TryDequeue(out job, out _))
                     {
-                        return Taken.Unit;
+                        if (_waiting.Remove(job.Id))
+                        {
+                            return Taken.Unit;
+                        }
                     }
                 }
             }

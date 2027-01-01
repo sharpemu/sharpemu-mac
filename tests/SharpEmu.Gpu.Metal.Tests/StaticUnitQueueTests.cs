@@ -87,10 +87,43 @@ public sealed class StaticUnitQueueTests
     {
         _units.AddCreated(Job(1) with { State = 0, CodeSize = 9000, Drawn = true });
         _units.AddCreated(Job(2) with { State = 0, CodeSize = 100 });
-        _units.AddCreated(Job(3) with { State = 1, CodeSize = 100 });
-        _units.AddCreated(Job(4) with { State = 1, CodeSize = 5000 });
+        _units.AddCreated(Job(3) with { State = 1, Rank = 1, CodeSize = 100 });
+        _units.AddCreated(Job(4) with { State = 1, Rank = 1, CodeSize = 5000 });
         _units.AddCreated(Job(5) with { State = 0, CodeSize = 5000 });
         Assert.Equal([5UL, 2UL, 4UL, 3UL, 1UL], Enumerable.Range(0, 5).Select(_ => Take().Id));
+    }
+
+    // The game drew it itself while it waited here, so a guess helps it only for another draw state.
+    [Fact]
+    public void AProgramTheGameDrewMeanwhileGoesBehindTheOthers()
+    {
+        _units.AddCreated(Job(1) with { CodeSize = 9000 });
+        _units.AddCreated(Job(2) with { CodeSize = 100, Rank = 1 });
+        _units.AddCreated(Job(3) with { CodeSize = 100, Drawn = true });
+        Assert.Equal(Taken.Unit, _units.Take(static () => false, static () => false, out var drawn));
+        Assert.Equal((1UL, false), (drawn.Id, drawn.Drawn));
+        _units.PutBack(drawn with { Drawn = true });
+        Assert.Equal(3, _units.CreatedLeft);
+        Assert.Equal([2UL, 1UL, 3UL], Enumerable.Range(0, 3).Select(_ => Take().Id));
+        Assert.Equal((3, 0), (_units.CreatedCount, _units.CreatedLeft));
+    }
+
+    // A session learns which draw states are likely while the units of the first ones it saw wait.
+    [Fact]
+    public void AUnitWhoseStateBecameLikelierMovesUpAndIsTakenOnce()
+    {
+        _units.AddCreated(Job(1) with { CodeSize = 100 });
+        _units.AddCreated(Job(2) with { CodeSize = 9000, Rank = 2 });
+        _units.AddCreated(Job(3) with { CodeSize = 5000, Rank = 1 });
+        _units.AddCreated(Job(2) with { CodeSize = 9000, Rank = 0 });
+        // A worse one changes nothing here: its worker finds out when it takes the unit.
+        _units.AddCreated(Job(3) with { CodeSize = 5000, Rank = 5 });
+        Assert.Equal((3, 3), (_units.CreatedCount, _units.CreatedLeft));
+        Assert.Equal([2UL, 1UL, 3UL], Enumerable.Range(0, 3).Select(_ => Take().Id));
+        Assert.Equal(Taken.Nothing, Take().Taken);
+
+        _units.AddCreated(Job(2) with { CodeSize = 9000, Rank = 0 });
+        Assert.Equal(Taken.Nothing, Take().Taken);
     }
 
     // What a title draws of what it creates is what a guess is worth.
