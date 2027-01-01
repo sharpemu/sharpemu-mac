@@ -2227,9 +2227,13 @@ internal sealed partial class MetalImageCache : IGuestImageStore, IDisposable
                 _ = ClearDepthLayersBeforeUseLocked(image, in request, request.TextureHtileAddress, filledOnly: true);
             }
 
-            SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
-            OrderWindowViewAfterHeldWrites(image);
-            RefreshAfterSync(image);
+            if (!TrySampleStencilAlone(imageIdentifier, image, in request))
+            {
+                SynchronizeAliases(imageIdentifier, takesGpuOwnership: false, role: "texture");
+                OrderWindowViewAfterHeldWrites(image);
+                RefreshAfterSync(image);
+            }
+
             NoteRefusedSampled(image, request.View.BaseLayer, request.View.LayerCount);
             image.Uses.Texture = true;
             image.NoteUse(_owner.CurrentSerial);

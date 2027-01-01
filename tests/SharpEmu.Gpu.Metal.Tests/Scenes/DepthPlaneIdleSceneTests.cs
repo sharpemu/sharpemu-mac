@@ -17,6 +17,7 @@ public sealed class DepthPlaneIdleSceneTests(ITestOutputHelper output) : SceneTe
     private const uint Width = 128;
     private const uint Height = 192; // Three rows of 64 KiB blocks at 4 bytes a texel, 128 texels each way: the last half empty.
     private const uint Format8Uint = 5;
+    private const uint Format32Uint = 20;
     private const uint Format32Float = 22;
     private const uint DepthTileMode = 24;
     private const int GuestBytes = 0x40000;
@@ -142,7 +143,7 @@ public sealed class DepthPlaneIdleSceneTests(ITestOutputHelper output) : SceneTe
         var readback = rig.ColorTarget(Width, Height);
         rig.DrawMesh(last, new SceneState(Width, Height).ColorTarget(0, readback, Width, Height, format: 4, numberType: 7),
             SceneDraws.TexturedQuad(), ScenePrograms.SampledTexture,
-            [.. Descriptors.Texture(s.Depth.Depth, Format32Float, Width, Height, tileMode: DepthTileMode), .. Descriptors.Sampler()]);
+            [.. DepthView(s), .. Descriptors.Sampler()]);
         rig.Submit(last);
         var read = new List<(string, byte[])>
         {
@@ -184,6 +185,74 @@ public sealed class DepthPlaneIdleSceneTests(ITestOutputHelper output) : SceneTe
         // The scene is what it says: the sampled depth holds what the other image left, over both of the surface's own.
         var depths = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(idle.Read[0].Bytes);
         Assert.Equal((0.75f, 0.875f), (depths[0], depths[(60 * (int)Width) + 50]));
+    }
+
+    private static uint[] DepthView(Surface s) => Descriptors.Texture(s.Depth.Depth, Format32Float, Width, Height, tileMode: DepthTileMode);
+
+    // Depth and stencil stored by a dispatch through images of their own, then read by dispatches that take the stencil from
+    // the depth texture's view of it and the depth from its R32 image, and last a draw that tests both.
+    private (Outcome Outcome, long Copies) ResolveAndRead(bool idle)
+    {
+        using var rig = CreateRig()!;
+        var cache = rig.Host.ImageCache;
+        cache.DepthPlaneIdle = idle;
+        var s = new Surface(rig, htile: false);
+        DrawBothPlanes(s, 0.5f, 0x11, (0, 0, (int)Width, (int)Height));
+        var depths = Enumerable.Range(0, (int)(Width * Height)).Select(static at => 0.25f + ((at % 977) / 4096f)).ToArray();
+        var stencils = Enumerable.Range(0, (int)(Width * Height)).Select(static at => (byte)(at % 251)).ToArray();
+        var newDepth = rig.LinearImage(Width, Height, 4, System.Runtime.InteropServices.MemoryMarshal.AsBytes(depths.AsSpan()));
+        var newStencil = rig.LinearImage(Width, Height, 1, stencils);
+        AddOne(rig, s, Descriptors.Texture(newDepth, Format32Uint, Width, Height), DepthView(s));
+        AddOne(rig, s, Descriptors.Texture(newStencil, Format8Uint, Width, Height), StencilView(s));
+        rig.Submit(s.Pm4);
+        _ = cache.TakeDeviceAliasPublishes();
+        var reads = new Surface(rig, htile: false);
+        var outputs = new List<(string, ulong, uint)>();
+        for (var pass = 0; pass < 3; pass++)
+        {
+            var (stencilOut, depthOut) = (rig.ColorTarget(Width, Height, 1), rig.ColorTarget(Width, Height));
+            AddOne(rig, reads, StencilView(s), Descriptors.Texture(stencilOut, Format8Uint, Width, Height));
+            AddOne(rig, reads, DepthView(s), Descriptors.Texture(depthOut, Format32Uint, Width, Height));
+            outputs.Add(($"stencil read {pass}", stencilOut, 1));
+            outputs.Add(($"depth read {pass}", depthOut, 4));
+        }
+
+        rig.Submit(reads.Pm4);
+        var copies = cache.TakeDeviceAliasPublishes();
+        var test = s.State().DepthControl(true, false, CompareFunc.Less, stencil: true, stencilFunc: CompareFunc.Equal);
+        DepthSceneTests.SetStencil(test, new StencilFace(0, 0, 0, Ref: 0x01, Mask: 0x01, Write: 0));
+        var last = new ScenePm4();
+        rig.DrawMesh(last, test, s.Depth.Full(0.375f, 0, 1, 0));
+        rig.Submit(last);
+        var read = outputs.Select(output => (output.Item1, rig.ReadImage(output.Item2, Width, Height, output.Item3))).ToList();
+        read.Add(("colour", rig.ReadImage(s.Depth.Color, Width, Height)));
+        read.Add(("depth in guest memory", rig.Read(s.Depth.Depth, GuestBytes)));
+        read.Add(("stencil in guest memory", rig.Read(s.Depth.Stencil, GuestBytes / 4)));
+        Assert.Empty(rig.Fatals);
+        for (var at = 0; at < stencils.Length; at++)
+        {
+            Assert.Equal((byte)(stencils[at] + 2), read[0].Item2[at]);
+            Assert.Equal(BitConverter.SingleToUInt32Bits(depths[at]) + 2, BitConverter.ToUInt32(read[1].Item2, at * 4));
+        }
+
+        var (left, loaded, writebacks) = cache.DepthPlaneIdleForTest;
+        return (new Outcome(read, left, loaded, writebacks, 0), copies);
+    }
+
+    [Fact]
+    public void ReadingTheStencilOfAResolvedSurfaceMovesNoDepth()
+    {
+        using (var probe = CreateRig())
+        {
+            if (probe is null) return;
+        }
+
+        var whole = ResolveAndRead(false);
+        var idle = ResolveAndRead(true);
+        Output.WriteLine($"depth copies {whole.Copies} -> {idle.Copies}");
+        AssertSame(whole.Outcome, idle.Outcome, "resolve and read");
+        Assert.True(whole.Copies >= 2, $"copies={whole.Copies}");
+        Assert.Equal(0, idle.Copies);
     }
 
     // The planes and the colour target texel by texel, as the guest's passes leave them.
@@ -333,6 +402,25 @@ public sealed class DepthPlaneIdleSceneTests(ITestOutputHelper output) : SceneTe
                     AddOneToStencil(rig, s);
                     for (var at = 0; at < model.Stencil.Length; at++) model.Stencil[at]++;
                     break;
+                case 13 or 14:
+                {
+                    // One plane read by a dispatch: the stencil through the depth texture, the depth through its R32 image.
+                    var (view, format, bytes) = use == 13 ? (StencilView(s), Format8Uint, 1u) : (DepthView(s), Format32Uint, 4u);
+                    var target = rig.ColorTarget(Width, Height, bytes);
+                    AddOne(rig, s, view, Descriptors.Texture(target, format, Width, Height));
+                    pending.Add(($"step {step} dispatch reads plane {use}", () => rig.ReadImage(target, Width, Height, bytes),
+                        use == 13 ? [.. model.Stencil.Select(static texel => (byte)(texel + 1))] : Bytes(model.Depth.Select(static texel => BitConverter.SingleToUInt32Bits(texel) + 1).ToArray())));
+                    break;
+                }
+                case 15:
+                {
+                    // The depth stored by a dispatch.
+                    ReadHtileBeforeAnotherImageWritesTheDepth();
+                    var texels = Enumerable.Range(0, model.Depth.Length).Select(at => (((at * 7) + value) % 1021) / 1024f).ToArray();
+                    AddOne(rig, s, Descriptors.Texture(rig.LinearImage(Width, Height, 4, Bytes(texels)), Format32Uint, Width, Height), DepthView(s));
+                    for (var at = 0; at < texels.Length; at++) model.Depth[at] = BitConverter.UInt32BitsToSingle(BitConverter.SingleToUInt32Bits(texels[at]) + 1);
+                    break;
+                }
                 case 12:
                     // The guest reads a plane, or stores all of one.
                     Submit();
@@ -340,7 +428,7 @@ public sealed class DepthPlaneIdleSceneTests(ITestOutputHelper output) : SceneTe
                     {
                         _ = rig.Read(second ? s.Depth.Depth : s.Depth.Stencil, GuestBytes / 4);
                     }
-                    else if (step == 0 || steps[step - 1].Use is not (1 or 2))
+                    else if (step == 0 || steps[step - 1].Use is not (1 or 2 or 15))
                     {
                         // Before a guest store lands, the GPU worker publishes what the images under it owe. No worker
                         // runs here, so a read does it, unless another image has just taken the depth bytes over.
@@ -383,7 +471,7 @@ public sealed class DepthPlaneIdleSceneTests(ITestOutputHelper output) : SceneTe
         return new Outcome(read, left, loaded, writebacks, 0);
     }
 
-    private const int Uses = 13;
+    private const int Uses = 16;
 
     // A plane's guest bytes as rows of texels.
     private byte[] FromGuest(byte[] plane, bool stencil)
@@ -399,7 +487,7 @@ public sealed class DepthPlaneIdleSceneTests(ITestOutputHelper output) : SceneTe
         var state = new SceneState(1, 1);
         state.Context.Clear();
         state.Uconfig.Clear();
-        var format = stencil ? Format8Uint : 20u;
+        var format = stencil ? Format8Uint : Format32Uint;
         state.ComputeShader(rig.Program(minusOne), 8, 8, 1,
             [.. Descriptors.Texture(address, format, Width, Height, tileMode: DepthTileMode), .. Descriptors.Texture(target, format, Width, Height)],
             true, true, false, 1, 0);

@@ -1,7 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Abstractions;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 
 namespace SharpEmu.Gpu.Metal.V2;
 
@@ -30,10 +32,14 @@ internal sealed partial class MetalImageCache
     private long _depthPlanesLeftStale;
     private long _depthPlanesLoadedAlone;
     private long _stencilAloneWritebacks;
+    private long _stencilReadsAlone;
 
-    /// <summary>The 2 s line's field: binds that left a stale depth plane, planes loaded after all, stencil-only writebacks.</summary>
+    /// <summary>
+    /// The 2 s line's field: binds that left a stale depth plane, those of them that only read the stencil, planes loaded
+    /// after all, stencil-only writebacks.
+    /// </summary>
     public string TakeDepthPlaneIdleCounters() =>
-        $" depth_idle=[left:{Interlocked.Exchange(ref _depthPlanesLeftStale, 0)}," +
+        $" depth_idle=[left:{Interlocked.Exchange(ref _depthPlanesLeftStale, 0)},read:{Interlocked.Exchange(ref _stencilReadsAlone, 0)}," +
         $"loaded:{Interlocked.Exchange(ref _depthPlanesLoadedAlone, 0)},wb:{Interlocked.Exchange(ref _stencilAloneWritebacks, 0)}]";
 
     internal (long Left, long Loaded, long Writebacks) DepthPlaneIdleForTest =>
@@ -90,6 +96,27 @@ internal sealed partial class MetalImageCache
 
         SynchronizeStencilPlanes(imageIdentifier, image, takesGpuOwnership: writes);
         return !image.IsCpuDirty || TryLeaveDepthPlaneStale(image, writes);
+    }
+
+    // A sampled binding of the stencil plane (a stencil twin, MetalImageCache.StencilTwin.cs) needs nothing other images hold of
+    // the depth plane. Bringing that in made this image one more holder of both planes, and each later read of the depth
+    // through its R32 image copied it back: Ghost of Tsushima stores its depth and stencil in one dispatch and reads both in
+    // the next two, which took three copies of a 1920x2160 plane that never changed in between. False leaves the binding to
+    // the whole sync and refresh. Caller holds the lock.
+    private bool TrySampleStencilAlone(ResourceSlotIdentifier imageIdentifier, MetalCachedImage image, in ImageRequest request)
+    {
+        if (request.Role != ImageRole.Texture || request.View.Format != GpuFormat.R8Uint ||
+            !TryAcquireStencilAlone(imageIdentifier, image, writes: false))
+        {
+            return false;
+        }
+
+        if (image.IsCpuDirty)
+        {
+            Interlocked.Increment(ref _stencilReadsAlone);
+        }
+
+        return true;
     }
 
     // The part of TryAcquireStencilAlone for an image guest memory or another image has newer bytes of: the texture holds the
