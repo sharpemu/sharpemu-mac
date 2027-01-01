@@ -16,7 +16,7 @@ using SharpEmu.ShaderCompiler.Resources;
 // the game has created and not drawn; a guess counts when its MSL is one a recorded draw of the program translates to.
 // heap=0 plans the guesses without the live host's bindless heap, as before they had it. first=<n> lets it learn only from the n programs drawn first, as in a title's first session. all=1 lets it learn from every program, the guessed one included. threads=<n>, limit=<programs>.
 // replay=1: a title's first session, from the list of one: the planner starts with nothing, learns each program as it is drawn, and the units come out of
-// the precompile's own queue as fast as its budget (or cap=<libraries>) allows. Per drawn pixel program: whether a guess was queued (known), how many
+// the precompile's own queue as fast as its budget (or cap=<guesses>) allows. Per drawn pixel program: whether a guess was queued (known), how many
 // programs earlier its library was compiled (ready) and as which one (place).
 internal static class GuessMatch
 {
@@ -113,6 +113,8 @@ internal static class GuessMatch
         var queued = new HashSet<(ulong, uint)>();
         var drawn = new HashSet<(ulong, uint)>();
         var units = 0;
+        // As MetalStaticPrecompile counts them.
+        var guessed = new HashSet<(ulong, int)>();
         for (var at = 0; at < records.Count; at++)
         {
             var record = records[at].Record;
@@ -131,17 +133,18 @@ internal static class GuessMatch
                 queued.Add((job.CodeHash, job.CodeSize));
             }
 
-            while (compiled.Count < (cap > 0 ? cap : MetalStaticPrecompile.GuessBudget(planner.DrawnShare)) &&
+            while (guessed.Count < (cap > 0 ? cap : MetalStaticPrecompile.GuessBudget(planner.DrawnShare)) &&
                 queue.Take(static () => false, static () => true, out var job) == StaticUnitQueue.Taken.Unit)
             {
                 if (MetalStaticPrecompile.IsOutdated(planner, job, out var current)) { queue.PutBack(current); continue; }
                 units++;
+                guessed.Add((job.Program, job.State));
                 if (!planner.TryBuild(job, out var build, out _)) continue;
                 foreach (var shader in MetalStaticPrecompile.Translate(build, compiler, limits)) compiled.TryAdd(shader.Source, (at, job, compiled.Count));
             }
         }
 
-        Console.WriteLine($"programs {records.Count}, units taken {units} of {queue.CreatedCount}, compiled {compiled.Count}, signatures {planner.Signatures}, states {planner.States}, share {planner.DrawnShare:F3}");
+        Console.WriteLine($"programs {records.Count}, units taken {units} of {queue.CreatedCount}, guesses {guessed.Count}, compiled {compiled.Count}, signatures {planner.Signatures}, states {planner.States}, share {planner.DrawnShare:F3}");
         return 0;
     }
 

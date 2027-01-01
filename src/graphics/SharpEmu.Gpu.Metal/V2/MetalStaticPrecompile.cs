@@ -109,10 +109,13 @@ internal static class MetalStaticPrecompile
     internal const int DefaultBudget = 3000;
 
     /// <summary>
-    /// How many of <see cref="DefaultBudget"/> a background start stores at guesses of graphics programs: as large a share as
+    /// How many guesses at graphics programs a background start keeps ready, of <see cref="DefaultBudget"/>: as large a share as
     /// the title draws of what it creates (StaticShaderPlanner.DrawnShare). One that creates 3,500 pixel programs and has
     /// drawn 17 % of them kept two compiler processes busy for its first twenty minutes otherwise, every session anew. The
-    /// share is that of now, so a first session starts with none and gets room for guesses as it draws.
+    /// share is that of now, so a first session starts with none and gets room for guesses as it draws. What counts is the
+    /// likeliest guesses, not what had to be compiled for them: a session that finds them there already stores none.
+    /// Counted by new libraries, every session of a known route compiled as many again for programs it never drew, half a
+    /// gigabyte in a day.
     /// </summary>
     internal static int GuessBudget(double drawnShare) => (int)Math.Round(DefaultBudget * Math.Clamp(drawnShare, 0, 1));
 
@@ -160,6 +163,10 @@ internal static class MetalStaticPrecompile
     private static int _budget;
     // SHARPEMU_SHADER_PRECOMPILE_BUDGET's number, or all when the guest is held; null follows what the title draws (GuessBudget).
     private static int? _askedBudget;
+    // The guesses this session looked at, finished ones of earlier sessions among them: a pixel program under one draw state,
+    // whichever of its geometry programs a unit has with it.
+    private static readonly ConcurrentDictionary<(ulong Program, int State), byte> _guessed = new();
+    private static int _guessedCount;
     // What the session drew for the first time (GraphicsPrewarmList.Added), until a worker has learned from it.
     private static readonly ConcurrentQueue<GraphicsPrewarmList.Item> _firstDrawn = new();
     private static GraphicsPrewarmList? _listened;
@@ -307,7 +314,7 @@ internal static class MetalStaticPrecompile
             $"static_created_left={_units.CreatedLeft} static_computes={Volatile.Read(ref _computesStored)} " +
             $"static_used={MetalBinaryArchive.Current?.StoredUsed ?? 0} " +
             $"static_used_earlier={MetalBinaryArchive.Current?.EarlierStoredUsed ?? 0} static_extra_s={Interlocked.Read(ref _extraMs) / 1000} " +
-            $"static_learned={Volatile.Read(ref _learned)} static_states={planner?.States ?? 0} static_budget={GuessBudget(planner)} " +
+            $"static_learned={Volatile.Read(ref _learned)} static_states={planner?.States ?? 0} static_guessed={Volatile.Read(ref _guessedCount)} static_budget={GuessBudget(planner)} " +
             $"load={PrecompileHeadroom.Shared.Load:F2}");
     }
 
@@ -450,7 +457,8 @@ internal static class MetalStaticPrecompile
             Scan(planner, root, scan, hold);
         }
 
-        var plan = planner.Plan(id => _done.ContainsKey(id));
+        // Behind the game a finished guess still takes its place among the likeliest ones (GuessesSpent).
+        var plan = planner.Plan(id => hold && _done.ContainsKey(id));
         plan.RemoveAll(static job => job.Kind == StaticShaderKind.Compute && (Computes != ComputePrograms.All || IsRecorded(job)));
 
         _units.SetPlan(plan);
@@ -467,13 +475,13 @@ internal static class MetalStaticPrecompile
 
     private static void AddCreated(StaticShaderJob job)
     {
-        if (_done.ContainsKey(job.Id))
-        {
-            return;
-        }
-
         if (job.Kind == StaticShaderKind.Compute)
         {
+            if (_done.ContainsKey(job.Id))
+            {
+                return;
+            }
+
             if (!TakesCreated(Computes, job.CodeSize))
             {
                 _computeStates.TryAdd(job.CodeHash, "left_out");
@@ -610,9 +618,8 @@ internal static class MetalStaticPrecompile
 
     private static int GuessBudget(StaticShaderPlanner? planner) => _askedBudget ?? GuessBudget(planner?.DrawnShare ?? 1);
 
-    // The session has stored as many guesses at graphics programs as it may; compute programs are still taken.
-    private static bool GuessesSpent() =>
-        Volatile.Read(ref _stored) - Volatile.Read(ref _computesStored) >= GuessBudget(Volatile.Read(ref _planner));
+    // The session has looked at as many guesses at graphics programs as it may; compute programs are still taken.
+    private static bool GuessesSpent() => Volatile.Read(ref _guessedCount) >= GuessBudget(Volatile.Read(ref _planner));
 
     // The units wait while the game's frames leave no room (SHARPEMU_SHADER_PRECOMPILE_YIELD, on unless 0). Said once.
     private static bool MustYield()
@@ -725,15 +732,20 @@ internal static class MetalStaticPrecompile
                 continue;
             }
 
-            if (_done.ContainsKey(job.Id))
-            {
-                continue;
-            }
-
             var compute = job.Kind == StaticShaderKind.Compute;
             if (!hold && IsOutdated(planner, job, out var current))
             {
                 _units.PutBack(current);
+                continue;
+            }
+
+            if (!compute && _guessed.TryAdd((job.Program, job.State), 0))
+            {
+                Interlocked.Increment(ref _guessedCount);
+            }
+
+            if (_done.ContainsKey(job.Id))
+            {
                 continue;
             }
 
