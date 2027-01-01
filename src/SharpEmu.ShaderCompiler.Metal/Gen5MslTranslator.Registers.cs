@@ -504,6 +504,24 @@ public static partial class Gen5MslTranslator
         private static bool IsIdentifierCharacter(char value) =>
             value == '_' || char.IsLetterOrDigit(value);
 
+        // The most switch arms the relative register accesses of one program may take together. Two kernels of one title
+        // had 880 and 1,584 accesses over most of the register file: 21 and 35 MB of source, on which the Metal compiler
+        // did not come back within ten minutes. Of 2,400 other recorded compute programs of two titles none needs more than
+        // 1,120 arms.
+        private const int MaxRelativeArms = 8192;
+
+        private static int CountOf(string text, string marker)
+        {
+            var count = 0;
+            for (var at = text.IndexOf(marker, StringComparison.Ordinal); at >= 0;
+                 at = text.IndexOf(marker, at + marker.Length, StringComparison.Ordinal))
+            {
+                count++;
+            }
+
+            return count;
+        }
+
         private RegisterPlan BuildRegisterPlan(
             IReadOnlyList<ShaderBlock> blocks,
             string initialState)
@@ -530,6 +548,7 @@ public static partial class Gen5MslTranslator
             var dynamicVector = false;
             var markedVectorAccess = false;
             var markedVectorWrite = false;
+            var relativeAccesses = 0;
             var scalars = new SortedSet<uint>();
             var vectors = new SortedSet<uint>();
             foreach (var text in texts)
@@ -538,6 +557,11 @@ public static partial class Gen5MslTranslator
                 markedVectorAccess |=
                     markedVectorWrite ||
                     text.Contains(DynamicVectorRead, StringComparison.Ordinal);
+                if (markedVectorAccess)
+                {
+                    relativeAccesses += CountOf(text, DynamicVectorRead) + CountOf(text, DynamicVectorWrite);
+                }
+
                 foreach (var reference in ScanRegisterReferences(text))
                 {
                     if (reference.Index < 0)
@@ -563,6 +587,10 @@ public static partial class Gen5MslTranslator
             // only through M0. Those land in an array of their own (FarVectorFile), so one V_MOVRELD does
             // not put every register of the program in thread-private memory. A light mask of eight
             // registers written that way made whole culling loops load and store each operand.
+            //
+            // Every such access writes out one arm per register, though, so a program that is mostly relative moves
+            // stays with the array (MaxRelativeArms).
+            dynamicVector |= markedVectorAccess && (long)relativeAccesses * vectors.Count > MaxRelativeArms;
             var plan = new RegisterPlan
             {
                 ScalarArray = dynamicScalar,
