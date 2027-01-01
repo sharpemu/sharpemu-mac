@@ -526,12 +526,32 @@ public static partial class Gen5MslTranslator
         /// <summary>A padded group of at most 32 threads whose EXEC never leaves the launch: the wave's upper 32 lanes are off
         /// from the first instruction to the last, so the wave is one simdgroup, padded to its 32 lanes, and not two that meet
         /// at a barrier for every mask, half of them with nothing to do. What an upper lane would hold is what the mesh stage's
-        /// narrow wave64 says of it (<see cref="IsNarrowWave64"/>).</summary>
+        /// narrow wave64 says of it (<see cref="IsNarrowWave64"/>), but for a scalar parked there
+        /// (<see cref="ReadsScalarsParkedInUpperLanes"/>).</summary>
         private bool PadsToOneSimdgroup => _padsToOneSimdgroup ??=
             _options.NarrowPartialWaves && PadsPartialWave && ComputeThreads <= 32 &&
-            Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program);
+            Ir.Gen5LaunchMaskAnalysis.ExecStaysWithinLaunch(_request.Program) && !ReadsScalarsParkedInUpperLanes();
 
         private bool? _padsToOneSimdgroup;
+
+        /// <summary>Whether a V_READLANE may read from a lane past 31 what a V_WRITELANE put there. That one writes its lane
+        /// whatever EXEC says, so the guest's wave has the scalar in a lane that never ran; one simdgroup has no such lane. A
+        /// read that <see cref="LaneSpillPlan"/> serves from a copy asks for no lane.</summary>
+        private bool ReadsScalarsParkedInUpperLanes()
+        {
+            static bool MayNameUpperLane(Gen5ShaderInstruction instruction) =>
+                instruction.Sources.Count < 2 || !TryGetFixedReductionLane(instruction.Sources[1], 63u, out var lane) || lane >= 32;
+
+            var instructions = _request.Program.Instructions;
+            var parked = instructions
+                .Where(static instruction => instruction is { Opcode: "VWritelaneB32", Destinations.Count: > 0 } && MayNameUpperLane(instruction))
+                .Select(static instruction => instruction.Destinations[0].Value)
+                .ToHashSet();
+            return parked.Count != 0 && instructions.Any(instruction =>
+                instruction is { Opcode: "VReadlaneB32", Sources: [{ Kind: Gen5OperandKind.VectorRegister } read, ..] } &&
+                parked.Contains(read.Value) && MayNameUpperLane(instruction) &&
+                LaneSpillPlan()?.CopyReads.ContainsKey(instruction.Pc) != true);
+        }
 
         private bool PadsToWholeWave => PadsPartialWave && !PadsToOneSimdgroup;
 

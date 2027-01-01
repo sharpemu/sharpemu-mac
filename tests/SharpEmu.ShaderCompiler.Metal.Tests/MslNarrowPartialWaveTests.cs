@@ -57,6 +57,56 @@ public sealed class MslNarrowPartialWaveTests(ITestOutputHelper output)
         StoreScalarResourceBase: 8,
         StoreBackingBytes: Rows * 256);
 
+    // V_WRITELANE writes its lane whatever EXEC says: the guest's wave has the scalar in a lane the group has no thread for. The
+    // compiler's own spills come back from a copy, unless something else wrote the register since.
+    private static Gen5ComputeFixture ParkedScalar(uint lane, bool rewritten) => new(
+        "narrow-parked-scalar",
+        [
+            0x34060082,                         // v_lshlrev_b32 v3, 2, v0
+            0xBE8C03FF, 0x00001234,             // s_mov_b32 s12, 0x1234
+            0xD7610004, 0x0000000C | ((lane + 128) << 9), // v_writelane_b32 v4, s12, lane
+            .. rewritten ? [0x7E080300u] : Array.Empty<uint>(), // v_mov_b32 v4, v0          the lanes in EXEC only
+            0xD7600013, 0x00000104 | ((lane + 128) << 9), // v_readlane_b32 s19, v4, lane
+            0xBE90047E,                         // s_mov_b64 s[16:17], exec           only a group that writes EXEC is padded
+            0xBEFE0410,                         // s_mov_b64 exec, s[16:17]
+            0x7E0A0213,                         // v_mov_b32 v5, s19
+            0xE0701000, 0x80020503,             // buffer_store_dword v5, v3, s[8:11], 0 offen
+            0xBF810000,                         // s_endpgm
+        ],
+        StoreScalarResourceBase: 8,
+        StoreBackingBytes: Rows * 256);
+
+    [Theory]
+    [InlineData(40u, true, 64u)]
+    [InlineData(40u, false, 32u)] // from the copy
+    [InlineData(20u, true, 32u)]  // a lane the simdgroup has
+    public void AGroupThatReadsAScalarParkedInAnUpperLaneStaysAWholeWave(uint lane, bool rewritten, uint threads)
+    {
+        Assert.Equal(threads, Threads(Compile(ParkedScalar(lane, rewritten), 32, 1, narrow: true)));
+        Assert.Equal(64u, Threads(Compile(ParkedScalar(lane, rewritten), 32, 1, narrow: false)));
+    }
+
+    [Theory]
+    [InlineData(40u, true, 0x1234u)]
+    [InlineData(40u, false, 0x1234u)]
+    [InlineData(20u, true, 20u)] // the lane ran and wrote its own number over the scalar
+    public void AParkedScalarIsReadBackFromItsLane(uint lane, bool rewritten, uint expected)
+    {
+        if (!MetalNative.IsAvailable)
+        {
+            Assert.False(OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("SHARPEMU_TEST_REQUIRE_DEVICE") == "1",
+                "The required gate cannot run the narrow wave test without a Metal device.");
+            output.WriteLine("No Metal device on this host; the execution skipped.");
+            return;
+        }
+
+        foreach (var narrow in new[] { true, false })
+        {
+            var stored = Run(Compile(ParkedScalar(lane, rewritten), 32, 1, narrow));
+            Assert.All(stored[..32], word => Assert.Equal(expected, word));
+        }
+    }
+
     private static Gen5MslShader Compile(Gen5ComputeFixture fixture, uint x, uint y, bool narrow)
     {
         var request = Gen5ComputeFixtures.CreateComputeRequest(fixture, waveLaneCount: 64, localSizeX: x, localSizeY: y);
