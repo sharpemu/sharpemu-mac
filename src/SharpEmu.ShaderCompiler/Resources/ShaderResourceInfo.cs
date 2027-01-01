@@ -358,6 +358,12 @@ public sealed record IndirectImageSelector(
     // The direct candidates are every value a lane-read selector may take below its guard, not records the guest
     // is known to hold: one the host cannot read (past the end of the table) is null rather than a failure.
     public bool DirectRecordsMayEnd { get; init; }
+
+    // Direct candidates that are the first records of a V#'s table, one of which a value the host cannot know picks: the
+    // source of that V#, and the byte offset of the first record that is not among them. A table that reaches past it
+    // holds records no candidate stands for.
+    public uint? DirectTableSource { get; init; }
+    public uint DirectTableEnd { get; init; }
 }
 
 // Counter is the loop counter value that reads the candidate, when a counted loop selects it.

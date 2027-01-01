@@ -2166,6 +2166,27 @@ public static partial class ResourceMaterializer
                 var cleanInputs = inputs.WithReader(inputs.ReadCleanMemory);
                 if (indirect.DirectCandidates is { } directCandidates)
                 {
+                    if (indirect.DirectTableSource is { } tableSource &&
+                        RuntimeValueEvaluator.EvaluateSources(plan, [tableSource], cleanInputs, [], evaluateTable: false, out var recordTables, out _) &&
+                        ScalarBufferSize(recordTables[0].Dwords) > indirect.DirectTableEnd)
+                    {
+                        // The table holds more records than are listed, and the shader may pick any of them. The heap reads
+                        // the record it picks at run time; without one, a record past the listed ones reads as null.
+                        if (plan.ReplanOversizedImageTables && !plan.NullIncompatibleImageCandidates)
+                        {
+                            failure = ResourceMaterializationFailure.OversizedImageTable;
+                            return false;
+                        }
+
+                        if (Interlocked.Increment(ref LongRecordTableWarnings) <= 8)
+                        {
+                            Console.Error.WriteLine(
+                                $"[SHADER][WARN] A table of records goes on past its {directCandidates.Count} candidates: hash=0x{plan.Hash:X16} " +
+                                $"image={imageIndex} bytes={ScalarBufferSize(recordTables[0].Dwords)} listed={indirect.DirectTableEnd}; the later " +
+                                "records' images read as null.");
+                        }
+                    }
+
                     // A counted loop reads only the records below its bound; the others stay null and unread. A bound
                     // the host cannot read leaves every record null, as the access read before it had candidates.
                     var reached = directCandidates.Select(_ => true).ToArray();
@@ -2658,6 +2679,7 @@ public static partial class ResourceMaterializer
 
     private static readonly HashSet<(ulong, int)> TracedInvalidDescriptors = [];
     private static int LoopBoundWarnings;
+    private static int LongRecordTableWarnings;
     private static readonly HashSet<ulong> TracedZeroNeighbourhoods = [];
 
     private static void TraceInvalidDescriptor(ShaderResourcePlan plan, int imageIndex, uint[] words)

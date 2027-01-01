@@ -513,6 +513,8 @@ public sealed partial class ShaderResourcePlan
                     plan.MarkCleanFlatSlots(plan.DescriptorSources[(int)candidate.Source], cleanSlots);
                 if (indirect.DirectLimitSource is { } limitSource)
                     plan.MarkCleanFlatSlots(plan.DescriptorSources[(int)limitSource], cleanSlots);
+                if (indirect.DirectTableSource is { } tableSource)
+                    plan.MarkCleanFlatSlots(plan.DescriptorSources[(int)tableSource], cleanSlots);
             }
             else if (indirect.Dense)
             {
