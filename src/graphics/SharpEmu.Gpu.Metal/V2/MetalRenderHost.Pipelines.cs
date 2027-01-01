@@ -829,7 +829,7 @@ internal sealed partial class MetalRenderHost
             {
                 if (module.Job is not { } queued || !MetalLibraryCompilePool.Shared.TryRunHere(queued))
                 {
-                    ((IAsyncResult)compiling).AsyncWaitHandle.WaitOne();
+                    MetalPipelineCompiler.Await(((IAsyncResult)compiling).AsyncWaitHandle);
                 }
             }
             else if (!compiling.IsCompleted)

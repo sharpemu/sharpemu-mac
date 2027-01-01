@@ -76,6 +76,58 @@ public sealed class MetalAsyncPipelineTests(ITestOutputHelper output) : SceneTes
         Assert.Equal("first", first!.VertexLayout);
     }
 
+    // Both threads build a pipeline of one program, whose library a third thread compiles: the pipelines behind them do not
+    // wait for that library, and no more than two are ever built at once.
+    [Fact]
+    public void AThreadThatWaitsForALibraryGivesItsPlaceAway()
+    {
+        const int others = 40;
+        var woken = 0;
+        var building = 0;
+        var most = 0;
+        using var library = new ManualResetEvent(false);
+        using var compiler = new MetalPipelineCompiler(() => Interlocked.Increment(ref woken), 2);
+        foreach (var name in new[] { "first", "second" })
+        {
+            Assert.False(compiler.TryTake(name, () => { MetalPipelineCompiler.Await(library); return Named(name); }, out _));
+        }
+
+        for (var index = 0; index < others; index++)
+        {
+            Assert.False(compiler.TryTake(index, () =>
+            {
+                var now = Interlocked.Increment(ref building);
+                for (var seen = Volatile.Read(ref most); now > seen; seen = Volatile.Read(ref most)) Interlocked.CompareExchange(ref most, now, seen);
+                Thread.Sleep(2);
+                Interlocked.Decrement(ref building);
+                return Named("other");
+            }, out _));
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref woken) == others, Patience), $"{woken} of {others} were built");
+        Assert.InRange(most, 1, 2);
+        library.Set();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref woken) == others + 2, Patience));
+        Assert.True(compiler.TryTake("second", () => Named("wrong"), out var second));
+        Assert.Equal("second", second!.VertexLayout);
+
+        // Any other thread just waits.
+        MetalPipelineCompiler.Await(library);
+    }
+
+    [Fact]
+    public void AStoppedCompilerEndsItsSpareThreads()
+    {
+        using var library = new ManualResetEvent(false);
+        var compiler = new MetalPipelineCompiler(static () => { }, 1);
+        Assert.False(compiler.TryTake("waits", () => { MetalPipelineCompiler.Await(library); return Named("waits"); }, out _));
+        using var built = new ManualResetEventSlim(false);
+        Assert.False(compiler.TryTake("other", () => { built.Set(); return Named("other"); }, out _));
+        Assert.True(built.Wait(Patience));
+        library.Set();
+        Assert.True(compiler.Stop());
+    }
+
     [Fact]
     public void ARequestThatMayNotBeLeftOutBuildsAQueuedCompileItself()
     {
